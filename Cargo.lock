@@ -6248,6 +6248,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "thurn-blitz"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "anyrender",
+ "anyrender_vello_cpu",
+ "blitz-dom",
+ "blitz-html",
+ "blitz-paint",
+ "blitz-traits",
+ "data-url",
+ "image",
+ "libc",
+ "mail-parser",
+ "parley",
+ "regex",
+ "serde",
+ "serde_json",
+ "stylo",
+ "thurn-base",
+ "thurn-render",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "thurn-core"
 version = "0.1.0"
 dependencies = [
@@ -6280,31 +6305,21 @@ name = "thurn-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "anyrender",
- "anyrender_vello_cpu",
  "async-channel 2.5.0",
- "blitz-dom",
- "blitz-html",
- "blitz-paint",
- "blitz-traits",
  "cc",
- "data-url",
  "futures-util",
  "gio",
  "gtk4",
- "image",
  "jiff",
  "libc",
  "log",
  "mail-parser",
  "pangocairo",
- "parley",
- "regex",
  "resvg",
  "serde",
  "serde_json",
  "spellbook",
- "stylo",
+ "thurn-blitz",
  "thurn-core",
  "thurn-ical",
  "thurn-net",

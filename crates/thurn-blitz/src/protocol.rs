@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
+    path::Path,
     process::{Child, ChildStdin, ChildStdout, Stdio},
 };
 
@@ -56,7 +57,7 @@ impl Fallback {
     }
 }
 
-pub(super) fn inspect_links(raw: Vec<(String, String)>) -> Result<Vec<thurn_render::Link>> {
+pub fn inspect_links(raw: Vec<(String, String)>) -> Result<Vec<thurn_render::Link>> {
     use thurn_render::{browser::allowed_link, links::inspect};
     ensure!(raw.len() <= MAX_LINKS);
     let mut links = Vec::new();
@@ -155,7 +156,7 @@ pub fn read_bytes(input: &mut impl Read, max: usize) -> Result<Vec<u8>> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Mode {
+pub enum Mode {
     Original,
     Clean,
     Text,
@@ -164,16 +165,39 @@ pub(super) enum Mode {
 }
 
 #[derive(Clone)]
-pub(crate) struct Input {
-    pub(super) mode: Mode,
-    pub(super) source: String,
-    pub(super) alternative: Option<String>,
-    pub(super) css: String,
+pub struct Input {
+    pub mode: Mode,
+    pub source: String,
+    pub alternative: Option<String>,
+    pub css: String,
     pub images: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl Input {
-    pub(super) fn fits(&self) -> bool {
+    pub fn html(source: String, original: bool, inline: Vec<(String, String, Vec<u8>)>) -> Self {
+        let mode = if original { Mode::Original } else { Mode::Clean };
+        let images = inline
+            .into_iter()
+            .filter(|(id, mime, _)| original && !id.is_empty() && mime.starts_with("image/"))
+            .map(|(id, _, bytes)| (id.to_ascii_lowercase(), bytes))
+            .collect();
+        Self { mode, source, alternative: None, css: String::new(), images }
+    }
+
+    pub fn text(bodies: thurn_render::Bodies) -> Self {
+        let source = bodies.text.unwrap_or_default();
+        // Don't retain an oversized alternative for theme changes.
+        let alternative =
+            bodies.html.filter(|html| source.is_empty() || source.len() + html.len() <= MAX_PAGE);
+        Self { mode: Mode::Text, source, alternative, css: String::new(), images: Default::default() }
+    }
+
+    /// Clean document for the composer.
+    pub fn quote(source: String) -> Self {
+        Self { mode: Mode::Quote, ..Self::html(source, false, Vec::new()) }
+    }
+
+    pub fn fits(&self) -> bool {
         self.source.len() + self.alternative.as_ref().map_or(0, String::len) <= MAX_PAGE
     }
 
@@ -224,13 +248,8 @@ impl Input {
 pub struct Pipes(ChildStdin, ChildStdout);
 
 impl Pipes {
-    pub fn launch() -> Result<(Child, Self)> {
-        #[cfg(not(test))]
-        let binary = std::env::current_exe()?;
-        #[cfg(test)]
-        let binary =
-            std::env::var_os("THURN_TEST_BLITZ_BIN").ok_or_else(|| anyhow::anyhow!("Missing test renderer"))?;
-        let mut child = super::sandbox::command(binary.as_ref())
+    pub fn launch(binary: &Path) -> Result<(Child, Self)> {
+        let mut child = super::sandbox::command(binary)
             .arg("--blitz-worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -240,21 +259,12 @@ impl Pipes {
         Ok((child, pipes))
     }
 
-    pub(super) async fn quote(source: String) -> Option<String> {
-        if source.len() > MAX_PAGE { return None; }
-        let (mut child, mut pipes) = Self::launch().ok()?;
-        let work = gtk::gio::spawn_blocking(move || -> Result<String> {
-            let mut page = Input::html(source, false, Vec::new());
-            page.mode = Mode::Quote;
-            page.write(&mut pipes.0)?;
-            let html = String::from_utf8(read_bytes(&mut pipes.1, MAX_PAGE)?)?;
-            ensure!(!html.contains('\0'));
-            Ok(html)
-        });
-        let result = gtk::glib::future_with_timeout(std::time::Duration::from_secs(10), work).await;
-        let _ = child.kill();
-        let _ = child.wait();
-        result.ok()?.ok()?.ok()
+    /// Blocks until worker replies. Caller keeps deadline and kills worker.
+    pub fn quote(&mut self, page: Input) -> Result<String> {
+        page.write(&mut self.0)?;
+        let html = String::from_utf8(read_bytes(&mut self.1, MAX_PAGE)?)?;
+        ensure!(!html.contains('\0'));
+        Ok(html)
     }
 
     pub fn initialize(&mut self, page: Input) -> Result<(bool, Option<thurn_render::Rendered>)> {

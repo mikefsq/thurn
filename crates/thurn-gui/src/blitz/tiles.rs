@@ -2,7 +2,7 @@
 //! Blitz stays the same size, even when painting beyond the visible area.
 //! Opaque RGB frames save a quarter of the pixel storage without reducing
 //! lookahead or increasing the number of paints during scrolling.
-use super::protocol::Area;
+use thurn_blitz::Area;
 use gtk::{gdk, glib, graphene::Rect, prelude::*, subclass::prelude::*};
 use std::cell::RefCell;
 

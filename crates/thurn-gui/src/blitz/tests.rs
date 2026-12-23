@@ -166,7 +166,7 @@ pub(crate) fn run_live_reader_switch() -> anyhow::Result<()> {
         h.pane.edit("selection.select-all");
         wait(|| h.pane.selection.borrow().as_ref().is_some_and(|s| s.contains("HTML alternative")));
         let z = h.pane.zoom.get();
-        h.pane.enqueue(protocol::Event::Click(22. * z, 17. * z));
+        h.pane.enqueue(thurn_blitz::Event::Click(22. * z, 17. * z));
         let inspect = || h.widget.last_child().and_downcast::<gtk::Popover>();
         wait(|| inspect().is_some_and(|pop| pop.is_visible()));
         let pop = inspect().unwrap();
@@ -216,7 +216,7 @@ pub(crate) fn run_live_reader_switch() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires THURN_TEST_BLITZ_BIN pointing to the built desktop executable"]
 fn offline_worker() -> anyhow::Result<()> {
-    use protocol::{Area, Event, Pipes};
+    use thurn_blitz::{Area, Event, Mode};
     use std::net::TcpListener;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let url = format!("http://{}/private", listener.local_addr()?);
@@ -236,13 +236,13 @@ fn offline_worker() -> anyhow::Result<()> {
         Input::text(thurn_render::Bodies { text: None, html: Some(html) }),
     ] {
         let mode = page.mode;
-        let (mut child, mut pipes) = Pipes::launch()?;
+        let (mut child, mut pipes) = launch()?;
         let (accepted, _) = pipes.initialize(page)?;
         assert!(accepted);
         let (_, pixels) = pipes.transact(area, &Event::Draw)?;
         assert_eq!(pixels.len(), (area.width * area.height * 3) as usize);
         assert!(pixels.as_chunks::<3>().0.iter().any(|p| p != &pixels[..3]), "worker painted a blank page");
-        if mode == protocol::Mode::Original {
+        if mode == Mode::Original {
             // An idle/resume cycle must preserve the document and RGB framing.
             std::thread::sleep(std::time::Duration::from_millis(1100));
             let (_, resumed) = pipes.transact(area, &Event::Draw)?;

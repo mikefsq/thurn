@@ -1,0 +1,37 @@
+[package]
+name = "thurn-blitz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Sandboxed HTML mail renderer for thurn"
+
+[dependencies]
+anyhow.workspace = true
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["system-fonts"] }
+blitz-html = "=0.3.0-beta.8"
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false }
+blitz-traits = "=0.3.0-beta.8"
+data-url = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+mail-parser.workspace = true
+parley = { version = "0.14", default-features = false, features = ["std"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+stylo = "0.26"
+thurn-render = { workspace = true, features = ["blitz"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_System_SystemServices"] }
+
+[dev-dependencies]
+thurn-base.workspace = true

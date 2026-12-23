@@ -408,7 +408,7 @@ impl Page {
     }
 }
 
-pub(super) fn run() -> Result<()> {
+pub fn run() -> Result<()> {
     // Limit the helper before parsing untrusted markup. A crash or exceeded
     // limit closes the pipe and makes the parent display its text fallback.
     super::sandbox::restrict()?;
@@ -698,10 +698,10 @@ mod tests {
 
     #[test]
     fn reading_width_constrains_prose_and_allows_wide_content() -> Result<()> {
-        use thurn_core::config::ReadingWidth::*;
+        use thurn_base::config::ReadingWidth::{self, *};
         let measure = |html: &str, width, viewport, selector: &str| -> Result<_> {
             let mut input = Input::html(html.into(), false, vec![]);
-            input.css = format!("body{{font-size:16px}}{}", crate::blitz::line_width_css(width));
+            input.css = format!("body{{font-size:16px}}{}", crate::line_width_css(ReadingWidth::columns(width)));
             let mut page = Page::new(input);
             page.handle(Area { width: viewport, height: 300, x: 0, y: 0, scale: 1, zoom: 1. }, Event::Draw)?;
             let id = page.doc.query_selector(selector).unwrap().unwrap();
@@ -709,7 +709,7 @@ mod tests {
         };
         let body = |width| measure("<p>Text</p>", width, 1200, "body");
         for (text, width) in [("Paragraph", Narrow), ("a    b\nc    d", Full), ("a\tb", Full)] {
-            let mut page = Page::plain(text, &format!("body{{font-size:16px}}{}", crate::blitz::line_width_css(Narrow)));
+            let mut page = Page::plain(text, &format!("body{{font-size:16px}}{}", crate::line_width_css(Narrow.columns())));
             page.handle(Area { width: 1200, height: 300, x: 0, y: 0, scale: 1, zoom: 1. }, Event::Draw)?;
             let id = page.doc.query_selector("body").unwrap().unwrap();
             assert_eq!(page.doc.get_client_bounding_rect(id).unwrap().width, body(width)?);

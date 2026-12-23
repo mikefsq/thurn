@@ -1,4 +1,4 @@
-use super::{colors::Palette, protocol::*, tiles::Canvas};
+use super::tiles::Canvas;
 use crate::html_api::{OnHover, OnLink};
 use gtk::{gdk, gio, glib, prelude::*};
 use std::{
@@ -8,6 +8,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
+use thurn_blitz::{Area, Event, Input, Mode, Palette, Reply, Unit, inspect_links, line_width_css};
 
 type Done = Box<dyn FnOnce(bool, Option<thurn_render::Rendered>) -> bool>;
 type Counter = Box<dyn Fn(u32)>;
@@ -219,10 +220,10 @@ impl Pane {
         if !page.fits() {
             return self.fail(done, None);
         }
-        let Ok((child, mut pipes)) = Pipes::launch() else { return self.fail(done, None) };
+        let Ok((child, mut pipes)) = super::launch() else { return self.fail(done, None) };
         if let Some(bg) = bg {
             page.css = crate::theme::theme_css(&self.scroll, bg);
-            page.css.push_str(&super::line_width_css(self.width.get()));
+            page.css.push_str(&line_width_css(self.width.get().columns()));
         }
         let (wake, rx) = async_channel::bounded(1);
         self.session.replace(Some(Session { child, wake, queue: VecDeque::new(), done }));

@@ -43,7 +43,7 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     a.max(b) / a.min(b)
 }
 
-pub(crate) fn readable(fg: Rgb, bg: Rgb) -> Rgb {
+pub fn readable(fg: Rgb, bg: Rgb) -> Rgb {
     let end = if luma(bg) > 0.179 { [0; 3] } else { [255; 3] };
     (0..10).map(|i| blend(fg, end, i as f32 / 10.)).find(|&c| contrast(c, bg) >= 4.5).unwrap_or(end)
 }

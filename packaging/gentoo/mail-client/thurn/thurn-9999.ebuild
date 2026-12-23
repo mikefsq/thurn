@@ -74,7 +74,7 @@ src_prepare() {
 src_configure() {
 	# Preserve debug information for Portage to split during installation.
 	export CARGO_PROFILE_RELEASE_STRIP=false
-	cargo_src_configure --workspace $(usev !blitz --no-default-features)
+	cargo_src_configure --workspace $(usev !blitz "--no-default-features --exclude thurn-blitz")
 	if use kde; then
 		# Plasma searches only Qt's own plugin and QML directories.
 		local mycmakeargs=( -DKDE_INSTALL_USE_QT_SYS_PATHS=ON )

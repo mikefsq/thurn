@@ -25,24 +25,11 @@ required-features = ["macos-gui"]
 macos-gui = ["blitz"]
 dev-shots = []
 default = ["blitz"]
-blitz = ["thurn-render/blitz", "dep:blitz-html", "dep:blitz-dom", "dep:blitz-paint", "dep:blitz-traits", "dep:parley", "dep:stylo",
-    "dep:anyrender", "dep:anyrender_vello_cpu", "dep:image", "dep:libc", "dep:regex", "dep:data-url"]
+blitz = ["dep:thurn-blitz"]
 
 [dependencies]
-parley = { version = "0.14", default-features = false, features = ["std"], optional = true }
-stylo = { version = "0.26", optional = true }
-blitz-html = { version = "=0.3.0-beta.8", optional = true }
-blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["system-fonts"], optional = true }
-blitz-paint = { version = "=0.3.0-beta.8", default-features = false, optional = true }
-blitz-traits = { version = "=0.3.0-beta.8", optional = true }
-anyrender = { version = "0.16", optional = true }
-anyrender_vello_cpu = { version = "0.20", optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
-libc = { workspace = true, optional = true }
-regex = { version = "1", optional = true }
-data-url = { version = "0.3", optional = true }
 
 anyhow.workspace = true
 jiff.workspace = true
@@ -50,6 +37,7 @@ gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
 async-channel = "2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gio = { version = "0.21", features = ["v2_74"] } # ListStore::find
+thurn-blitz = { workspace = true, optional = true }
 thurn-core.workspace = true
 thurn-net.workspace = true
 thurn-ical.workspace = true
@@ -62,7 +50,10 @@ resvg = { version = "0.51", default-features = false }
 pangocairo = "0.21"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_System_SystemServices"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
