@@ -1,0 +1,10 @@
+[package]
+name = "thurn-version"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Version and Git metadata. Rebuilt on each commit, so keep other code out"
