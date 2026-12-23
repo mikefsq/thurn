@@ -255,6 +255,7 @@ fn load_mail(gui: &Gui, a: &area::Account<'_>, cfg: &Config, acct: &Account, val
     let mut guard = gui.settings.form.borrow_mut();
     let form = &mut *guard;
     form.extra("color").starts_as(page.color.clone().unwrap_or_else(|| cfg.account_color(name))).starts_on(page.color.is_none());
+    form.field(values, "enabled", Kind::CheckOn);
     if !acct.mail_archived {
         form.field(values, "mail_enabled", Kind::CheckOn);
         page.sharing = storage::load_rule(gui, a, form, name);

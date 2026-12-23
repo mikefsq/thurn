@@ -43,11 +43,7 @@ impl Session {
     pub fn seeded(config: &str, seed: impl Fn(&Store, i64) -> anyhow::Result<()>) -> anyhow::Result<Self> {
         runtime::install(Runtime {
             spawn: |task| SPAWNER.with(|s| s.spawn_local(task)).unwrap(),
-            sleep: |delay| {
-                let (tx, rx) = async_channel::bounded::<()>(1);
-                std::thread::spawn(move || { std::thread::sleep(delay); drop(tx); });
-                Box::pin(async move { let _ = rx.recv().await; })
-            },
+            sleep: crate::app_ui::sleep,
             wake: || {},
         });
         slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
@@ -164,6 +160,31 @@ impl Drop for Session {
         for frame in self.gui.frames.all() { frame.close(); }
         Gui::forget();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timers_share_the_event_loop_and_cancel() -> anyhow::Result<()> {
+    // Thread counts are process-wide; keep other UI tests out of this assertion.
+    if !alone("testing::timers_share_the_event_loop_and_cancel", &[]) { return Ok(()) }
+    let s = Session::new(0)?;
+    let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    let before = threads();
+    let fired = Rc::new(std::cell::Cell::new(0));
+    let timers: Vec<_> = (0..100).map(|_| {
+        let fired = fired.clone();
+        runtime::after(Duration::from_secs(60), move || fired.set(fired.get() + 1))
+    }).collect();
+    s.settle();
+    assert!(threads() <= before + 4, "UI timers must not create sleeping OS threads");
+    drop(timers);
+    s.settle();
+    assert_eq!(fired.get(), 0);
+    assert_eq!(Rc::strong_count(&fired), 1, "cancelled timers release their callbacks");
+    let done = fired.clone();
+    let _timer = runtime::after(Duration::from_millis(5), move || done.set(1));
+    s.wait(|| fired.get() == 1);
+    Ok(())
 }
 
 #[test]

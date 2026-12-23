@@ -57,7 +57,7 @@ component GeneralPage inherits Page {
         InfoRow { label: "Type"; text: Account.type-label; }
         ColorRow { }
         if Account.archived: InfoRow { label: "Mail"; text: "Archived locally. Add a new account to sync mail again."; }
-        if !Account.archived: CheckRow { key: "mail_enabled"; label: "Mail"; text: "Send and receive mail"; }
+        CheckRow { key: "enabled"; label: "Account"; text: "Enable account"; tip: "Use this account for its selected services. Disabled accounts are hidden from the folder list."; }
         if Account.type == AccountType.google: HelpRow { text: "Choose how mail, calendars, contacts and tasks sign in on the Servers tab."; }
         if Account.show-sign-in: Row {
             HorizontalLayout {
@@ -91,7 +91,7 @@ component GoogleSignIn inherits VerticalLayout {
         inset: 1px;
         HorizontalLayout {
             spacing: 8px;
-            Check { key: "google.use_password"; text: "Use app password for mail"; tip: Form.enabled(Form.rev, self.key) ? "" : "Mail is off on the Account tab."; }
+            Check { key: "google.use_password"; text: "Use app password for mail"; tip: Form.enabled(Form.rev, self.key) ? "" : "Mail is off on the Servers tab."; }
             Link { text: "Create an app password"; clicked => { Account.open-link("google-passwords"); } }
         }
     }
@@ -102,7 +102,7 @@ component GoogleSignIn inherits VerticalLayout {
         inset: 1px;
         HorizontalLayout {
             spacing: 12px;
-            Check { key: "google.mail"; text: "Mail"; tip: Form.enabled(Form.rev, self.key) ? "" : "Mail is off on the Account tab."; }
+            Check { key: "google.mail"; text: "Mail"; tip: Form.enabled(Form.rev, self.key) ? "" : "Mail is off on the Servers tab."; }
             Check { key: "google.calendar"; text: "Calendar"; }
             Check { key: "google.contacts"; text: "Contacts"; }
             Check { key: "google.tasks"; text: "Tasks"; }
@@ -119,6 +119,9 @@ component GoogleSignIn inherits VerticalLayout {
 }
 
 component ServersPage inherits Page {
+    if !Account.archived: Section {
+        CheckRow { key: "mail_enabled"; label: "Mail"; text: "Send and receive mail"; }
+    }
     property <bool> microsoft: Account.type == AccountType.microsoft;
     if root.microsoft: Section {
         title: "Mail protocols";

@@ -4,7 +4,7 @@ use super::*;
 /// the recipient identity.
 pub fn recipient(cfg: &Config, msg_account: &str, raw: &[u8], inv: &Invite) -> Result<(String, Addr)> {
     let home = cfg.account(msg_account)?;
-    for acct in std::iter::once(home).filter(|a| a.mail_enabled).chain(cfg.mail_accounts().filter(|a| a.name != msg_account)) {
+    for acct in std::iter::once(home).filter(|a| a.enabled && a.mail_enabled).chain(cfg.mail_accounts().filter(|a| a.name != msg_account)) {
         if let Some(p) = inv.attendees.iter().find(|p| acct.is_me(&p.email)) {
             let name = acct.identity(&p.email).and_then(|i| i.name.clone());
             return Ok((acct.name.clone(), Addr { name, email: p.email.clone() }));
@@ -62,7 +62,7 @@ pub(crate) fn my_partstat(ev: &Component, me: &str) -> Option<String> {
 pub fn identity_in(cfg: &Config, ev: &Component, account: &str) -> Option<(String, Addr)> {
     if ev.get(X_FROM).is_none()
         && let Ok(acct) = cfg.account(account)
-        && acct.mail_enabled
+        && acct.enabled && acct.mail_enabled
         && let Some(p) = ev.all("ATTENDEE").map(Person::of).find(|p| acct.is_me(&p.email))
     {
         let name = acct.identity(&p.email).and_then(|i| i.name.clone());
@@ -73,7 +73,7 @@ pub fn identity_in(cfg: &Config, ev: &Component, account: &str) -> Option<(Strin
 
 pub fn identity_of(cfg: &Config, ev: &Component) -> Option<(String, Addr)> {
     let from = ev.get(X_FROM).map(|p| Person::of(p).email);
-    let account = Some(ev.text(X_ACCOUNT)).filter(|a| cfg.account(a).is_ok_and(|x| x.mail_enabled));
+    let account = Some(ev.text(X_ACCOUNT)).filter(|a| cfg.account(a).is_ok_and(|x| x.enabled && x.mail_enabled));
     if let (Some(a), Some(f)) = (&account, &from) {
         let name = cfg.account(a).ok()?.identity(f)?.name.clone();
         return Some((a.clone(), Addr { name, email: f.clone() }));

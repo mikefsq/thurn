@@ -18,7 +18,7 @@ gpg --version
 gpgsm --version
 
 export CARGO_TARGET_DIR=target/windows
-release_build=(cargo build --locked --release --bin thurn-cli --bin thurn-slint)
+release_build=(cargo build --locked --release --bin thurn-cli --bin thurn)
 if [[ ${1:-} == --compile-only ]]; then
     # Same test graph as make test, so the cache covers it.
     cargo test --locked --workspace --features thurn-app/test-support --no-run
@@ -42,6 +42,6 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 "$exe" db check
 objdump -p "$exe" | grep 'DLL Name'
 
-desktop=target/windows/release/thurn-slint.exe
+desktop=target/windows/release/thurn.exe
 objdump -p "$desktop" | grep 'DLL Name'
 timeout 60s "$desktop" --check-render

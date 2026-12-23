@@ -26,7 +26,7 @@ impl GoogleForm {
     pub fn load(gui: &Gui, a: &area::Account<'_>, form: &mut Form, cfg: &Config, acct: &Account, values: &AccountSettings, signed_in: bool) -> Self {
         let set = |key| values.get(&["auth", key]).filter(|v| !v.trim().is_empty());
         let access = GoogleAccess::of(acct);
-        let in_use = oauth_in_use(cfg, acct) && acct.oauth_provider().is_some();
+        let in_use = acct.enabled && oauth_in_use(cfg, acct) && acct.oauth_provider().is_some();
         let consent = signed_in && oauth::needs_consent(acct, &gui.paths, cfg);
         let g = Self {
             account: acct.clone(),
@@ -86,6 +86,12 @@ impl GoogleForm {
     }
 
     pub fn edits(&self, form: &Form, edits: &mut Edits) -> anyhow::Result<()> {
+        // Saving account availability or appearance must not require credentials.
+        // Keep incomplete registrations editable on builds without bundled OAuth.
+        if !["mail_enabled", "google.use_password", "google.mail", "google.calendar", "google.contacts", "google.tasks",
+            "auth.client_id", "auth.client_secret", "auth.password"].iter().any(|key| form.changed(key)) {
+            return Ok(());
+        }
         let on = |key| form.on(key);
         let access = GoogleAccess {
             app_password: on("google.use_password"), mail: on("google.mail"),

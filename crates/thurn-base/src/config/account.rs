@@ -23,6 +23,9 @@ pub struct Account {
     #[serde(alias = "id")]
     pub name: String,
     pub display_name: Option<String>,
+    /// Pause the whole account without losing its service choices or local data.
+    #[serde(default = "yes")]
+    pub enabled: bool,
     #[serde(default = "yes")]
     pub mail_enabled: bool,
     /// Missing on older profiles. Preserve existing DAV task access only.
@@ -289,7 +292,7 @@ fn glob(pat: &str, s: &str) -> bool {
 impl Account {
     fn empty(name: &str) -> Self {
         Self {
-            name: name.to_owned(), display_name: None, mail_enabled: false, tasks_enabled: None, mail_archived: false,
+            name: name.to_owned(), display_name: None, enabled: true, mail_enabled: false, tasks_enabled: None, mail_archived: false,
             identities: vec![], imap: None, jmap: None, smtp: None, graph: None,
             auth: Auth::Password { password_cmd: None, password: None },
             sync: Default::default(), trusted_auth: None, color: None, folders: Default::default(),
@@ -311,6 +314,7 @@ impl Account {
     }
 
     pub fn require_mail(&self) -> Result<()> {
+        anyhow::ensure!(self.enabled, "Account {} is disabled.", self.name);
         anyhow::ensure!(self.mail_enabled, "Mail is disabled for {}.", self.name);
         Ok(())
     }

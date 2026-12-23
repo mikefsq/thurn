@@ -79,7 +79,7 @@ def stage(args, app):
     release = args.release
     bindir = app / 'bin'
     bindir.mkdir(parents=True)
-    binaries = {release / 'thurn-slint.exe': 'thurn.exe', release / 'thurn-cli.exe': 'thurn-cli.exe'}
+    binaries = {release / 'thurn.exe': 'thurn.exe', release / 'thurn-cli.exe': 'thurn-cli.exe'}
     for file, name in binaries.items():
         shutil.copy2(file, bindir / name)
     for file in dependencies(args.objdump, prefix, binaries):

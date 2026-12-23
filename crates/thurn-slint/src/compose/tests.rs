@@ -551,7 +551,7 @@ fn dropped_pictures_and_pasted_quotes() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires THURN_TEST_BLITZ_BIN, a built thurn-slint"]
+#[ignore = "requires THURN_TEST_BLITZ_BIN, a built thurn"]
 fn a_reply_quotes_cleaned_html() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let raw = concat!(

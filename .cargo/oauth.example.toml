@@ -1,4 +1,6 @@
 # Copy to .cargo/oauth.local.toml and fill in the desktop registrations.
+# Cargo builds load that optional file automatically. Explicit environment or
+# cargo --config values take precedence, including empty values to disable one.
 [env]
 THURN_MICROSOFT_CLIENT_ID = ""
 THURN_GOOGLE_CLIENT_ID = ""

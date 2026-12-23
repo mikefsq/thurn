@@ -9,6 +9,9 @@ authors.workspace = true
 repository.workspace = true
 description = "Sign-in and credential storage for thurn"
 
+[build-dependencies]
+toml.workspace = true
+
 [features]
 # Local token endpoints, and credentials kept in memory outside main().
 test-support = ["thurn-base/test-support"]

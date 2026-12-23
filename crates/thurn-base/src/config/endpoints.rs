@@ -99,7 +99,7 @@ pub fn google_dav(acct: &Account) -> bool {
 
 /// Include enabled mail-account address books and standalone CardDAV accounts.
 pub fn contact_accounts(cfg: &Config) -> Vec<Account> {
-    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.dav.as_ref().is_some_and(|d| d.enabled != Some(false))).cloned().collect();
+    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.enabled && a.dav.as_ref().is_some_and(|d| d.enabled != Some(false))).cloned().collect();
     for d in cfg.dav.iter().filter(|d| d.kind == DavKind::Carddav && d.enabled != Some(false)) {
         if let Ok(a) = cfg.pim_account(&d.name) {
             v.push(a);

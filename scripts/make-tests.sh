@@ -101,9 +101,9 @@ fi
 if selected maildir; then sh scripts/test-installed-maildir.sh --cli-only; fi
 # Built program as worker, since the test binary has none.
 if selected blitz; then
-    THURN_TEST_BLITZ_BIN=$(build_binary thurn-slint)
+    THURN_TEST_BLITZ_BIN=$(build_binary thurn)
     export THURN_TEST_BLITZ_BIN
-    workspace_test --bin thurn-slint -- --ignored --exact mail::reader::tests::html::worker_paints_and_fails_over_to_text \
+    workspace_test --bin thurn -- --ignored --exact mail::reader::tests::html::worker_paints_and_fails_over_to_text \
         compose::tests::a_reply_quotes_cleaned_html | tee "$work/case.log"
     grep -q 'test result: ok. 2 passed' "$work/case.log"
 fi

@@ -3,14 +3,14 @@
 
 # --bin without -p keeps the workspace feature set, so tests share the build.
 build: ## Build the Slint app and CLI with the incremental dev profile (default)
-	cargo build --locked --features thurn-app/test-support --bin thurn-slint --bin thurn-cli
+	cargo build --locked --features thurn-app/test-support --bin thurn --bin thurn-cli
 
 help: ## List targets and test groups
 	@awk -F ': ## ' '/^[a-z]+: ## / { printf "  %-12s %s\n", $$1, $$2 }' Makefile
 	@bash scripts/make-tests.sh help
 
 release: ## Build optimized Slint app and CLI
-	cargo build --locked --release --bin thurn-slint --bin thurn-cli
+	cargo build --locked --release --bin thurn --bin thurn-cli
 
 clean: ## Remove Cargo build artifacts
 	cargo clean

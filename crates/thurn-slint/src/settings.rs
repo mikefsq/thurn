@@ -161,7 +161,7 @@ pub fn fill_list(gui: &Gui, select: Option<&str>) {
     };
     use area::RowIcon::{Calendar, Contacts, Dot, None as Plain};
     for a in cfg.accounts.iter().filter(|a| a.mail_enabled).chain(cfg.accounts.iter().filter(|a| !a.mail_enabled)) {
-        let detail = if a.mail_enabled { a.server().to_string() } else {
+        let detail = if !a.enabled { "Account disabled".into() } else if a.mail_enabled { a.server().to_string() } else {
             let on = [(a.dav.as_ref().is_some_and(|d| d.enabled != Some(false)), "Contacts"),
                 (a.calendars_enabled(), "Calendars"), (a.tasks_enabled(), "Tasks")];
             let services: Vec<_> = on.into_iter().filter_map(|(on, name)| on.then_some(name)).collect();

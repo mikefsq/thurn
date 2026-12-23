@@ -16,6 +16,9 @@ path = "../lib.rs"
 test = false
 doctest = false
 
+[features]
+inspection = []
+
 [dependencies]
 slint.workspace = true
 

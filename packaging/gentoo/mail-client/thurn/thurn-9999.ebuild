@@ -105,7 +105,7 @@ src_test() {
 }
 
 src_install() {
-	newbin "$(cargo_target_dir)"/thurn-slint thurn
+	dobin "$(cargo_target_dir)"/thurn
 	dobin "$(cargo_target_dir)"/thurn-cli
 	domenu packaging/dev.thurn.Mail.desktop
 	doicon -s scalable packaging/dev.thurn.Mail.svg

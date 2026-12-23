@@ -43,7 +43,9 @@ impl App {
         let services = accounts || old.dav != cfg.dav;
         let service_changed = |kind| services && sources(&old, kind).ne(sources(&cfg, kind));
         let books = service_changed(DavKind::Carddav);
-        let calendars = service_changed(DavKind::Caldav);
+        let calendars = service_changed(DavKind::Caldav)
+            || old.accounts.iter().filter(|a| a.enabled && a.tasks_enabled()).map(|a| &a.name)
+                .ne(cfg.accounts.iter().filter(|a| a.enabled && a.tasks_enabled()).map(|a| &a.name));
         if books || reconnect { self.contact_sync.request(); }
         if books || identities { self.reload_contacts(); }
         let apply_invitations = !old.calendar.auto_apply && cfg.calendar.auto_apply;
@@ -119,6 +121,39 @@ pub fn registration_keys(provider: Provider) -> &'static [&'static str] {
         Provider::Google => &["client_id", "client_secret"],
         Provider::Fastmail => &["client_id"],
     }
+}
+
+#[test]
+fn disabling_an_account_excludes_all_services_without_erasing_preferences() -> anyhow::Result<()> {
+    let s = crate::headless::Session::new(2)?;
+    let mut cfg = (*s.app.cfg()).clone();
+    let account = &mut cfg.accounts[0];
+    assert!(account.enabled, "older configurations default to enabled");
+    account.cal = Some(Default::default());
+    account.dav = Some(Default::default());
+    account.tasks_enabled = Some(true);
+    let name = account.name.clone();
+    s.app.replace_settings(cfg.clone().into(), false);
+    cfg.accounts[0].enabled = false;
+    let (_, changed) = s.app.replace_settings(cfg.clone().into(), false);
+    assert!(changed.workers && changed.mailboxes && changed.calendars && changed.reminders);
+    assert!(!cfg.mail_accounts().any(|a| a.name == name));
+    assert!(!crate::addressbook::accounts(&cfg).iter().any(|a| a.name == name));
+    assert!(!crate::calendar::accounts(&cfg).iter().any(|a| a.name == name));
+    assert!(!crate::accounts::doctor_plan(&cfg).iter().any(|step| step.account == name));
+    assert!(cfg.accounts[0].require_mail().is_err());
+    assert!(cfg.accounts[0].mail_enabled && cfg.accounts[0].calendars_enabled() && cfg.accounts[0].tasks_enabled());
+    s.app.set_folders(s.app.store.folders()?);
+    assert!(!s.app.sidebar().iter().any(|n| n.key.first() == Some(&name)));
+    cfg.accounts[0].enabled = true;
+    let (_, changed) = s.app.replace_settings(cfg.clone().into(), false);
+    assert!(changed.workers && changed.mailboxes && changed.calendars);
+    assert!(cfg.mail_accounts().any(|a| a.name == name));
+    assert!(crate::addressbook::accounts(&cfg).iter().any(|a| a.name == name));
+    assert!(crate::calendar::accounts(&cfg).iter().any(|a| a.name == name));
+    s.app.set_folders(s.app.store.folders()?);
+    assert!(s.app.sidebar().iter().any(|n| n.key.first() == Some(&name)));
+    Ok(())
 }
 
 /// How much to sync, or how often.

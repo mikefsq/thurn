@@ -549,7 +549,7 @@ mod html {
     }
 
     #[test]
-    #[ignore = "requires THURN_TEST_BLITZ_BIN, a built thurn-slint"]
+    #[ignore = "requires THURN_TEST_BLITZ_BIN, a built thurn"]
     fn worker_paints_and_fails_over_to_text() -> anyhow::Result<()> {
         let deep = "<div>".repeat(200);
         let s = Session::seeded("", |db, f| {

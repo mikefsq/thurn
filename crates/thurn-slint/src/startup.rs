@@ -16,6 +16,7 @@ struct Start {
     run: Vec<String>,
     finish_archive: bool,
     check_render: bool,
+    benchmark_memory: bool,
     /// Alone, without the desktop: no single instance, alerts, tray or questions.
     dev: bool,
 }
@@ -25,10 +26,11 @@ impl Start {
         let has = |name: &str| args.iter().any(|a| a == name);
         let run: Vec<_> = args.iter().filter_map(|a| a.strip_prefix("--run=")).map(str::to_owned).collect();
         let check_render = has("--check-render");
+        let benchmark_memory = has("--benchmark-memory");
         let dev = check_render || !run.is_empty();
         let wanted = |a: &&String| if a.starts_with("--") { cfg!(target_os = "linux") && system::Action::parse(a).is_some() } else { true };
         let open = if dev { Vec::new() } else { args.iter().filter(wanted).map(|a| absolute(a)).collect() };
-        Self { open, run, finish_archive: has("--finish-archive"), check_render, dev }
+        Self { open, run, finish_archive: has("--finish-archive"), check_render, benchmark_memory, dev }
     }
 }
 
@@ -57,6 +59,12 @@ pub fn run() -> ExitCode {
     thurn_auth::secrets::use_desktop_store();
     if args.iter().any(|a| a == "--register") { return report(register()); }
     let start = Start::parse(&args);
+    if start.benchmark_memory {
+        #[cfg(all(target_os = "linux", feature = "mail"))]
+        if let Err(e) = crate::benchmark::validate() { return report(Err::<(), _>(e)); }
+        #[cfg(not(all(target_os = "linux", feature = "mail")))]
+        return report(Err::<(), _>("memory benchmark requires Linux and mail"));
+    }
     if start.check_render && let Err(e) = check_profile() {
         eprintln!("thurn: --check-render: {e:#}");
         return ExitCode::FAILURE;
@@ -100,7 +108,7 @@ fn main_loop(start: Start) -> anyhow::Result<ExitCode> {
     system::windows::watch();
 
     // The render check must prove that it worked.
-    let failed = Rc::new(Cell::new(start.check_render));
+    let failed = Rc::new(Cell::new(start.check_render || start.benchmark_memory));
     if start.check_render {
         // Covers the questions before the first window, too.
         let failed = failed.clone();
@@ -198,6 +206,8 @@ async fn open(start: Start, failed: &Rc<Cell<bool>>) -> anyhow::Result<bool> {
         gui.run(name, target);
     }
     if start.check_render { check_render(&gui, failed.clone()); }
+    #[cfg(all(target_os = "linux", feature = "mail"))]
+    if start.benchmark_memory { crate::benchmark::start(&gui, failed.clone()); }
     Ok(true)
 }
 
@@ -407,6 +417,9 @@ mod tests {
         assert!(std::path::Path::new(&start.open[actions + 1]).is_absolute());
         let shot = parse(&["--run=calendar", "x.ics"]);
         assert!(shot.dev && shot.open.is_empty() && shot.run == ["calendar"]);
+        let benchmark = parse(&["--benchmark-memory"]);
+        assert!(benchmark.benchmark_memory && !benchmark.dev && benchmark.run.is_empty());
+        assert!(!parse(&[]).benchmark_memory);
     }
 
     #[test]

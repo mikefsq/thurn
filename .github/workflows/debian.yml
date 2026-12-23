@@ -84,7 +84,7 @@ jobs:
       - name: Build the workspace, tests and binaries
         run: |
           cargo test --locked --workspace --features thurn-app/test-support --no-run
-          cargo build --locked --features thurn-app/test-support --bin thurn-slint --bin thurn-cli
+          cargo build --locked --features thurn-app/test-support --bin thurn --bin thurn-cli
       - name: Save compiled dependencies and this commit's build
         uses: ./.github/actions/cargo-deps-cache
         with:

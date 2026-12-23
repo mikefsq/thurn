@@ -22,6 +22,26 @@ fn open(s: &Session, id: i64) {
 
 fn descriptors() -> usize { std::fs::read_dir("/proc/self/fd").unwrap().count() }
 
+/// Optional allocation diagnostics, kept outside the timed workload.
+fn memory_snapshot(stage: &str) -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("THURN_SOAK_PROFILE") else { return Ok(()) };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    for name in ["smaps", "smaps_rollup", "status"] {
+        std::fs::copy(format!("/proc/self/{name}"), dir.join(format!("{stage}.{name}")))?;
+    }
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: mallinfo2 reads allocator statistics without pointer arguments.
+        let m = unsafe { libc::mallinfo2() };
+        let data = serde_json::json!({"arena": m.arena, "allocated": m.uordblks,
+            "free": m.fordblks, "mmap": m.hblkhd, "rss_kib": rss()});
+        std::fs::write(dir.join(format!("{stage}.json")), serde_json::to_vec_pretty(&data)?)?;
+        eprintln!("perf memory {stage} {data}");
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires THURN_TEST_BLITZ_BIN, run by scripts/test-performance.sh"]
 fn reader_and_windows() -> anyhow::Result<()> {
@@ -47,6 +67,7 @@ fn reader_and_windows() -> anyhow::Result<()> {
     let cycles = std::env::var("THURN_SOAK_CYCLES").map_or(Ok(10), |n| n.parse::<usize>())?;
     anyhow::ensure!(cycles > 0, "At least one cycle is required");
     let mut baseline = None;
+    memory_snapshot("before_cycles")?;
     for i in 1..=cycles {
         let id = ids[i % 20];
         open(&s, id);
@@ -78,11 +99,25 @@ fn reader_and_windows() -> anyhow::Result<()> {
         if i == 10 { baseline = Some(fds); }
         if let Some(base) = baseline { assert!(fds <= base + 12, "descriptor growth at cycle {i}: {base} to {fds}"); }
         eprintln!("perf cycle={i} rss_kib={} fds={fds} preview_pid={} closed_pid={worker}", rss(), pane.worker_pid());
+        if i == 10 || i == cycles { memory_snapshot(&format!("cycle_{i}"))?; }
     }
     if cycles >= 100 {
-        // Memory goes back after ten idle seconds.
+        // Observe memory after the normal ten-second quiet period.
         pump(&s, 12_000);
         eprintln!("perf idle_after_cycles={cycles} rss_kib={} fds={}", rss(), descriptors());
+    }
+    memory_snapshot("after_idle")?;
+    if std::env::var_os("THURN_SOAK_PROFILE").is_some() {
+        #[cfg(target_env = "gnu")]
+        // SAFETY: releases free allocator pages; no live allocations are changed.
+        unsafe { libc::malloc_trim(0); }
+        memory_snapshot("after_explicit_trim")?;
+        // Stop optional Heaptrack recording before live UI owners are destroyed.
+        // SAFETY: heaptrack exports this no-argument C function; it is absent in clean runs.
+        unsafe {
+            let stop = libc::dlsym(libc::RTLD_DEFAULT, c"heaptrack_stop".as_ptr());
+            if !stop.is_null() { std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn()>(stop)(); }
+        }
     }
     Ok(())
 }

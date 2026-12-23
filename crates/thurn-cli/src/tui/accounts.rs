@@ -83,6 +83,7 @@ impl App {
         for (i, a) in self.cfg.accounts.iter().enumerate() {
             let ids = a.identities.iter().map(|i| i.address.as_str()).collect::<Vec<_>>().join(", ");
             let sending = match &a.smtp {
+                _ if !a.enabled => "account disabled".into(),
                 _ if !a.mail_enabled => "mail disabled".into(),
                 _ if a.sends_through_graph() => "Microsoft Graph".into(),
                 Some(s) => format!("SMTP {}:{}", s.host, s.port()),

@@ -401,7 +401,7 @@ impl Config {
     }
 
     pub fn mail_accounts(&self) -> impl Iterator<Item = &Account> {
-        self.accounts.iter().filter(|a| a.mail_enabled)
+        self.accounts.iter().filter(|a| a.enabled && a.mail_enabled)
     }
 
     pub fn account(&self, name: &str) -> Result<&Account> {

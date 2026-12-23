@@ -8,24 +8,27 @@ use thurn_store::store::{Folder, Row};
 pub fn install_runtime() {
     runtime::install(Runtime {
         spawn: |task| { slint::spawn_local(task).expect("event loop"); },
-        sleep: |delay| {
-            // Slint drops waiting timers at exit. A channel would wake there and lock up on Linux.
-            let state = Rc::new((Cell::new(false), Cell::new(None::<Waker>)));
-            let (timer, fired) = (slint::Timer::default(), state.clone());
-            timer.start(slint::TimerMode::SingleShot, delay, move || {
-                fired.0.set(true);
-                if let Some(waker) = fired.1.take() { waker.wake(); }
-            });
-            Box::pin(std::future::poll_fn(move |cx| {
-                // Timer stops when dropped, so future keeps it.
-                let _ = &timer;
-                if state.0.get() { return Poll::Ready(()); }
-                state.1.set(Some(cx.waker().clone()));
-                Poll::Pending
-            }))
-        },
+        sleep,
         wake,
     });
+}
+
+/// Shared with headless UI tests: one cancellable event-loop timer, never a sleeping thread.
+pub(crate) fn sleep(delay: Duration) -> runtime::Task {
+    // Slint drops waiting timers at exit. A channel would wake there and lock up on Linux.
+    let state = Rc::new((Cell::new(false), Cell::new(None::<Waker>)));
+    let (timer, fired) = (slint::Timer::default(), state.clone());
+    timer.start(slint::TimerMode::SingleShot, delay, move || {
+        fired.0.set(true);
+        if let Some(waker) = fired.1.take() { waker.wake(); }
+    });
+    Box::pin(std::future::poll_fn(move |cx| {
+        // Timer stops when dropped, so future keeps it.
+        let _ = &timer;
+        if state.0.get() { return Poll::Ready(()); }
+        state.1.set(Some(cx.waker().clone()));
+        Poll::Pending
+    }))
 }
 
 /// Many senders cost one tick.

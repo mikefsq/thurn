@@ -65,6 +65,48 @@ fn answer(s: &Session, button: &str) {
 }
 
 #[test]
+fn account_enable_toggle_preserves_services_and_needs_no_oauth_registration() -> anyhow::Result<()> {
+    let s = Session::seeded(r#"
+[[account]]
+name = "pause-google"
+identity = [{address="pause@example.org"}]
+imap = {host="imap.gmail.com", user="pause@example.org"}
+auth = {method="oauth2", provider="google"}
+cal = {}
+dav = {}
+tasks_enabled = true
+"#, |_, _| Ok(()))?;
+    let name = "pause-google";
+    let folder = s.db.upsert_folder(name, "INBOX", None, Some("inbox"), true)?;
+    let raw = b"From: sender@example.org\r\nSubject: Kept offline\r\n\r\nBody";
+    s.db.insert_headers(folder, &[thurn_store::store::parse_header(1, raw, Some(1), raw.len() as u32, 0)])?;
+    s.gui.reload_folders();
+    s.wait(|| s.gui.folder_state.list.borrow().iter().any(|f| f.id == folder));
+    assert!(crate::mail::folders::select_folder(&s.gui, folder));
+    let cached = s.db.uids(folder)?;
+    let w = open(&s, name);
+    s.labelled(&w, "Enable account");
+    for enabled in [false, true] {
+        check(&s, &w, "enabled", enabled);
+        let status = save(&s, &w);
+        if enabled { assert!(status.starts_with("Settings applied."), "{status}"); }
+        else { assert_eq!(status, "Settings applied."); }
+        let cfg = disk(&s);
+        let account = cfg.account(name)?;
+        assert_eq!(account.enabled, enabled);
+        assert!(account.mail_enabled && account.calendars_enabled() && account.tasks_enabled());
+        assert!(account.dav.as_ref().is_some_and(|d| d.enabled != Some(false)));
+        assert!(matches!(&account.auth, Auth::Oauth2 { client_id: None, client_secret: None, .. }));
+        s.wait(|| s.gui.folder_state.list.borrow().iter().any(|f| f.id == folder) == enabled);
+        assert_eq!(s.gui.sidebar().iter().any(|n| n.key.first().is_some_and(|k| k == name)), enabled);
+        if !enabled { assert_ne!(s.gui.view.get(), thurn_app::mailbox::View::Folder(folder)); }
+        assert!(s.db.folders()?.iter().any(|f| f.id == folder), "disabling preserves the cache");
+        assert_eq!(s.db.uids(folder)?, cached);
+    }
+    Ok(())
+}
+
+#[test]
 fn every_kind_of_account_has_its_pages() -> anyhow::Result<()> {
     let s = Session::seeded(KINDS, |_, _| Ok(()))?;
     for (key, tabs) in [("first", 7), ("google", 7), ("work", 7), ("fast", 7), ("apple", 7), ("home", 1)] {

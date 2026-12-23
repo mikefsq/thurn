@@ -6,6 +6,8 @@
 
 mod addresses;
 mod app_ui;
+#[cfg(all(target_os = "linux", feature = "mail"))]
+mod benchmark;
 mod calls;
 mod clipboard;
 mod commands;

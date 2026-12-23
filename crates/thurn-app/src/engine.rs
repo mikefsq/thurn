@@ -138,7 +138,7 @@ pub fn mail_changed(old: &Config, new: &Config) -> bool {
 // Compare the enabled sources for each service separately. Moving a password
 // into secure storage changes neither the source nor its visible collections.
 pub fn sources(cfg: &Config, kind: DavKind) -> impl Iterator<Item = impl PartialEq> {
-    let linked = cfg.accounts.iter().filter_map(move |a| {
+    let linked = cfg.accounts.iter().filter(|a| a.enabled).filter_map(move |a| {
         let d = match kind { DavKind::Carddav => &a.dav, DavKind::Caldav => &a.cal }.as_ref()?;
         let url = if d.jmap { a.jmap.as_ref().map(|j| j.url.as_str()) } else { d.url.as_deref() };
         (d.enabled != Some(false)).then(|| (
@@ -153,7 +153,7 @@ pub fn sources(cfg: &Config, kind: DavKind) -> impl Iterator<Item = impl Partial
 
 pub fn addresses(cfg: &Config) -> impl Iterator<Item = (&str, bool, &str)> {
     cfg.accounts.iter().flat_map(|a| a.identities.iter()
-        .map(|i| (a.name.as_str(), a.mail_enabled, i.address.as_str())))
+        .map(|i| (a.name.as_str(), a.enabled && a.mail_enabled, i.address.as_str())))
 }
 
 pub fn mailbox_styles(cfg: &Config) -> impl Iterator<Item = (&str, &str, String)> {

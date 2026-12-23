@@ -37,7 +37,7 @@ if [ "${1:-}" = --binary ]; then
 else
     cargo test --locked --workspace --features thurn-app/test-support "$@" --test crypto_roundtrip -- --ignored --test-threads=1
     log="$work/keys.log"
-    cargo test --locked --workspace --features thurn-app/test-support "$@" --bin thurn-slint \
+    cargo test --locked --workspace --features thurn-app/test-support "$@" --bin thurn \
         tools::tests::keys_are_imported_exported_and_deleted -- --ignored --exact >"$log" 2>&1 || { cat "$log"; exit 1; }
     grep -q 'test result: ok. 1 passed' "$log"
 fi

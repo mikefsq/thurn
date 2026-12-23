@@ -214,7 +214,7 @@ def run(args, home, server, address, cli):
     power = Power(bus, "/org/freedesktop/login1")
     watcher = Watcher(bus, "/StatusNotifierWatcher")
     notifications = Notifications(bus)
-    gui = cli.with_name("thurn-slint")
+    gui = cli.with_name("thurn")
     screen = Windows()
     env = fixture.environment(home, server.server_port,
                XDG_CONFIG_HOME=str(home/"config"), XDG_DATA_HOME=str(home/"share"),
@@ -453,7 +453,7 @@ def check_render(root, address, cli):
                 body = "<div>" * 200 + body
 
             def check(error=None):
-                r = subprocess.run([cli.with_name("thurn-slint"), "--check-render"], env=env,
+                r = subprocess.run([cli.with_name("thurn"), "--check-render"], env=env,
                                    timeout=40, capture_output=True, text=True)
                 assert r.returncode == int(error is not None), (case, r.returncode, r.stderr)
                 if error:

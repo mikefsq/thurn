@@ -15,6 +15,7 @@ test = false
 doctest = false
 
 [features]
+inspection = ["thurn-slint-ui-dialogs/inspection", "thurn-slint-ui-mail?/inspection", "thurn-slint-ui-compose?/inspection", "thurn-slint-ui-calendar?/inspection", "thurn-slint-ui-tasks?/inspection", "thurn-slint-ui-contacts?/inspection", "thurn-slint-ui-settings?/inspection", "thurn-slint-ui-tools?/inspection"]
 default = ["mail", "compose", "calendar", "tasks", "contacts", "settings", "tools"]
 mail = ["dep:thurn-slint-ui-mail"]
 compose = ["dep:thurn-slint-ui-compose"]

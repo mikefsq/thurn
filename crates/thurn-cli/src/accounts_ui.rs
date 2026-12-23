@@ -177,6 +177,7 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
         let (total, unread) = counts.get(&a.name).copied().unwrap_or_default();
         println!("{}", a.label());
         println!("    ID        {}", thurn_app::config::account_id(&a.name));
+        if !a.enabled { println!("    account   disabled"); }
         if !a.mail_enabled {
             println!("    mail      disabled");
             let provider = if a.icloud_server() { "iCloud " } else { "" };

@@ -158,7 +158,7 @@ impl Config {
     /// Whether invitations received by mail account `mail_account` may go
     /// into its own calendars or a calendar account that lists it as an invitation source.
     pub fn calendar_usable_for(&self, mail_account: &str, cal_account: &str) -> bool {
-        if cal_account == LOCAL_PIM && self.account(mail_account).is_ok_and(|a| a.mail_enabled) { return true; }
+        if cal_account == LOCAL_PIM && self.account(mail_account).is_ok_and(|a| a.enabled && a.mail_enabled) { return true; }
         if cal_account == mail_account {
             return true;
         }

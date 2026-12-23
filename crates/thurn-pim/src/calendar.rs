@@ -213,7 +213,7 @@ fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Obj
 /// Accounts with calendars: mail accounts with theirs turned on, and
 /// calendars (CalDAV) accounts of their own.
 pub fn accounts(cfg: &Config) -> Vec<Account> {
-    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.calendars_enabled() || a.tasks_enabled()).cloned().collect();
+    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.enabled && (a.calendars_enabled() || a.tasks_enabled())).cloned().collect();
     for d in cfg.dav.iter().filter(|d| d.kind == crate::config::DavKind::Caldav && d.enabled != Some(false)) {
         if let Ok(a) = cfg.pim_account(&d.name) {
             v.push(a);

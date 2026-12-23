@@ -189,7 +189,7 @@ pub fn sign_in_needed(gui: &Gui, account: &str, needed: bool) {
 fn refresh_sign_ins(gui: &Gui) {
     let cfg = gui.cfg();
     let mut blocked = gui.mail.shell.blocked.borrow_mut();
-    blocked.retain(|key| cfg.account(key).is_ok_and(|a| a.mail_enabled));
+    blocked.retain(|key| cfg.account(key).is_ok_and(|a| a.enabled && a.mail_enabled));
     let rows: Vec<_> = cfg.mail_accounts().filter(|a| blocked.contains(&a.name)).map(|a| {
         let (sign_in, hint) = match a.mail_oauth() {
             Some(_) if thurn_app::oauth::missing_registration(a) => (false, "Enter OAuth credentials under Servers → Sign-in."),

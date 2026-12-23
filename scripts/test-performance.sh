@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 export THURN_KEYRING=0
 target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-export THURN_TEST_BLITZ_BIN="$target/release/thurn-slint"
+export THURN_TEST_BLITZ_BIN="$target/release/thurn"
 tests="mail::list::performance::large_mailbox mail::reader::performance::reader_and_windows"
 case "${1:-}" in
     "") ;;
@@ -16,9 +16,9 @@ case "${1:-}" in
 esac
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-cargo build --locked --release --bin thurn-slint
+cargo build --locked --release --bin thurn
 for test in $tests; do
-    cargo test --locked --release --workspace --features thurn-app/test-support --bin thurn-slint "$test" \
+    cargo test --locked --release --workspace --features thurn-app/test-support --bin thurn "$test" \
         -- --exact --ignored --nocapture >"$log" 2>&1 || { cat "$log"; exit 1; }
     cat "$log"
     grep -q 'test result: ok. 1 passed' "$log"

@@ -38,7 +38,7 @@ impl GoogleAccess {
     /// An account that has used OAuth keeps its registration when no service uses it.
     pub fn edits(&self, acct: &Account, mail: bool) -> Result<Vec<Edit>> {
         anyhow::ensure!(!mail || self.app_password != self.mail,
-            "Choose an app password or OAuth for mail, or turn off Mail on the Account tab.");
+            "Choose an app password or OAuth for mail, or turn off Mail on the Servers tab.");
         let mut edits = vec![];
         let by_password = acct.mail_oauth().is_none();
         let password_only = matches!(acct.auth, Auth::Password { .. });

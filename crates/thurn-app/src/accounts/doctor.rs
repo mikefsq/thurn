@@ -2,7 +2,7 @@ use super::*;
 
 /// Test the account's configured connections and return one result per check.
 pub async fn test(acct: &Account, paths: &Paths) -> Vec<(String, Result<()>)> {
-    if !acct.mail_enabled { return vec![]; }
+    if !acct.enabled || !acct.mail_enabled { return vec![]; }
     let mut out = Vec::new();
     let receive = async {
         if acct.receives_graph() {
@@ -79,7 +79,7 @@ pub(super) enum StepKind {
 /// Test mail accounts first, then standalone DAV services.
 pub fn doctor_plan(cfg: &Config) -> Vec<Step> {
     let mut out = vec![];
-    let mut mail: Vec<&Account> = cfg.accounts.iter().collect();
+    let mut mail: Vec<&Account> = cfg.accounts.iter().filter(|a| a.enabled).collect();
     mail.sort_by_key(|a| a.name.to_lowercase());
     for acct in mail {
         if acct.mail_enabled {
