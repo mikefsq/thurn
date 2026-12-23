@@ -1,0 +1,53 @@
+[package]
+name = "thurn-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Sign-in and credential storage for thurn"
+
+[features]
+# Local token endpoints, and credentials kept in memory outside main().
+test-support = ["thurn-base/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+form_urlencoded = "1.2.3"
+httparse = "1.10.1"
+jiff.workspace = true
+log.workspace = true
+reqwest = { workspace = true, features = ["json", "blocking"] }
+scrypt = { version = "0.12", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.3"
+tempfile.workspace = true
+thurn-base.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1.0.12"
+zeroize = "1.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2.17"
+core-foundation = "0.10"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+secret-service = { version = "6.0.0", features = ["crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography",
+] }
+
+[dev-dependencies]
+thurn-base = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+toml.workspace = true

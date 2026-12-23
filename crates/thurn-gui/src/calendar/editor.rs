@@ -685,7 +685,7 @@ impl CalendarWin {
     }
 
     fn rsvp_section(self: &Rc<Self>, people_box: &gtk::Box, existing: &Option<(Object, Occurrence)>,
-        master: Option<&thurn_dav::ical::Component>, o: &invite::Person, attendees: &[invite::Person], cancelled: bool) {
+        master: Option<&thurn_ical::ical::Component>, o: &invite::Person, attendees: &[invite::Person], cancelled: bool) {
         let Some(g) = self.gui() else { return };
         let Some((obj, occ)) = existing else { return };
         let Some(calendar) = self.calendar(obj.calendar) else { return };

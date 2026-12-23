@@ -135,7 +135,6 @@ pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
     crate::sync::supervise::push_worker(ctx, kick, None).await;
 }
 
-pub(super) const PING: u64 = 60;
 pub(crate) const PUSH_IDLE: Duration = Duration::from_secs(PING * 5 / 2);
 /// Largest push event held while waiting for its end. Real ones are a few hundred bytes.
 const MAX_PUSH_EVENT: usize = 4 << 20;

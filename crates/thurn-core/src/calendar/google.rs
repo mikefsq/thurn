@@ -94,7 +94,7 @@ impl Api {
     }
 
     pub(super) fn connect(base:&'static str,token:String)->Result<Self> {
-        let http = thurn_dav::service_http(&reqwest::Url::parse(base)?)?
+        let http = thurn_net::dav::service_http(&reqwest::Url::parse(base)?)?
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(40))
             .build()?;
@@ -118,10 +118,10 @@ impl Api {
             }
             let service=if self.base==API {"Calendar"}else{"Tasks"};
             let status = res.status();
-            let body = thurn_dav::read_limited(res, 64 << 10).await.unwrap_or_default();
+            let body = thurn_net::dav::read_limited(res, 64 << 10).await.unwrap_or_default();
             return Err(anyhow::Error::msg(status).context(Refusal(refusal(service, status, &body))));
         }
-        let bytes = thurn_dav::read_limited(res, 8 << 20).await?;
+        let bytes = thurn_net::dav::read_limited(res, 8 << 20).await?;
         if bytes.is_empty() {
             return Ok(Value::Null);
         }

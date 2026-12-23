@@ -7,9 +7,9 @@ use anyhow::{Context, Result, ensure};
 use calcard_next::{icalendar::ICalendar, jscalendar::JSCalendar};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use thurn_dav::ical::Component;
+use thurn_ical::ical::Component;
 
-pub(crate) const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+pub(crate) use thurn_net::jmap::transport::CALENDARS;
 const STATE: &str = "jmap.calendar.snapshot";
 // Bump when the same JSCalendar object produces a different local VCALENDAR.
 const PROJECTION_VERSION: u32 = 1;
@@ -532,7 +532,7 @@ async fn sync_scope_once(acct: &Account, store: &Store, scope: &Scope) -> Result
             }
             ensure!(locals.insert(key, id).is_none(), "Duplicate calendar ID");
             if updates.full {
-                missing.insert(id, s.dav_etags(thurn_dav::Kind::Calendars, id)?);
+                missing.insert(id, s.dav_etags(thurn_net::dav::Kind::Calendars, id)?);
             }
         }
         for event in updates.events.drain(..) {

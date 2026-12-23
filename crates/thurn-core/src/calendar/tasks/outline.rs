@@ -194,7 +194,7 @@ fn text(t: &mut Component, key: &str, value: &str) -> Result<()> {
     if !value.is_empty()
         && let Some(p) = t.props.iter_mut().find(|p| p.name == key)
     {
-        p.value = thurn_dav::vcard::escape(value);
+        p.value = thurn_ical::vcard::escape(value);
     } else {
         t.set_text(key, value);
     }
@@ -217,7 +217,7 @@ impl TaskEdit {
             for item in items {
                 ensure!(!item.trim().is_empty(), "Enter a category");
                 t.props
-                    .push(Prop::new("CATEGORIES", &thurn_dav::vcard::escape(item.trim())));
+                    .push(Prop::new("CATEGORIES", &thurn_ical::vcard::escape(item.trim())));
             }
         }
         if let Some(when) = self.reminder {
@@ -352,7 +352,7 @@ impl TaskEdit {
                     );
                     next = target.parent.as_deref();
                 }
-                let mut prop = Prop::new("RELATED-TO", &thurn_dav::vcard::escape(&binding.uid));
+                let mut prop = Prop::new("RELATED-TO", &thurn_ical::vcard::escape(&binding.uid));
                 prop.params.push(("RELTYPE".into(), "PARENT".into()));
                 t.props.push(prop);
             }

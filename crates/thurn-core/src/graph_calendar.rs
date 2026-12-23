@@ -14,8 +14,8 @@ use crate::graph::client::{Graph, base, endpoint, object_url};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp, civil::{Date, DateTime, Time}};
-use thurn_dav::ical::Component;
-use thurn_dav::vcard::{Prop, escape};
+use thurn_ical::ical::Component;
+use thurn_ical::vcard::{Prop, escape};
 use crate::graph::client::Operation;
 use serde_json::{Value, json};
 
@@ -224,7 +224,7 @@ pub(crate) fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
 
 fn recurrence_in(rrule: &str, local_start: DateTime, zone: Tz) -> Option<Value> {
     let start = local_start.date();
-    let rule = thurn_dav::ical::RRule::parse(rrule)?;
+    let rule = thurn_ical::ical::RRule::parse(rrule)?;
     let freq = rule.get("FREQ")?.to_ascii_uppercase();
     let interval = rule.interval().unwrap_or(1);
     let count = rule.count();
@@ -643,18 +643,7 @@ fn project(e: &Value, view: &[Value], lo: Timestamp, hi: Timestamp) -> (Componen
     (root, versions)
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Conflict { Changed, Unverifiable }
-
-impl std::fmt::Display for Conflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Changed => "The item changed on the server. Sync and try again.",
-            Self::Unverifiable => "Cannot verify the Exchange version. Sync again or explicitly overwrite the server version (--overwrite).",
-        })
-    }
-}
-impl std::error::Error for Conflict {}
+pub use thurn_net::graph::Conflict;
 
 fn valid_tag(tag: &str) -> Option<&str> {
     let opaque = tag.strip_prefix("W/").unwrap_or(tag).strip_prefix('"')?.strip_suffix('"')?;
@@ -1316,7 +1305,7 @@ mod tests {
             if !has_structured { e["onlineMeeting"] = Value::Null; }
             let now = Timestamp::now();
             let root = series_root(&e, &[], now, now);
-            let o = Object { task_key: None, graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root.to_string()).unwrap() };
+            let o = Object { task_key: None, graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_ical::ical::parse(&root.to_string()).unwrap() };
             let lo = Tz::UTC.display("2026-12-10T00:00:00Z".parse().unwrap());
             let occ = calendar::occurrences(&[o],lo,lo+SignedDuration::from_hours(24)).pop().unwrap();
             assert!(occ.description.contains("2468"));
@@ -1349,7 +1338,7 @@ mod tests {
         let lo = "2026-12-10T00:00:00Z".parse::<Timestamp>().unwrap();
         let root = series_root(&e, &[], lo, lo + SignedDuration::from_hours(24)).to_string();
         assert!(!root.contains("NEVER_CACHE_THIS"));
-        let obj = Object { task_key: None, graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root).unwrap() };
+        let obj = Object { task_key: None, graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_ical::ical::parse(&root).unwrap() };
         let start = Tz::UTC.display(lo);
         let occ = calendar::occurrences(&[obj], start, start + SignedDuration::from_hours(24)).pop().unwrap();
         assert_eq!(occ.exchange_event_id, "event/123");

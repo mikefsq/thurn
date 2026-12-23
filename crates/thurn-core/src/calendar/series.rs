@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn rule_count(rule: &str) -> Option<u32> {
-    thurn_dav::ical::RRule::parse(rule)?.count()
+    thurn_ical::ical::RRule::parse(rule)?.count()
 }
 
 pub(super) struct SplitRules {
@@ -32,7 +32,7 @@ pub(super) fn split_rules(master: &Component, instance: i64, edit: &Repeat, grap
         else { prev.strftime("%Y%m%dT%H%M%SZ").to_string() }
     };
     let mut successor = if *edit == Repeat::Keep { Repeat::of(Some(rule)) } else { edit.clone() };
-    let mut prefix = thurn_dav::ical::RRule::parse(rule).context("invalid recurrence rule")?;
+    let mut prefix = thurn_ical::ical::RRule::parse(rule).context("invalid recurrence rule")?;
     prefix.remove("COUNT");
     prefix.set("UNTIL", until);
     let mut old = prefix.to_string();
@@ -52,7 +52,7 @@ pub(super) fn split_rules(master: &Component, instance: i64, edit: &Repeat, grap
         anyhow::ensure!(next.is_some() || total == Some(before) || ended, "could not establish the next regular occurrence");
         if let Some(total) = total {
             let replace_count = |r: &str, n| -> Result<String> {
-                let mut fields = thurn_dav::ical::RRule::parse(r).context("invalid recurrence rule")?;
+                let mut fields = thurn_ical::ical::RRule::parse(r).context("invalid recurrence rule")?;
                 fields.set("COUNT", n);
                 Ok(fields.to_string())
             };

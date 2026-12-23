@@ -1,21 +1,21 @@
 //! Calendars, stored objects and the time rules that read them.
 use crate::config::LOCAL_PIM;
-use anyhow::{Context, Result};
-use jiff::civil::{Date, Time};
-use jiff::{SignedDuration, Timestamp, ToSpan, civil};
-use thurn_dav::ical::{self, Component};
-use thurn_dav::vcard::Prop;
+use anyhow::Result;
+use jiff::SignedDuration;
+use thurn_ical::ical::{self, Component};
+use thurn_ical::vcard::Prop;
 mod access;
 pub use access::*;
-pub(crate) mod recurrence;
-pub use recurrence::{DAY_CODES, NTH, describe_rule, preview_rule};
 mod tasks;
 pub use tasks::*;
-mod time;
-pub use time::*;
-mod windows_zones;
-mod zone;
-pub use zone::*;
+pub use thurn_ical::calendar::{
+    CalendarTime, DAY_CODES, NTH, Tz, at_local, day_bounds, describe_rule, local_zone, midnight, parse_ical, preview_rule, week_start,
+    when_of, zone, zone_names,
+};
+pub(crate) use thurn_ical::calendar::{
+    When, date_values, in_tz, key, parse_duration, parse_stamp, recurrence, stamps,
+    tzid_of, when, windows_zone,
+};
 
 /// Reserved account name for feed subscriptions in the index.
 pub const SUBSCRIPTIONS: &str = "#subscriptions";
@@ -113,13 +113,6 @@ impl AvailableCalendar {
             (false, true) => "Tasks", _ => "Unknown contents",
         }
     }
-}
-
-/// Resolve embedded timezone definitions when reading iCalendar text.
-pub fn parse_ical(text: &str) -> Option<Component> {
-    let mut c = ical::parse(text)?;
-    normalize_zones(&mut c);
-    Some(c)
 }
 
 pub(crate) type ImportVersions = std::collections::HashMap<String, Option<(String, String)>>;

@@ -11,7 +11,7 @@ use gtk::{gio, glib};
 use thurn_core::addressbook::{self as ab, Book, Entry};
 use thurn_core::compose::Addr;
 use thurn_core::contacts::Contact;
-use thurn_dav::vcard::Card;
+use thurn_ical::vcard::Card;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -718,7 +718,7 @@ impl AddressBook {
             if card.name() != name || card.get("FN").is_none() {
                 card.set_text("FN", &name);
                 card.props.retain(|p| p.name != "N");
-                card.props.push(thurn_dav::vcard::Prop::new("N", &format!("{};;;;", thurn_dav::vcard::escape(&name))));
+                card.props.push(thurn_ical::vcard::Prop::new("N", &format!("{};;;;", thurn_ical::vcard::escape(&name))));
             }
             let uids = self.review_members().validated()?;
             card.set_members(&uids);

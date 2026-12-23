@@ -117,7 +117,7 @@ impl Gui {
                 self.preview.hold_content();
                 self.preview.arm_read.set(true);
                 self.shown_at.set(None);
-                let (choice, original) = self.default_view().choice();
+                let (choice, original) = thurn_core::config::view_choice(self.default_view());
                 self.original.set(original);
                 (choice, self.preview.job.selection_delay(Instant::now()))
             }

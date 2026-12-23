@@ -374,6 +374,12 @@ fn append_date(ts: i64) -> Option<String> {
 }
 
 #[test]
+fn unreadable_responses_keep_only_a_reference() {
+    let parser = brief(&anyhow::anyhow!("input: [65, 66, 67]"));
+    assert!(parser.contains("reference") && !parser.contains("ABC") && !parser.contains("65, 66"));
+}
+
+#[test]
 fn imap_dates_use_utc_seconds() {
     let ts = "2026-03-01T00:30:00+05:30".parse::<jiff::Timestamp>().unwrap().as_second();
     assert_eq!(imap_date(ts), "28-Feb-2026");

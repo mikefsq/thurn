@@ -93,7 +93,7 @@ impl App {
         // Preserve the display choice while viewing the same message.
         let choice = match &self.preview {
             Some(p) if same => p.choice,
-            _ => self.cfg.view.default.choice().0,
+            _ => thurn_core::config::view_choice(self.cfg.view.default).0,
         };
         let mime = shown.map(thurn_core::attachments::PreviewMime::for_index);
         let body = match &mime {

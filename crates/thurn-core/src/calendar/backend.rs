@@ -204,7 +204,7 @@ pub(super) fn task_dav(acct:&Account) -> Result<Account> {
     let fastmail = acct.fastmail_server();
     let d=a.cal.get_or_insert_with(Default::default);
     if fastmail && (d.jmap || d.url.is_none()) {
-        d.url=thurn_dav::preset("fastmail.com",Kind::Calendars);
+        d.url=thurn_net::dav::preset("fastmail.com",Kind::Calendars);
         d.jmap=false;
     }
     anyhow::ensure!(!d.jmap && d.url.is_some(),"Configure a CalDAV server for tasks");

@@ -108,8 +108,8 @@ impl Spec {
                 calendars: self.caldav_url.is_some() && !self.calendars_disabled,
             });
             anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars || self.tasks_enabled == Some(true), "Choose Mail, Contacts, Calendars or Tasks.");
-            if self.carddav_url.is_none() { self.carddav_url = thurn_dav::preset("icloud.com", thurn_dav::Kind::Contacts); }
-            if self.caldav_url.is_none() { self.caldav_url = thurn_dav::preset("icloud.com", thurn_dav::Kind::Calendars); }
+            if self.carddav_url.is_none() { self.carddav_url = thurn_net::dav::preset("icloud.com", thurn_net::dav::Kind::Contacts); }
+            if self.caldav_url.is_none() { self.caldav_url = thurn_net::dav::preset("icloud.com", thurn_net::dav::Kind::Calendars); }
             self.contacts_disabled = !services.contacts;
             self.calendars_disabled = !services.calendars;
             if self.calendars_disabled { self.calendar_mail_accounts.clear(); }
@@ -124,7 +124,7 @@ impl Spec {
         if p == Preset::Fastmail && (self.jmap_url.is_some() || self.password.is_none() && self.password_cmd.is_none()) {
             self.jmap_contacts = self.carddav_url.is_none();
             if !self.jmap_calendars && !self.api_token && self.caldav_url.is_none() {
-                self.caldav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars);
+                self.caldav_url = thurn_net::dav::preset("fastmail.com", thurn_net::dav::Kind::Calendars);
             }
         }
         if let Some(provider) = provider
@@ -142,8 +142,8 @@ impl Spec {
 
     /// Apply the Fastmail form's service choices after setting the mail protocol and credential.
     pub fn set_fastmail_services(&mut self, native_contacts: bool, contacts_on: bool, calendars_on: bool) -> Result<()> {
-        self.carddav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Contacts);
-        self.caldav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars);
+        self.carddav_url = thurn_net::dav::preset("fastmail.com", thurn_net::dav::Kind::Contacts);
+        self.caldav_url = thurn_net::dav::preset("fastmail.com", thurn_net::dav::Kind::Calendars);
         self.set_jmap_services(native_contacts, contacts_on && (!self.api_token || native_contacts), calendars_on && (!self.api_token || self.jmap_calendars))
     }
 
@@ -213,7 +213,7 @@ impl Spec {
         }
         for (section, url) in [("dav", &self.carddav_url), ("cal", &self.caldav_url)] {
             if let Some(url) = url {
-                thurn_dav::server_url(url)?;
+                thurn_net::dav::server_url(url)?;
                 t += &format!("\n[account.{section}]\nurl = {}\n", q(url));
                 if let Some(user) = &self.dav_user { t += &format!("user = {}\n", q(user)); }
             } else if section == "dav" && self.jmap_contacts {

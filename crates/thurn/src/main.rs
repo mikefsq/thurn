@@ -230,6 +230,7 @@ fn no_profile(cmd: Option<&str>) -> bool {
 
 fn main() -> std::process::ExitCode {
     thurn_core::configure_allocator();
+    thurn_core::secrets::use_desktop_store();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

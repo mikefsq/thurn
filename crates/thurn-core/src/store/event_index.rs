@@ -161,7 +161,7 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?.context("Task changed or was deleted. Refresh the list and try again.")?;
         ensure!(!other, "This task ID appears in multiple resources. Cannot safely change one task.");
-        let ical = thurn_dav::ical::parse_for_edit(&data)
+        let ical = thurn_ical::ical::parse_for_edit(&data)
             .context("Cannot safely edit this malformed calendar resource.")?;
         Ok(Object { task_key: None, id, calendar, url: url.into(), etag: etag.into(), ical, graph: Default::default() })
     }

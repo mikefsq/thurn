@@ -22,7 +22,7 @@ impl Store {
             let ical = op
                 .draft
                 .as_deref()
-                .and_then(thurn_dav::ical::parse_for_edit)
+                .and_then(thurn_ical::ical::parse_for_edit)
                 .context("Invalid draft")?;
             Object {
                 calendar: c.id,
@@ -50,7 +50,7 @@ impl Store {
         same_fields: SameFields,
     ) -> Result<String> {
         let id = crate::ids::new_uid();
-        let parent = draft.and_then(thurn_dav::ical::parse_for_edit).and_then(|r| {
+        let parent = draft.and_then(thurn_ical::ical::parse_for_edit).and_then(|r| {
             r.children_named("VTODO")
                 .find(|t| t.text("UID") == uid)
                 .and_then(crate::model::calendar::task_parent)
@@ -98,7 +98,7 @@ impl Store {
         let parent = op
             .draft
             .as_deref()
-            .and_then(thurn_dav::ical::parse_for_edit)
+            .and_then(thurn_ical::ical::parse_for_edit)
             .and_then(|r| {
                 r.children_named("VTODO")
                     .find(|t| t.text("UID") == op.uid)
@@ -365,11 +365,11 @@ impl Store {
                         WHERE d.prerequisite=? AND t.state='pending' AND d.destination IS NULL")?;
                     for row in q.query_map([&op.id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
                         let (id,data)=row?;
-                        let mut root=thurn_dav::ical::parse_for_edit(&data).context("Invalid child draft")?;
+                        let mut root=thurn_ical::ical::parse_for_edit(&data).context("Invalid child draft")?;
                         for item in root.children.iter_mut().filter(|t|t.name=="VTODO"){
                             for p in &mut item.props{
                                 if p.name=="RELATED-TO" && p.param("RELTYPE")==Some("PARENT") && p.text()==op.uid{
-                                    p.value=thurn_dav::vcard::escape(uid);
+                                    p.value=thurn_ical::vcard::escape(uid);
                                 }
                             }
                         }

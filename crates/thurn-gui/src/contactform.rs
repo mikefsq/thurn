@@ -3,8 +3,8 @@
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use thurn_dav::contact::{self, Address, Field};
-use thurn_dav::vcard::Card;
+use thurn_ical::contact::{self, Address, Field};
+use thurn_ical::vcard::Card;
 use std::cell::RefCell;
 use std::rc::Rc;
 

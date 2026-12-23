@@ -15,7 +15,7 @@ pub fn entries(store: &Store, books: &[Book]) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for book in books {
         entries.extend(store.cards(Some(book.id))?.into_iter().filter_map(|r| Some(Entry {
-            id: r.id, book: r.collection, url: r.url, etag: r.etag, card: thurn_dav::vcard::parse(&r.data)?,
+            id: r.id, book: r.collection, url: r.url, etag: r.etag, card: thurn_ical::vcard::parse(&r.data)?,
         })));
     }
     Ok(entries)

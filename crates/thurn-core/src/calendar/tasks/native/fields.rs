@@ -80,7 +80,7 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
                 .filter_map(Value::as_str)
             {
                 t.props
-                    .push(Prop::new("CATEGORIES", &thurn_dav::vcard::escape(category)));
+                    .push(Prop::new("CATEGORIES", &thurn_ical::vcard::escape(category)));
             }
             if v["isReminderOn"] == true
                 && let Some(TaskDate::Time { local, zone: name }) = graph_time(&v["reminderDateTime"])?
@@ -109,7 +109,7 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
             );
             t.set_text("DESCRIPTION", v["description"].as_str().unwrap_or_default());
             for p in related(v) {
-                t.props.push(Prop::new("RELATED-TO", &thurn_dav::vcard::escape(p)));
+                t.props.push(Prop::new("RELATED-TO", &thurn_ical::vcard::escape(p)));
             }
             if let Some(n) = v["priority"].as_u64() {
                 t.set_text("PRIORITY", &n.to_string());
@@ -155,7 +155,7 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
             for date in overrides.keys().take(8) {
                 t.props.push(Prop::new(
                     "X-THURN-REPEAT-INFO",
-                    &thurn_dav::vcard::escape(&format!("Exception · {date}")),
+                    &thurn_ical::vcard::escape(&format!("Exception · {date}")),
                 ));
             }
         }

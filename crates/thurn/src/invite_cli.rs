@@ -448,7 +448,7 @@ fn recurring_on_matches_current_lookups() {
         let o = calendar::Object {
             task_key: None,
             graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(),
-            ical: thurn_dav::ical::parse(&format!("BEGIN:VCALENDAR\n{events}END:VCALENDAR\n")).unwrap(),
+            ical: thurn_ical::ical::parse(&format!("BEGIN:VCALENDAR\n{events}END:VCALENDAR\n")).unwrap(),
         };
         for &n in days {
             let day = Date::new(2026, 3, n).unwrap();

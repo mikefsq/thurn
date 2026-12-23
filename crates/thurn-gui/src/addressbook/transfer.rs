@@ -73,7 +73,7 @@ impl AddressBook {
             };
             let bytes = match result { Ok((bytes, _)) => bytes, Err(e) => return error(e.message()) };
             let cards = gio::spawn_blocking(move || {
-                std::str::from_utf8(&bytes).ok().map(|s| thurn_dav::vcard::parse_all(s.trim_start_matches('\u{feff}')))
+                std::str::from_utf8(&bytes).ok().map(|s| thurn_ical::vcard::parse_all(s.trim_start_matches('\u{feff}')))
             }).await;
             // A desktop open request can supply several files before the books have loaded.
             while me.loading.get() && me.current() { glib::timeout_future(std::time::Duration::from_millis(10)).await; }

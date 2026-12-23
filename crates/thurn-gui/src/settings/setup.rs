@@ -36,11 +36,11 @@ pub(crate) fn install_welcome(gui: &Rc<Gui>) {
         ("Open or create a local Maildir", SetupType::Local),
         (
             "Add calendars only",
-            SetupType::Dav(thurn_dav::Kind::Calendars),
+            SetupType::Dav(thurn_net::dav::Kind::Calendars),
         ),
         (
             "Add contacts only",
-            SetupType::Dav(thurn_dav::Kind::Contacts),
+            SetupType::Dav(thurn_net::dav::Kind::Contacts),
         ),
     ] {
         let button = gtk::Button::with_label(label);

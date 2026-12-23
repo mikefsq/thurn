@@ -1,6 +1,6 @@
 //! Address book rows and people known from mail.
 use super::mail::Addr;
-use thurn_dav::vcard::Card;
+use thurn_ical::vcard::Card;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contact {

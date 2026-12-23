@@ -58,7 +58,7 @@ pub struct Details {
 }
 
 impl Details {
-    pub(crate) fn dav(col: &thurn_dav::Collection) -> Self {
+    pub(crate) fn dav(col: &thurn_net::dav::Collection) -> Self {
         let d = &col.discovery;
         let failed = d.privileges.status.is_some_and(|s| s != 404);
         let allow = |p| if d.proxy_readonly { Some(false) } else { d.privileges.allows(p) };

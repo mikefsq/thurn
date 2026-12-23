@@ -51,7 +51,8 @@ async-channel = "2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gio = { version = "0.21", features = ["v2_74"] } # ListStore::find
 thurn-core.workspace = true
-thurn-dav.workspace = true
+thurn-net.workspace = true
+thurn-ical.workspace = true
 thurn-render.workspace = true
 log.workspace = true
 mail-parser.workspace = true

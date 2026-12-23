@@ -358,7 +358,7 @@ pub(super) fn set_people(ev: &mut Component, account: &str, from: &Addr, invitee
             }
         }
     }
-    ev.set_raw(X_ACCOUNT, &[], &thurn_dav::vcard::escape(account));
+    ev.set_raw(X_ACCOUNT, &[], &thurn_ical::vcard::escape(account));
     ev.set_raw(X_FROM, &[], &format!("mailto:{}", from.email));
 }
 

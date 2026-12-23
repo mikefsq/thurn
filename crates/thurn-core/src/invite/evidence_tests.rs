@@ -1,5 +1,5 @@
 use super::*;
-use thurn_dav::ical;
+use thurn_ical::ical;
 use super::test_support::*;
 
 #[test]

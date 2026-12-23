@@ -742,7 +742,7 @@ mod tests {
             let cal = s.upsert_calendar("test", "remote", "Calendar", "", false, false)?;
             s.put_event(cal, "event", "etag", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTART:20270101T090000Z\r\nSUMMARY:Lunch\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")?;
             let book = s.upsert_book("test", "remote", "People")?;
-            s.put_card(book, "card", "etag", &thurn_dav::vcard::Card::new("person", "Robin").to_string())?;
+            s.put_card(book, "card", "etag", &thurn_ical::vcard::Card::new("person", "Robin").to_string())?;
             fs::create_dir_all(paths.tokens())?;
             let token = paths.tokens().join("test.json");
             fs::write(&token, "fixture")?;
@@ -1192,9 +1192,9 @@ mod tests {
                 b,
                 "robin",
                 "etag",
-                &thurn_dav::vcard::Card::new("person", "Robin").to_string(),
+                &thurn_ical::vcard::Card::new("person", "Robin").to_string(),
             )?;
-            let mut group = thurn_dav::vcard::Card::new_group("group", "Friends");
+            let mut group = thurn_ical::vcard::Card::new_group("group", "Friends");
             group.set_members(&["person".to_owned()]);
             s.put_card(b, "group", "etag", &group.to_string())?;
             local_pim::create_book(&paths, "People")?;
@@ -1296,7 +1296,7 @@ mod tests {
                 id,
                 "card",
                 "etag",
-                &thurn_dav::vcard::Card::new("late", "Robin").to_string(),
+                &thurn_ical::vcard::Card::new("late", "Robin").to_string(),
             )?;
             Ok(())
         })?;

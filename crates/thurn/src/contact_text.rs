@@ -1,4 +1,4 @@
-use thurn_dav::vcard::Card;
+use thurn_ical::vcard::Card;
 
 /// A card as lines of "label: value".
 pub(crate) fn describe(c: &Card, include_name_parts: bool) -> String {
@@ -46,7 +46,7 @@ pub(crate) fn describe(c: &Card, include_name_parts: bool) -> String {
 
 #[test]
 fn structured_names_and_details() {
-    let card = thurn_dav::vcard::parse("BEGIN:VCARD\nVERSION:3.0\nFN:Ann Lee\nN:Lee;Ann;;;\nEMAIL;TYPE=WORK:a@work.test\nEMAIL;TYPE=HOME:a@home.test\nTEL;TYPE=WORK:555\nADR;TYPE=HOME:;;Main;Paris;;;France\nNOTE:Hello\nEND:VCARD\n").unwrap();
+    let card = thurn_ical::vcard::parse("BEGIN:VCARD\nVERSION:3.0\nFN:Ann Lee\nN:Lee;Ann;;;\nEMAIL;TYPE=WORK:a@work.test\nEMAIL;TYPE=HOME:a@home.test\nTEL;TYPE=WORK:555\nADR;TYPE=HOME:;;Main;Paris;;;France\nNOTE:Hello\nEND:VCARD\n").unwrap();
     let details = "  phone (work): 555\n  email (work): a@work.test\n  email (home): a@home.test\n  address (home): Main, Paris, France\n  note: Hello\n";
     assert_eq!(describe(&card, true), format!("Ann Lee\n  name: Ann |  | Lee\n{details}"));
     assert_eq!(describe(&card, false), format!("Ann Lee\n{details}"));

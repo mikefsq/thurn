@@ -11,7 +11,7 @@ use crate::jmap::collections::{CollectionApi, array, field, revision, pointer_es
 use calcard_next::{jscontact::JSContact, vcard::VCard};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use thurn_dav::vcard::Card;
+use thurn_ical::vcard::Card;
 
 const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 const STATE: &str = "jmap.contacts.snapshot";
@@ -73,7 +73,7 @@ async fn sync_with(acct: &Account, paths: &Paths, c: &CollectionApi) -> Result<u
         for book in array(&books, "list")? {
             let id = field(book, "id")?;
             let local = s.upsert_book(&acct.name, id, field(book, "name")?)?;
-            missing.insert(local, s.dav_etags(thurn_dav::Kind::Contacts, local)?);
+            missing.insert(local, s.dav_etags(thurn_net::dav::Kind::Contacts, local)?);
             book_ids.insert(id, local);
         }
         let mut changed = 0;
@@ -215,7 +215,7 @@ mod tests {
         let remote = json!({"@type":"Card","version":"1.0","uid":"test-id",
             "name":{"full":"Test Person"},"emails":{"a/b":{"address":"old@example.org"}},
             "x-example:private":{"key":42}});
-        let before = thurn_dav::vcard::parse(&as_vcard(&remote).unwrap()).unwrap();
+        let before = thurn_ical::vcard::parse(&as_vcard(&remote).unwrap()).unwrap();
         let mut after = before.clone();
         let email = after.props.iter_mut().find(|p| p.name == "EMAIL").unwrap();
         email.value = "new@example.org".into();
@@ -239,7 +239,7 @@ mod tests {
         let js = as_js(&group).unwrap();
         assert_eq!(js["kind"], "group");
         assert_eq!(js["members"].as_object().unwrap().len(), 1);
-        let back = thurn_dav::vcard::parse(&as_vcard(&js).unwrap()).unwrap();
+        let back = thurn_ical::vcard::parse(&as_vcard(&js).unwrap()).unwrap();
         assert!(back.is_group());
         assert_eq!(back.members(), group.members());
     }

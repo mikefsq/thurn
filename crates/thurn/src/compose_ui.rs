@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail};
 use crate::terminal::{print, println};
 use thurn_core::{Paths, PrivateText, compose::Draft, config::Config};
-use thurn_dav::vcard::Card;
+use thurn_ical::vcard::Card;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -96,7 +96,7 @@ pub(crate) fn edit_contact(paths: &Paths, old: &Card) -> Result<Option<Card>> {
 }
 
 fn edited_card(old: &Card, text: &str) -> Result<Option<Card>> {
-    let card = thurn_dav::vcard::parse(text).context("that isn't a vCard any more; nothing saved")?;
+    let card = thurn_ical::vcard::parse(text).context("that isn't a vCard any more; nothing saved")?;
     Ok((&card != old).then_some(card))
 }
 

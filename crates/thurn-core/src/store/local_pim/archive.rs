@@ -56,7 +56,7 @@ pub(crate) fn archive_collections(
             let mut query =
                 s.db.prepare("SELECT data FROM events WHERE calendar=?1 ORDER BY id")?;
             for data in query.query_map([cal.id], |r| r.get::<_, String>(0))? {
-                let mut root = thurn_dav::ical::parse(&data?)
+                let mut root = thurn_ical::ical::parse(&data?)
                     .filter(|r| r.name == "VCALENDAR")
                     .with_context(|| {
                         format!("Cannot read an item in {title}. Sync the calendar again.")
@@ -99,7 +99,7 @@ pub(crate) fn archive_collections(
                 s.db.prepare("SELECT data FROM cards WHERE book=?1 ORDER BY id")?;
             for data in query.query_map([book.id], |r| r.get::<_, String>(0))? {
                 let mut data = data?;
-                let mut card = thurn_dav::vcard::parse(&data).with_context(|| {
+                let mut card = thurn_ical::vcard::parse(&data).with_context(|| {
                     format!("Cannot read a contact in {title}. Sync the address book again.")
                 })?;
                 if card.uid().is_empty() {

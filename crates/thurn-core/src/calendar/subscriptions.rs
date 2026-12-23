@@ -28,7 +28,7 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
                 continue;
             }
         };
-        let http = thurn_dav::service_http(&endpoint)?
+        let http = thurn_net::dav::service_http(&endpoint)?
             .redirect(crate::secure_redirects())
             .timeout(std::time::Duration::from_secs(60))
             .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
@@ -41,7 +41,7 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
             Ok(r) if r.status() == reqwest::StatusCode::NOT_MODIFIED => store.set_calendar_state(id, &etag, &now.to_string())?,
             Ok(r) if r.status().is_success() => {
                 let tag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                let body = match thurn_dav::read_limited(r, thurn_dav::MAX_RESPONSE).await {
+                let body = match thurn_net::dav::read_limited(r, thurn_net::dav::MAX_RESPONSE).await {
                     Ok(body) => String::from_utf8_lossy(&body).into_owned(),
                     Err(e) => { errors.push(format!("{}: {e}", s.name)); continue; }
                 };

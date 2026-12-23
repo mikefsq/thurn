@@ -22,14 +22,14 @@ pub(crate) use interactive::*;
 
 pub(crate) mod body_batch;
 pub(crate) mod cache;
-pub(crate) mod transfer;
+pub(crate) use thurn_net::transfer;
 mod local;
 mod moves;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod trim;
-pub mod network;
+pub use thurn_net::network;
 pub mod search;
 use network::Network;
 
@@ -603,7 +603,7 @@ pub(crate) trait Remote: Send {
     fn fetch_message(&mut self, target: &CapturedTarget) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }
 
-pub(crate) mod retry;
+pub(crate) use thurn_net::retry;
 use retry::backoff;
 
 

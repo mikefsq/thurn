@@ -1,7 +1,7 @@
 //! People and activity records of calendar mail.
 use super::mail::Addr;
 use jiff::Timestamp;
-use thurn_dav::{ical::Component, vcard::Prop};
+use thurn_ical::{ical::Component, vcard::Prop};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Person {

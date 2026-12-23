@@ -13,7 +13,7 @@ use thurn_core::compose::Addr;
 use thurn_core::config::Config;
 use thurn_core::send::block_on;
 use thurn_core::store::Store;
-use thurn_dav::vcard::Card;
+use thurn_ical::vcard::Card;
 
 pub enum Outcome {
     Stay,

@@ -5,6 +5,7 @@ use thurn_core::secrets;
 #[test]
 #[ignore = "requires explicit Keychain access on a disposable macOS runner"]
 fn keychain_round_trip() -> anyhow::Result<()> {
+    secrets::use_desktop_store();
     assert!(std::env::var_os("THURN_HOME").is_some() && secrets::enabled());
     assert!(secrets::available());
 

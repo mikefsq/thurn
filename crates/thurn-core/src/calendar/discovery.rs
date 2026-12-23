@@ -19,7 +19,7 @@ pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalend
     Ok(rows)
 }
 
-fn dav_calendar(acct: &Account, col: &thurn_dav::Collection) -> Option<AvailableCalendar> {
+fn dav_calendar(acct: &Account, col: &thurn_net::dav::Collection) -> Option<AvailableCalendar> {
     let details = Details::dav(col);
     let mut components = col.components.clone();
     if google_dav(acct) {
@@ -112,7 +112,7 @@ async fn sync_tasks(acct:&Account,paths:&Paths,archiving:bool,mut outcome:crate:
     Ok(outcome)
 }
 
-async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collection>, Result<()>)> {
+async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_net::dav::Collection>, Result<()>)> {
     let mut found = c.collections(Kind::Calendars).await?;
     // Delegated calendars use the owner's name and the permissions they granted.
     let delegated = c.delegated().await;
@@ -127,7 +127,7 @@ async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collecti
                             listed.writable = false;
                         }
                     } else {
-                        found.push(thurn_dav::Collection { name: format!("{owner}: {}", col.name), ..col.clone() });
+                        found.push(thurn_net::dav::Collection { name: format!("{owner}: {}", col.name), ..col.clone() });
                     }
                 }
             }
@@ -191,7 +191,7 @@ fn prune_dav(store: &Store, account: &str, cached: Vec<crate::store::CalendarRow
 
 /// Keep cached delegation information if discovery fails so a partial listing cannot remove shared
 /// calendars.
-pub(super) fn keep_delegated(cached: &[crate::store::CalendarRow], account: &str, found: &mut [thurn_dav::Collection]) -> Vec<i64> {
+pub(super) fn keep_delegated(cached: &[crate::store::CalendarRow], account: &str, found: &mut [thurn_net::dav::Collection]) -> Vec<i64> {
     let mut keep = vec![];
     for r in cached.iter().filter(|r| r.account == account && r.delegated) {
         match found.iter_mut().find(|f| f.url == r.url) {

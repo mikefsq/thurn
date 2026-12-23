@@ -7,7 +7,7 @@ use thurn_core::addressbook::{self, Book, Entry};
 use thurn_core::config::Config;
 use thurn_core::send::block_on;
 use thurn_core::store::Store;
-use thurn_dav::vcard::{self, Card};
+use thurn_ical::vcard::{self, Card};
 
 pub fn run(profile: crate::Profile, args: &[String]) -> Result<()> {
     let cmd = args.first().map_or("sync", String::as_str);

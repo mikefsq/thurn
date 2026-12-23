@@ -760,7 +760,7 @@ fn sidebar_keeps_mail_layout_and_selection() -> anyhow::Result<()> {
     store::local_pim::import_cards(
         &g.paths,
         &book,
-        vec![thurn_dav::vcard::Card::new("one", "Georgia")],
+        vec![thurn_ical::vcard::Card::new("one", "Georgia")],
     )?;
     let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
     thurn_core::send::block_on(cal::create_collection(

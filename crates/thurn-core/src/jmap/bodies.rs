@@ -25,7 +25,7 @@ impl Downloader {
 
     pub(super) fn http_client(base: &str, mut headers: reqwest::header::HeaderMap, idle: Duration) -> Result<reqwest::Client> {
         headers.remove(reqwest::header::CONTENT_TYPE);
-        Ok(thurn_dav::service_http(&reqwest::Url::parse(base)?)?
+        Ok(thurn_net::dav::service_http(&reqwest::Url::parse(base)?)?
             .default_headers(headers)
             .redirect(crate::secure_redirects())
             .tcp_keepalive(Duration::from_secs(60))
@@ -53,7 +53,7 @@ impl Downloader {
             }
             if resp.status() == reqwest::StatusCode::BAD_REQUEST && attempt < 7 {
                 // Back off when JMAP reports a concurrency or request limit.
-                let body = thurn_dav::read_limited(resp, 1 << 20).await.context("Reading JMAP download error response")?;
+                let body = thurn_net::dav::read_limited(resp, 1 << 20).await.context("Reading JMAP download error response")?;
                 let body = String::from_utf8_lossy(&body);
                 if body.contains("error:limit") {
                     sleep(wait).await;

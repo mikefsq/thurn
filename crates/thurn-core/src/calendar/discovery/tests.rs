@@ -4,7 +4,7 @@ use super::keep_delegated;
 fn discovery_cannot_prune_a_list_created_while_it_was_running() -> anyhow::Result<()> {
     let (_dir, ctx, store, ..) = crate::sync::maildir_tests::fixture();
     let add = |url: &str| {
-        let col = thurn_dav::Collection { url: url.into(), components: vec!["VTODO".into()], ..Default::default() };
+        let col = thurn_net::dav::Collection { url: url.into(), components: vec!["VTODO".into()], ..Default::default() };
         store.discover_calendar("test", &super::dav_calendar(&ctx.acct, &col).unwrap(), "")
     };
     add("/removed/")?;
@@ -29,8 +29,8 @@ fn failed_delegate_discovery_keeps_cached_delegated_calendars() {
     let cached = [row(1, "a", "/mine/", false), row(2, "a", "/alice/", true), row(3, "a", "/shared/", true),
                   row(4, "b", "/bob/", true), row(5, "a", "/gone/", false)];
     let mut found = vec![
-        thurn_dav::Collection { url: "/mine/".into(), ..Default::default() },
-        thurn_dav::Collection { url: "/shared/".into(), ..Default::default() },
+        thurn_net::dav::Collection { url: "/mine/".into(), ..Default::default() },
+        thurn_net::dav::Collection { url: "/shared/".into(), ..Default::default() },
     ];
     assert_eq!(keep_delegated(&cached, "a", &mut found), [2]);
     assert!(!found[0].delegated && found[1].delegated);
@@ -39,13 +39,13 @@ fn failed_delegate_discovery_keeps_cached_delegated_calendars() {
 #[test]
 fn privileges_apply_to_the_right_collection_and_survive_rediscovery() -> anyhow::Result<()> {
     let (_dir, ctx, store, ..) = crate::sync::maildir_tests::fixture();
-    let mut col = thurn_dav::Collection { url: "https://example.org/home/work/".into(),
+    let mut col = thurn_net::dav::Collection { url: "https://example.org/home/work/".into(),
         writable: true, ..Default::default() };
     col.discovery.owned = Some(true);
     col.discovery.direct_child = true;
     col.discovery.parent.names = Some(vec!["bind".into()]);
     col.discovery.privileges.names = Some(vec!["read".into(), "unbind".into(), "write-properties".into(), "read-acl".into()]);
-    let save = |col: &thurn_dav::Collection| store.discover_calendar("test", &super::dav_calendar(&ctx.acct, col).unwrap(), "").map(|v| v.0);
+    let save = |col: &thurn_net::dav::Collection| store.discover_calendar("test", &super::dav_calendar(&ctx.acct, col).unwrap(), "").map(|v| v.0);
     let cached = || super::calendars(&store).unwrap().pop().unwrap();
     let id = save(&col)?;
     store.set_calendar_visible(id, false)?;
@@ -69,7 +69,7 @@ fn privileges_apply_to_the_right_collection_and_survive_rediscovery() -> anyhow:
         assert_eq!(c.details.rights.edit, None);
         assert_eq!(c.can_edit(), status != Some(403));
     }
-    col.discovery.privileges = thurn_dav::Privileges { names: Some(vec![]), status: None };
+    col.discovery.privileges = thurn_net::dav::Privileges { names: Some(vec![]), status: None };
     save(&col)?;
     assert_eq!(cached().details.rights.edit, Some(false));
     col.discovery.privileges.names = Some(vec!["all".into()]);
@@ -85,7 +85,7 @@ fn privileges_apply_to_the_right_collection_and_survive_rediscovery() -> anyhow:
 fn browse_distinguishes_unrestricted_dav_from_failed_or_excluded_task_discovery() {
     let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
     let mut acct = ctx.acct.clone();
-    let mut col = thurn_dav::Collection::default();
+    let mut col = thurn_net::dav::Collection::default();
     col.discovery.component_status = Some(403);
     assert_eq!(super::dav_calendar(&acct, &col).unwrap().contents(), "Unknown contents");
     col.discovery.component_status = Some(404);
@@ -103,7 +103,7 @@ fn browse_distinguishes_unrestricted_dav_from_failed_or_excluded_task_discovery(
 #[test]
 fn sync_choice_is_local_and_survives_lost_access() -> anyhow::Result<()> {
     let (_dir, ctx, store, ..) = crate::sync::maildir_tests::fixture();
-    let col = thurn_dav::Collection { url:"https://example.org/home/list/".into(), writable:true,
+    let col = thurn_net::dav::Collection { url:"https://example.org/home/list/".into(), writable:true,
         components:vec!["VEVENT".into(),"VTODO".into()], ..Default::default() };
     let mut remote = super::dav_calendar(&ctx.acct, &col).unwrap();
     let cached = || super::calendars(&store).unwrap().pop().unwrap();
@@ -126,7 +126,7 @@ fn sync_choice_is_local_and_survives_lost_access() -> anyhow::Result<()> {
     remote.details.rights.read = Some(false);
     store.discover_calendar("test", &remote, "")?;
     assert_eq!(store.calendar_reminders_since(&c)?, i64::MAX);
-    assert_eq!(store.dav_state(thurn_dav::Kind::Calendars,c.id)?, Default::default());
+    assert_eq!(store.dav_state(thurn_net::dav::Kind::Calendars,c.id)?, Default::default());
     remote.details.rights.read = Some(true);
     store.discover_calendar("test", &remote, "")?;
     assert!((1..i64::MAX).contains(&store.calendar_reminders_since(&c)?));

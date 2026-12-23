@@ -86,8 +86,8 @@ impl MessageWindow {
             #[cfg(feature = "blitz")]
             html,
             row,
-            choice: Cell::new(gui.default_view().choice().0),
-            original: Cell::new(gui.default_view().choice().1),
+            choice: Cell::new(thurn_core::config::view_choice(gui.default_view()).0),
+            original: Cell::new(thurn_core::config::view_choice(gui.default_view()).1),
             conversation,
         });
         w.update_window_title(gui);

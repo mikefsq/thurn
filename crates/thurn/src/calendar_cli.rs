@@ -368,7 +368,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
         Some("import") => {
             let file = &p[0];
             let text = std::fs::read_to_string(file)?;
-            let text = thurn_dav::vcalendar::upgrade(&text)?;
+            let text = thurn_ical::vcalendar::upgrade(&text)?;
             let cal = if opts.get("calendar").is_none() && calendar::parse_ical(&text).is_some_and(|root|
                 root.children_named("VEVENT").next().is_none() && root.children_named("VTODO").next().is_some()) {
                 let cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?;

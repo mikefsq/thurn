@@ -42,7 +42,7 @@ fn signature_and_origin_binding() -> Result<()> {
     let (_dir, paths, _, mut s, _) = fixture()?;
     assert!(Accounts::load(&paths)?.sending("a", None)?.is_none());
     assert!(
-        s.signed_get(
+        s.remote().signed_get(
             "synthetic",
             "/bucket/thurn/files/0123456789abcdef0123456789abcdef",
             "20261219T131415Z",
@@ -617,7 +617,7 @@ fn recipient_needs_no_storage_account_and_never_resigns_inbox_mail() -> Result<(
         "https://s3.private.example",
     ] {
         s.endpoint = endpoint.into();
-        let url = s.signed_get("example", path, "20261219T131415Z", 86400);
+        let url = s.remote().signed_get("example", path, "20261219T131415Z", 86400);
         let body = format!(
             "Shared file: report.pdf (1 bytes)\r\nDownload until tomorrow\r\n{url}\r\nSHA-256: {}",
             sha_hex(b"x")
@@ -847,7 +847,7 @@ impl Fake {
 fn owned(fields: std::collections::BTreeMap<&'static str, String>) -> Fields {
     fields.into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
-impl objects::ObjectStore for Fake {
+impl ObjectStore for Fake {
     // Size hint ignored, so share rules must compare size themselves.
     async fn list(
         &self,

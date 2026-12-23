@@ -2,9 +2,8 @@
 //! recheck the exact source before changing it. Never resurrect a retired public key.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
-use futures::{Stream, StreamExt, TryStreamExt};
-use std::collections::{BTreeMap, BTreeSet};
+use futures::{StreamExt, TryStreamExt};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -137,45 +136,6 @@ pub(super) fn date(t: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Raw bucket operations. Share rules stay in `Storage`.
-// `pub` only because `Storage` is. Private module keeps trait inside `sharing`.
-pub trait ObjectStore: Send + Sync {
-    /// `size` only spares metadata reads. Callers still compare real size.
-    fn list(
-        &self,
-        prefix: &str,
-        size: Option<u64>,
-        probe: bool,
-    ) -> impl Future<Output = Result<BTreeSet<String>>> + Send;
-    /// Response headers, lowercase names.
-    fn head(&self, key: &str) -> impl Future<Output = Result<BTreeMap<String, String>>> + Send;
-    /// True only when storage reports no such object.
-    fn missing(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
-    /// Declared length and body chunks.
-    fn get(
-        &self,
-        key: &str,
-    ) -> impl Future<Output = Result<(Option<u64>, impl Stream<Item = Result<Bytes>> + Send)>> + Send;
-    fn put(
-        &mut self,
-        key: &str,
-        file: tokio::fs::File,
-        size: u64,
-        sha256: &str,
-        fields: BTreeMap<&'static str, String>,
-    ) -> impl Future<Output = Result<()>> + Send;
-    /// Copy only while source still has `etag`.
-    fn copy(
-        &self,
-        from: &str,
-        etag: &str,
-        to: &str,
-        fields: BTreeMap<&'static str, String>,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn delete(&self, key: &str) -> impl Future<Output = Result<()>> + Send;
-    fn signed_get(&self, key: &str, date: &str, seconds: u32) -> String;
-}
-
 pub struct Storage<R = s3::S3> {
     pub(super) s: Settings,
     pub(super) remote: R,
@@ -188,7 +148,7 @@ fn parts(s: &Settings, key: &str) -> Option<(String, bool)> {
 impl Storage {
     pub(super) fn new(s: Settings, secret: zeroize::Zeroizing<String>) -> Result<Self> {
         Ok(Self {
-            remote: s3::S3::new(s.clone(), secret)?,
+            remote: s3::S3::new(s.remote(), secret)?,
             s,
         })
     }

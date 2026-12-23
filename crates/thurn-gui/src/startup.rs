@@ -153,6 +153,7 @@ pub(super) fn run() -> glib::ExitCode {
     }
     profile::enable();
     thurn_core::configure_allocator();
+    thurn_core::secrets::use_desktop_store();
     if args.iter().any(|a| a == "--register") {
         return match register() {
             Ok(()) => glib::ExitCode::SUCCESS,

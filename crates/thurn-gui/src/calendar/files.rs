@@ -31,7 +31,7 @@ impl CalendarWin {
                 Err(e) => return error(e.message()),
             };
             let Ok(text) = std::str::from_utf8(&bytes) else { return error("The file is not valid UTF-8.") };
-            let text = match thurn_dav::vcalendar::upgrade(text) {
+            let text = match thurn_ical::vcalendar::upgrade(text) {
                 Ok(text) => text,
                 Err(e) => return error(&e.to_string()),
             };

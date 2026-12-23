@@ -4,6 +4,7 @@ use thurn_core::secrets;
 #[test]
 #[ignore = "requires a disposable Windows profile and explicit keyring access"]
 fn credential_round_trip() -> anyhow::Result<()> {
+    secrets::use_desktop_store();
     assert!(std::env::var_os("THURN_HOME").is_some() && secrets::enabled());
     let key = format!("Work 日本語 {}", uuid::Uuid::new_v4());
     struct Remove(String);

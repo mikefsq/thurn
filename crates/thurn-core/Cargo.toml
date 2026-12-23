@@ -10,9 +10,10 @@ repository.workspace = true
 description = "Mail, calendar, and contact services for thurn"
 
 [features]
-# Dev and test builds turn this on, so cargo build and cargo test share one
-# tokio build. Release builds leave it off: no test clock in shipped binaries.
-test-clock = ["tokio/test-util"]
+# Dev and test builds turn this on, so cargo build and cargo test share one build
+# of tokio and the client crates. Release builds leave it off: no test clock and
+# no in-memory credentials in shipped binaries.
+test-clock = ["thurn-net/test-support"]
 
 [dependencies]
 age = "0.13.0"
@@ -20,14 +21,10 @@ anyhow.workspace = true
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
 base64.workspace = true
 bytes = "1"
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 jiff.workspace = true
 directories = "6.0.0"
-form_urlencoded = "1.2.3"
 futures = "0.3.34"
-getrandom = { version = "0.4", features = ["std"] }
 gpgme = "0.11.0"
-httparse = "1.10.1"
 idna.workspace = true
 jmap-client = { version = "0.4.5", default-features = false, features = ["async", "aws-lc-rs"] }
 lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport"] }
@@ -35,51 +32,35 @@ libc.workspace = true
 log = { workspace = true, features = ["std", "kv"] }
 mail-builder = "2.0.1"
 mail-parser.workspace = true
-thurn-dav.workspace = true
+thurn-auth.workspace = true
+thurn-base.workspace = true
+thurn-net.workspace = true
+thurn-ical.workspace = true
 thurn-render.workspace = true
 notify = "9.0.0"
 reqwest = { workspace = true, features = ["json", "blocking", "stream"] }
-ring = "0.17"
 roxmltree = "0.21"
-tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
-scrypt = { version = "0.12", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.11.3"
 socket2 = { version = "0.6", features = ["all"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
 toml.workspace = true
 toml_edit = "0.25.21"
 uuid = { version = "1", features = ["v4", "v5"] }
 zeroize = "1.9"
-webpki-roots = "1.0.12"
 calcard-next = "3.0.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.7"
-security-framework-sys = "2.17"
-core-foundation = "0.10"
-
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-secret-service = { version = "6.0.0", features = ["crypto-rust"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 inotify = { version = "0.11.5", default-features = false }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security",
-    "Win32_Security_Authorization", "Win32_Security_Credentials",
-    "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
-    "Win32_System_Threading",
-] }
-
 [dev-dependencies]
+thurn-net = { workspace = true, features = ["test-support"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }

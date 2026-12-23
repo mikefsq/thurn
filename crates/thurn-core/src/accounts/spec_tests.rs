@@ -268,7 +268,7 @@ fn fastmail_jmap_service_defaults_and_consent() {
     let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
     let account = &cfg.accounts[0];
     assert!(account.jmap_contacts());
-    assert_eq!(account.cal.as_ref().unwrap().url, thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars));
+    assert_eq!(account.cal.as_ref().unwrap().url, thurn_net::dav::preset("fastmail.com", thurn_net::dav::Kind::Calendars));
     let signin = crate::oauth::begin(account, false, &cfg).unwrap();
     let url = reqwest::Url::parse(&signin.url).unwrap();
     let scope = url.query_pairs().find(|(k, _)| k == "scope").unwrap().1;

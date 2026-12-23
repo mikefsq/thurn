@@ -6187,11 +6187,64 @@ dependencies = [
  "rpassword",
  "tempfile",
  "thurn-core",
- "thurn-dav",
+ "thurn-ical",
  "thurn-render",
  "toml 1.2.3+spec-1.1.0",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "thurn-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "core-foundation",
+ "form_urlencoded",
+ "httparse",
+ "jiff",
+ "log",
+ "reqwest",
+ "scrypt",
+ "secret-service",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thurn-base",
+ "tokio",
+ "tokio-rustls",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
+ "webpki-roots",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "thurn-base"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "getrandom 0.4.4",
+ "jiff",
+ "lettre",
+ "libc",
+ "log",
+ "rustix",
+ "serde",
+ "sha2 0.11.3",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6204,14 +6257,9 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "calcard-next",
- "chacha20poly1305",
- "core-foundation",
  "directories",
- "form_urlencoded",
  "futures",
- "getrandom 0.4.4",
  "gpgme",
- "httparse",
  "idna",
  "inotify",
  "jiff",
@@ -6224,43 +6272,25 @@ dependencies = [
  "notify",
  "rcgen",
  "reqwest",
- "ring",
  "roxmltree",
  "rusqlite",
  "rustix",
- "scrypt",
- "secret-service",
- "security-framework",
- "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "socket2",
  "tempfile",
- "thurn-dav",
+ "thurn-auth",
+ "thurn-base",
+ "thurn-ical",
+ "thurn-net",
  "thurn-render",
  "tokio",
  "tokio-rustls",
- "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.22+spec-1.1.0",
  "uuid",
- "webpki-roots",
- "windows-sys 0.61.2",
  "zeroize",
-]
-
-[[package]]
-name = "thurn-dav"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "log",
- "quick-xml",
- "reqwest",
- "tokio",
- "url",
 ]
 
 [[package]]
@@ -6294,9 +6324,52 @@ dependencies = [
  "spellbook",
  "stylo",
  "thurn-core",
- "thurn-dav",
+ "thurn-ical",
+ "thurn-net",
  "thurn-render",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "thurn-ical"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "calcard-next",
+ "jiff",
+]
+
+[[package]]
+name = "thurn-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-imap",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "jiff",
+ "jmap-client",
+ "log",
+ "quick-xml",
+ "reqwest",
+ "ring",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "tempfile",
+ "thurn-auth",
+ "thurn-base",
+ "thurn-ical",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

@@ -3,8 +3,8 @@ use crate::graph::client::Graph;
 use crate::graph_contacts::Stored;
 use anyhow::{Result, bail};
 use std::future::Future;
-use thurn_dav::vcard::Card;
-use thurn_dav::{Client, Item, Kind};
+use thurn_ical::vcard::Card;
+use thurn_net::dav::{Client, Item, Kind};
 
 /// Card as server accepted it. No ETag means server copy must be fetched.
 pub(crate) struct Written {

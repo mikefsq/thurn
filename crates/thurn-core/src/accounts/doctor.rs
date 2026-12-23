@@ -69,7 +69,7 @@ pub(super) enum StepKind {
     JmapCalendars(Box<Account>),
     Receive(Box<Account>),
     Send(Box<Account>),
-    Dav(Box<Account>, crate::config::Dav, thurn_dav::Kind),
+    Dav(Box<Account>, crate::config::Dav, thurn_net::dav::Kind),
     /// Microsoft 365 through Graph: contacts, calendars, or permission to send
     Graph(Box<Account>, GraphCheck),
     /// Report this result without opening a connection.
@@ -100,7 +100,7 @@ pub fn doctor_plan(cfg: &Config) -> Vec<Step> {
         dav_steps(acct, &mut out);
     }
     for d in cfg.dav.iter().filter(|d| d.enabled != Some(false)) {
-        let kind = if d.kind == crate::config::DavKind::Caldav { thurn_dav::Kind::Calendars } else { thurn_dav::Kind::Contacts };
+        let kind = if d.kind == crate::config::DavKind::Caldav { thurn_net::dav::Kind::Calendars } else { thurn_net::dav::Kind::Contacts };
         out.push(match cfg.pim_account(&d.name) {
             Ok(acct) => match acct.dav.clone().or(acct.cal.clone()) {
                 Some(c) => Step { account: d.name.clone(), what: dav_label(&c, kind), kind: StepKind::Dav(Box::new(acct), c, kind) },
@@ -131,18 +131,18 @@ pub fn full_doctor_plan(cfg: &Config, paths: &Paths) -> Vec<Step> {
 }
 
 fn dav_steps(acct: &Account, out: &mut Vec<Step>) {
-    for (dav, kind) in [(&acct.dav, thurn_dav::Kind::Contacts), (&acct.cal, thurn_dav::Kind::Calendars)] {
+    for (dav, kind) in [(&acct.dav, thurn_net::dav::Kind::Contacts), (&acct.cal, thurn_net::dav::Kind::Calendars)] {
         if let Some(d) = dav.as_ref().filter(|d| d.enabled != Some(false)) {
-            if kind == thurn_dav::Kind::Calendars && acct.jmap_calendars() {
+            if kind == thurn_net::dav::Kind::Calendars && acct.jmap_calendars() {
                 out.push(Step { account: acct.name.clone(), what: "Calendars (JMAP)".into(), kind: StepKind::JmapCalendars(Box::new(acct.clone())) });
                 continue;
             }
-            if kind == thurn_dav::Kind::Contacts && acct.jmap_contacts() {
+            if kind == thurn_net::dav::Kind::Contacts && acct.jmap_contacts() {
                 out.push(Step { account: acct.name.clone(), what: "Contacts (JMAP)".into(), kind: StepKind::JmapContacts(Box::new(acct.clone())) });
                 continue;
             }
             if acct.is_microsoft() && d.url.is_none() {
-                let (what, check) = if kind == thurn_dav::Kind::Calendars { ("Calendars", GraphCheck::Calendars) } else { ("Contacts", GraphCheck::Contacts) };
+                let (what, check) = if kind == thurn_net::dav::Kind::Calendars { ("Calendars", GraphCheck::Calendars) } else { ("Contacts", GraphCheck::Contacts) };
                 out.push(Step { account: acct.name.clone(), what: format!("{what} (Microsoft Graph) https://graph.microsoft.com"), kind: StepKind::Graph(Box::new(acct.clone()), check) });
                 continue;
             }
@@ -151,8 +151,8 @@ fn dav_steps(acct: &Account, out: &mut Vec<Step>) {
     }
 }
 
-fn dav_label(d: &crate::config::Dav, kind: thurn_dav::Kind) -> String {
-    format!("{} {}", if kind == thurn_dav::Kind::Calendars { "Calendars (CalDAV)" } else { "Contacts (CardDAV)" }, d.url.as_deref().unwrap_or("(found from the account)"))
+fn dav_label(d: &crate::config::Dav, kind: thurn_net::dav::Kind) -> String {
+    format!("{} {}", if kind == thurn_net::dav::Kind::Calendars { "Calendars (CalDAV)" } else { "Contacts (CardDAV)" }, d.url.as_deref().unwrap_or("(found from the account)"))
 }
 
 impl Step {
@@ -167,7 +167,7 @@ impl Step {
             Send(a) if a.is_jmap() && a.smtp.is_none() => "JMAP submission",
             Send(_) | Known(Ok(_)) => "SMTP",
             Known(Err(_)) => "Configuration",
-            Dav(_, _, thurn_dav::Kind::Contacts) => "CardDAV",
+            Dav(_, _, thurn_net::dav::Kind::Contacts) => "CardDAV",
             Dav(..) => "CalDAV",
             JmapContacts(_) => "JMAP contacts",
             JmapCalendars(_) => "JMAP calendars",

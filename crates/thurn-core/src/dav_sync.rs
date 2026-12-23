@@ -2,7 +2,7 @@
 use crate::store::{DavState, Store};
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, HashSet};
-use thurn_dav::{Client, Collection, Delta, Item, Kind};
+use thurn_net::dav::{Client, Collection, Delta, Item, Kind};
 
 struct Snapshot {
     state: DavState,

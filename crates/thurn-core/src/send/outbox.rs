@@ -474,7 +474,7 @@ password="unused"
 
     #[tokio::test]
     async fn ambiguous_graph_sends_stay_held_after_restart() {
-        use crate::graph::client::{Operation, tests::after_accept};
+        use crate::graph::client::{Operation, testing::after_accept};
         for status in [503, 0] {
             let (_dir, paths, cfg, mut store, folder) = fixture();
             let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();

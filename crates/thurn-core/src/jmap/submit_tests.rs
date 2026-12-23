@@ -2,17 +2,6 @@ use super::*;
 use super::test_support::*;
 use jmap_client::Error as E;
 
-#[test]
-fn jmap_session_may_use_regional_https_servers_but_cannot_downgrade() {
-    let base = server_url("https://api.example.org").unwrap();
-    check_endpoint(&base, "https://regional.example.org/d/{accountId}/{blobId}").unwrap();
-    assert!(check_endpoint(&base, "http://api.example.org/api").is_err());
-    assert!(check_endpoint(&base, "http://localhost/events").is_err());
-    let local = server_url("http://[::1]:1234").unwrap();
-    check_endpoint(&local, "http://[::1]:1234/u/{accountId}").unwrap();
-    assert!(check_endpoint(&local, "http://[::1]:1235/u").is_err());
-}
-
 #[tokio::test]
 async fn discovery_and_downloads_refuse_http_redirect_to_another_port() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -154,7 +143,7 @@ async fn lost_submission_response_never_replays_the_upload_or_send() -> Result<(
 async fn jmap_upload_uses_progress_deadlines() -> Result<()> {
     let port = fake_jmap(|method, _| panic!("unexpected {method}")).await;
     let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
-    crate::sync::transfer::tests::check_upload(async |url, bytes| {
+    crate::sync::transfer::testing::check_upload(async |url, bytes| {
         client.mock_transfer("uploadUrl", &url, 1);
         assert_eq!(client.upload(bytes).await?.take_blob_id(), "blob");
         Ok(())

@@ -136,7 +136,7 @@ pub(super) async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, ma
     let mut root = inv.ical.clone();
     root.remove("METHOD");
     for ev in root.children.iter_mut().filter(|c| c.name == "VEVENT") {
-        ev.set_raw(X_ACCOUNT, &[], &thurn_dav::vcard::escape(mail_account));
+        ev.set_raw(X_ACCOUNT, &[], &thurn_ical::vcard::escape(mail_account));
         ev.set_raw(X_FROM, &[], &format!("mailto:{}", me.email));
     }
     if let Some(ps) = partstat {

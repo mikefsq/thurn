@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::params;
-use thurn_dav::{ical::Component, vcard::Card};
+use thurn_ical::{ical::Component, vcard::Card};
 use uuid::Uuid;
 
 pub fn has_collections(store: &Store) -> Result<bool> {

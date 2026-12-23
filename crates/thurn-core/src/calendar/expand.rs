@@ -143,7 +143,7 @@ pub(super) fn occurrence(o: &Object, e: &Component, start: When, len: SignedDura
     let mut body_links = e.text("X-THURN-BODY-LINKS");
     let mut labels: Vec<String> = serde_json::from_str(&e.text("X-THURN-LINK-LABELS")).unwrap_or_default();
     if let Some(alt) = e.all("X-ALT-DESC").find(|p| Component::param(p, "FMTTYPE").is_some_and(|v| v.eq_ignore_ascii_case("text/html"))) {
-        let rich = thurn_render::html_to_text(&thurn_dav::vcard::unescape(&alt.value), 100);
+        let rich = thurn_render::html_to_text(&thurn_ical::vcard::unescape(&alt.value), 100);
         if description.is_empty() { description = rich.plain_text(); }
         if body_links.is_empty() {
             labels = rich.links.iter().map(|l| l.text.clone()).collect();
@@ -151,7 +151,7 @@ pub(super) fn occurrence(o: &Object, e: &Component, start: When, len: SignedDura
         }
     }
     let mut conference_links: Vec<String> = e.all("CONFERENCE").chain(e.all("X-GOOGLE-CONFERENCE"))
-        .map(|p| thurn_dav::vcard::unescape(&p.value)).collect();
+        .map(|p| thurn_ical::vcard::unescape(&p.value)).collect();
     // Many invitations have only an HTML anchor or a written-out join URL.
     for text in [&body_links, &description, &e.text("LOCATION"), &e.text("URL")] {
         for (start, end) in thurn_render::links::find_in_text(text) {

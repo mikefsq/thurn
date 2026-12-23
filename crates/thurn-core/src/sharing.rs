@@ -3,7 +3,7 @@
 mod accounts;
 pub use accounts::{Accounts, Mode, Rule, RuleChange};
 mod objects;
-mod s3;
+use thurn_net::s3::{self, ObjectStore};
 pub use objects::{Object, State, Storage};
 
 use crate::{
@@ -59,6 +59,20 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    fn origin(&self) -> &str {
+        self.endpoint.trim_end_matches('/')
+    }
+    fn prefix(&self) -> String {
+        format!("{}/{}/{}", self.origin(), self.bucket, self.namespace())
+    }
+    fn remote(&self) -> s3::Bucket {
+        s3::Bucket {
+            origin: self.origin().to_owned(),
+            region: self.region.clone(),
+            name: self.bucket.clone(),
+            access_key: self.access_key.clone(),
+        }
+    }
     pub(crate) fn file(paths: &Paths) -> PathBuf {
         paths.data_dir.join("file-sharing.json")
     }
@@ -789,7 +803,7 @@ impl Link {
                     .starts_with(&format!("{}{}?", s.prefix(), self.id)),
                 "Storage destination changed"
             );
-            url = Url::parse(&s.signed_get(
+            url = Url::parse(&s.remote().signed_get(
                 &s.secret(paths)?,
                 url.path(),
                 &s3::timestamp(jiff::Timestamp::now()),

@@ -70,7 +70,7 @@ enum SetupType {
     Local,
     Imap,
     Jmap,
-    Dav(thurn_dav::Kind),
+    Dav(thurn_net::dav::Kind),
     MailPreset(accounts::Preset),
 }
 
@@ -84,8 +84,8 @@ const ACCOUNT_TYPES: [(&str, SetupType); 11] = [
     ("Local Maildir", SetupType::Local),
     ("IMAP", SetupType::Imap),
     ("JMAP", SetupType::Jmap),
-    ("CalDAV", SetupType::Dav(thurn_dav::Kind::Calendars)),
-    ("CardDAV", SetupType::Dav(thurn_dav::Kind::Contacts)),
+    ("CalDAV", SetupType::Dav(thurn_net::dav::Kind::Calendars)),
+    ("CardDAV", SetupType::Dav(thurn_net::dav::Kind::Contacts)),
 ];
 
 const MICROSOFT_SEND_ROUTES: [&str; 2] = ["Graph", "SMTP"];
@@ -2344,8 +2344,8 @@ impl Settings {
             crate::jobs::run("test-dav", move || {
                 let r = thurn_core::send::block_on(async {
                     let (dav, kind) = match (&acct.dav, &acct.cal) {
-                        (Some(d), _) => (d.clone(), thurn_dav::Kind::Contacts),
-                        (_, Some(d)) => (d.clone(), thurn_dav::Kind::Calendars),
+                        (Some(d), _) => (d.clone(), thurn_net::dav::Kind::Contacts),
+                        (_, Some(d)) => (d.clone(), thurn_net::dav::Kind::Calendars),
                         _ => anyhow::bail!("nothing to test"),
                     };
                     let c = thurn_core::addressbook::client_for(&acct, &paths, &dav, kind).await?;
@@ -2902,8 +2902,8 @@ impl Settings {
         stack.add_named(&grid, Some("mail"));
         stack.add_named(&self.new_storage(&dlg, mail),Some("storage"));
         stack.add_named(&self.local_form(&dlg), Some("local"));
-        stack.add_named(&self.dav_form(&dlg, thurn_dav::Kind::Contacts), Some("contacts"));
-        stack.add_named(&self.dav_form(&dlg, thurn_dav::Kind::Calendars), Some("calendars"));
+        stack.add_named(&self.dav_form(&dlg, thurn_net::dav::Kind::Contacts), Some("contacts"));
+        stack.add_named(&self.dav_form(&dlg, thurn_net::dav::Kind::Calendars), Some("calendars"));
         stack.set_vhomogeneous(false);
         stack.set_hhomogeneous(false);
         let feedback = setup::Feedback::default();
@@ -2959,8 +2959,8 @@ impl Settings {
                 SetupType::Choose => "chooser",
                 SetupType::Storage => "storage",
                 SetupType::Local => "local",
-                SetupType::Dav(thurn_dav::Kind::Contacts) => "contacts",
-                SetupType::Dav(thurn_dav::Kind::Calendars) => "calendars",
+                SetupType::Dav(thurn_net::dav::Kind::Contacts) => "contacts",
+                SetupType::Dav(thurn_net::dav::Kind::Calendars) => "calendars",
                 _ => "mail",
             };
             pages.set_visible_child_name(page);
@@ -3263,9 +3263,9 @@ impl Settings {
         (button, checks)
     }
 
-    fn dav_form(self: &Rc<Self>, dlg: &gtk::Window, kind: thurn_dav::Kind) -> gtk::Grid {
+    fn dav_form(self: &Rc<Self>, dlg: &gtk::Window, kind: thurn_net::dav::Kind) -> gtk::Grid {
         let grid = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(6).margin_bottom(12).build();
-        let caldav = kind == thurn_dav::Kind::Calendars;
+        let caldav = kind == thurn_net::dav::Kind::Calendars;
         let name = gtk::Entry::builder().placeholder_text(if caldav { "e.g. Home calendars" } else { "e.g. Home contacts" }).hexpand(true).build();
         let provider = gtk::DropDown::from_strings(&["Other (enter the server)", "Fastmail", "iCloud"]);
         let url = gtk::Entry::builder().placeholder_text("base URL, e.g. https://cloud.example.org/").build();
@@ -3315,7 +3315,7 @@ impl Settings {
             reset();
             pw.set_text("");
             let host = match p.selected() { 1 => "fastmail.com", 2 => "icloud.com", _ => "" };
-            u2.set_text(&thurn_dav::preset(host, kind).unwrap_or_default());
+            u2.set_text(&thurn_net::dav::preset(host, kind).unwrap_or_default());
             if p.selected() == 2 {
                 note.set_markup(&format!(r#"Use your Apple Account email and an <a href="{}">app-specific password</a>."#, accounts::APPLE_ACCOUNT));
             } else {

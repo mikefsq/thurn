@@ -1359,22 +1359,22 @@ impl Store {
         )? as u64)
     }
 
-    pub(crate) fn dav_etags(&self, kind: thurn_dav::Kind, id: i64) -> Result<HashMap<String, String>> {
+    pub(crate) fn dav_etags(&self, kind: thurn_net::dav::Kind, id: i64) -> Result<HashMap<String, String>> {
         let sql = match kind {
-            thurn_dav::Kind::Contacts => "SELECT url, etag FROM cards WHERE book = ?1",
-            thurn_dav::Kind::Calendars => "SELECT url, etag FROM events WHERE calendar = ?1",
+            thurn_net::dav::Kind::Contacts => "SELECT url, etag FROM cards WHERE book = ?1",
+            thurn_net::dav::Kind::Calendars => "SELECT url, etag FROM events WHERE calendar = ?1",
         };
         Ok(self.db.prepare(sql)?.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn dav_tables(kind: thurn_dav::Kind) -> (&'static str, &'static str, &'static str) {
+    fn dav_tables(kind: thurn_net::dav::Kind) -> (&'static str, &'static str, &'static str) {
         match kind {
-            thurn_dav::Kind::Contacts => ("books", "cards", "book"),
-            thurn_dav::Kind::Calendars => ("calendars", "events", "calendar"),
+            thurn_net::dav::Kind::Contacts => ("books", "cards", "book"),
+            thurn_net::dav::Kind::Calendars => ("calendars", "events", "calendar"),
         }
     }
 
-    pub(crate) fn dav_state(&self, kind: thurn_dav::Kind, id: i64) -> Result<DavState> {
+    pub(crate) fn dav_state(&self, kind: thurn_net::dav::Kind, id: i64) -> Result<DavState> {
         let (table, _, _) = Self::dav_tables(kind);
         let sql = format!("SELECT ctag, token, listing_gen, listing, cont FROM {table} WHERE id = ?1");
         Ok(self.db.query_row(&sql, [id], |r| Ok(DavState {
@@ -1382,21 +1382,21 @@ impl Store {
         }))?)
     }
 
-    pub(crate) fn set_dav_progress(&self, kind: thurn_dav::Kind, id: i64, state: &DavState) -> Result<()> {
+    pub(crate) fn set_dav_progress(&self, kind: thurn_net::dav::Kind, id: i64, state: &DavState) -> Result<()> {
         let (table, _, _) = Self::dav_tables(kind);
         self.db.execute(&format!("UPDATE {table} SET ctag=?2, token=?3, listing_gen=?4, listing=?5, cont=?6 WHERE id=?1"),
             params![id, state.ctag, state.token, state.listing_gen, state.listing, state.cont])?;
         Ok(())
     }
 
-    pub(crate) fn mark_listing(&self, kind: thurn_dav::Kind, id: i64, generation: i64,
+    pub(crate) fn mark_listing(&self, kind: thurn_net::dav::Kind, id: i64, generation: i64,
         listed: &[(String, String)], prune: bool) -> Result<usize> {
         let (_, table, parent) = Self::dav_tables(kind);
         let mut stmt = self.db.prepare(&format!("UPDATE {table} SET seen=?1 WHERE {parent}=?2 AND url=?3 AND seen<?1"))?;
         for (url, _) in listed { stmt.execute(params![generation, id, url])?; }
         if !prune { return Ok(0); }
         let n = self.db.execute(&format!("DELETE FROM {table} WHERE {parent}=?1 AND seen<?2"), params![id, generation])?;
-        if n > 0 && kind == thurn_dav::Kind::Calendars { self.events_changed(); }
+        if n > 0 && kind == thurn_net::dav::Kind::Calendars { self.events_changed(); }
         Ok(n)
     }
 
@@ -1511,7 +1511,7 @@ impl Store {
                 || (cal.details.service == crate::model::calendar::Service::Jmap && cal.details.rights.read != Some(true));
             if inactive {
                 // Never leave a continuation or a "current" ctag pointing at an empty cache.
-                s.set_dav_progress(thurn_dav::Kind::Calendars, id, &DavState::default())?;
+                s.set_dav_progress(thurn_net::dav::Kind::Calendars, id, &DavState::default())?;
                 if s.db.execute("DELETE FROM events WHERE calendar=?1", [id])? > 0 { s.events_changed(); }
             }
             if inactive != (s.state(account, &key)?.as_deref() == Some("inactive")) {

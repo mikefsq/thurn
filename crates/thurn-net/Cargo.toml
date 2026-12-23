@@ -1,0 +1,46 @@
+[package]
+name = "thurn-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Mail, calendar, contact and file server clients for thurn"
+
+[features]
+# Scripted servers and upload checks for tests in the crates above.
+test-support = ["thurn-auth/test-support", "tokio/test-util"]
+
+[dependencies]
+anyhow.workspace = true
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
+base64.workspace = true
+bytes = "1"
+futures = "0.3.34"
+jiff.workspace = true
+jmap-client = { version = "0.4.5", default-features = false, features = ["async", "aws-lc-rs"] }
+log.workspace = true
+quick-xml = "0.41"
+reqwest = { workspace = true, features = ["json", "stream"] }
+ring = "0.17"
+roxmltree = "0.21"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.3"
+socket2 = { version = "0.6", features = ["all"] }
+thurn-auth.workspace = true
+thurn-base.workspace = true
+thurn-ical.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
+tokio-util = { version = "0.7", features = ["io"] }
+url.workspace = true
+zeroize = "1.9"
+
+[dev-dependencies]
+tempfile.workspace = true
+thurn-auth = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+toml.workspace = true

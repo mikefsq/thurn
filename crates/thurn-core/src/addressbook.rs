@@ -14,8 +14,8 @@ use crate::config::LOCAL_PIM;
 use crate::Paths;
 use anyhow::Result;
 use backend::{ContactBackend, ContactFolders};
-use thurn_dav::vcard::Card;
-use thurn_dav::Kind;
+use thurn_ical::vcard::Card;
+use thurn_net::dav::Kind;
 
 /// Preserve photos, groups and provider-specific properties the editor doesn't expose.
 pub fn export_vcards(store: &Store, book: &Book) -> Result<(String, usize)> {
@@ -24,7 +24,7 @@ pub fn export_vcards(store: &Store, book: &Book) -> Result<(String, usize)> {
     let mut output = String::new();
     for card in &cards {
         let raw = card.data.trim_end_matches(['\r', '\n']);
-        anyhow::ensure!(thurn_dav::vcard::parse(raw).is_some(), "Invalid vCard in the selected address book.");
+        anyhow::ensure!(thurn_ical::vcard::parse(raw).is_some(), "Invalid vCard in the selected address book.");
         output.push_str(raw);
         output.push_str("\r\n");
     }
@@ -190,7 +190,7 @@ mod tests {
         }
         let (data, count) = export_vcards(&store, &book)?;
         assert_eq!(count, 2);
-        assert_eq!(thurn_dav::vcard::parse_all(&data).len(), 2);
+        assert_eq!(thurn_ical::vcard::parse_all(&data).len(), 2);
         assert_eq!(data.matches("X-CUSTOM:extra").count(), 2);
         assert!(!data.contains("Three"));
         Ok(())
@@ -305,7 +305,7 @@ mod tests {
     /// URL, ETag and name of every cached card, sorted.
     fn cached(paths: &Paths) -> Vec<(String, String, String)> {
         let mut all: Vec<_> = Store::open(paths).unwrap().cards(None).unwrap().into_iter()
-            .map(|c| (c.url, c.etag, thurn_dav::vcard::parse(&c.data).unwrap().name())).collect();
+            .map(|c| (c.url, c.etag, thurn_ical::vcard::parse(&c.data).unwrap().name())).collect();
         all.sort();
         all
     }
@@ -341,7 +341,7 @@ mod tests {
     fn write_without_an_etag_stores_the_server_copy() -> anyhow::Result<()> {
         let (_dir, paths, book, entry) = indexed()?;
         let sent = Card::new("1", "Sent");
-        let copy = vec![thurn_dav::Item { url: "/b/1".into(), etag: "s1".into(), data: Card::new("1", "Server").to_string() }];
+        let copy = vec![thurn_net::dav::Item { url: "/b/1".into(), etag: "s1".into(), data: Card::new("1", "Server").to_string() }];
         let fake = Fake { copy: copy.clone(), ..Fake::default() };
         let url = block_on(save_with(&fake, &paths, Some(Store::open(&paths)?), &book, Some(&entry), &sent))?;
         assert_eq!(url, "/b/1");

@@ -18,7 +18,7 @@ fn repeat_day(value: &str, zone: Tz) -> Option<Date> {
 }
 
 pub(super) fn pattern_description(rule: &str, zone: Tz) -> String {
-    let Some(mut fields) = thurn_dav::ical::RRule::parse(rule) else { return rule.to_string() };
+    let Some(mut fields) = thurn_ical::ical::RRule::parse(rule) else { return rule.to_string() };
     if let Some(end) = fields.get("UNTIL").and_then(|v| repeat_day(v, zone)) {
         fields.set("UNTIL", end.strftime("%Y%m%d"));
     } else if fields.count().is_none() {
@@ -49,7 +49,7 @@ impl CalendarWin {
         let label = |t: &str| gtk::Label::builder().label(t).xalign(1.0).css_classes(["dim"]).build();
         let mut freq = "WEEKLY".to_string();
         let (mut interval, mut count, mut until, mut byday, mut bymonthday) = (1.0, None, None, vec![], None);
-        let fields = current.and_then(thurn_dav::ical::RRule::parse).unwrap_or_default();
+        let fields = current.and_then(thurn_ical::ical::RRule::parse).unwrap_or_default();
         for (k, v) in fields.fields() {
             match k.to_ascii_uppercase().as_str() {
                 "FREQ" => freq = v.to_ascii_uppercase(),
@@ -145,7 +145,7 @@ impl CalendarWin {
         let (d2, result) = (dlg.downgrade(), selected.clone());
         ok.connect_clicked(move |_| {
             let f = freq_dd.selected();
-            let mut parts = thurn_dav::ical::RRule::default();
+            let mut parts = thurn_ical::ical::RRule::default();
             parts.set("FREQ", ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"][f as usize]);
             let n = every.value() as i64;
             if n > 1 {
