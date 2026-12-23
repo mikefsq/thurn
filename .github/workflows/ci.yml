@@ -75,12 +75,30 @@ jobs:
           # Linux test jobs in ci.yml, e2e.yml and debian.yml share the pin snapshot.
           prefix: deps-v3-ubuntu-24.04-${{ runner.arch }}-${{ matrix.compiler }}
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
+          commit: ${{ matrix.compiler == 'pin' && github.sha || '' }}
 
       - name: Check the minimum Rust release
         if: matrix.compiler == 'minimum'
         run: cargo check --locked --workspace --all-targets
 
-      # Lint first: fails in about a minute instead of after the tests.
+      # Every target make test runs, with its exact flags, so the test step
+      # compiles nothing. --bin thurn also covers the debian.yml GUI job.
+      - name: Build the workspace, tests and binaries
+        if: matrix.compiler == 'pin'
+        run: |
+          cargo test --locked --workspace --features thurn-core/test-clock --no-run
+          cargo build --locked --features thurn-core/test-clock --bin thurn --bin thurn-cli
+
+      - name: Save compiled dependencies and this commit's build
+        if: github.event_name == 'push' || matrix.compiler == 'minimum'
+        uses: ./.github/actions/cargo-deps-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          cache-hit: ${{ steps.cargo-cache.outputs.cache-hit }}
+          build-key: ${{ steps.cargo-cache.outputs.build-key }}
+          build-hit: ${{ steps.cargo-cache.outputs.build-hit }}
+
       - name: Clippy
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.compiler == 'pin'
         run: |
@@ -90,10 +108,3 @@ jobs:
       - name: Workspace, calendar zone, crypto and Maildir tests
         if: matrix.compiler == 'pin'
         run: make test TESTS=workspace,calendar,crypto,maildir
-
-      - name: Save compiled dependencies
-        if: (github.event_name == 'push' || matrix.compiler == 'minimum') && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: ./.github/actions/cargo-deps-cache
-        with:
-          mode: save
-          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

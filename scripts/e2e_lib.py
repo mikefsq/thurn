@@ -89,7 +89,8 @@ def sync_daemon(cli, env, timeout=60):
 
 def compose(home, *args, answer="y\n", timeout=60, env=None, cli=None, **edits):
     settings = dict(env or {})
-    settings.update({f"FAKE_{k.upper()}": v for k, v in edits.items()})
+    # dash drops variables with "-" in the name, so Send-At travels as FAKE_SEND_AT.
+    settings.update({f"FAKE_{k.upper().replace('-', '_')}": v for k, v in edits.items()})
     return run(home, *args, timeout=timeout, stdin=answer, editor=FAKE_EDITOR,
                env=settings, cli=cli, strip=False)[1]
 

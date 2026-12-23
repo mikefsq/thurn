@@ -1235,7 +1235,6 @@ impl Compose {
         let go = gtk::Button::builder().css_classes(["suggested-action"]).hexpand(true).build();
         actions.append(&cancel);
         actions.append(&go);
-        b.append(&actions);
         let selected = {
             let (day, h, m) = (cal.downgrade(), hour.downgrade(), minute.downgrade());
             Rc::new(move || {
@@ -1285,8 +1284,15 @@ impl Compose {
             });
             b.append(&un);
         }
-        dlg.set_child(Some(&gtk::ScrolledWindow::builder().child(&b).propagate_natural_width(true)
-            .propagate_natural_height(true).max_content_height(620).build()));
+        // Cancel and Send stay below the scrolled part, always visible.
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        outer.append(&gtk::ScrolledWindow::builder().child(&b).propagate_natural_width(true)
+            .propagate_natural_height(true).max_content_height(620).vexpand(true).build());
+        actions.set_margin_start(16);
+        actions.set_margin_end(16);
+        actions.set_margin_bottom(16);
+        outer.append(&actions);
+        dlg.set_child(Some(&outer));
         dlg.present();
     }
 

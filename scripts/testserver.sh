@@ -344,6 +344,9 @@ case "${1:-up}" in
         export THURN_TESTSERVER_DIR="$DIR" THURN_TEST_GNUPG="$DIR/gnupg"
         cleanup() {
             status=$?
+            # Radicale writes its data as the container's user. Only the
+            # container can delete those files.
+            "$engine" exec thurn-radicale rm -rf /data/collections 2>/dev/null || true
             "$HERE/testserver.sh" down || status=1
             if [ "$existing_network" = no ] && "$engine" network inspect thurn-net >/dev/null 2>&1; then
                 "$engine" network rm thurn-net || status=1

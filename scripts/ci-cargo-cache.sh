@@ -32,6 +32,18 @@ if [[ $1 == id ]]; then
     printf '%s\n' "$versions" | "${hasher[@]}" | cut -d' ' -f1
     exit 0
 fi
+if [[ $1 == pin ]]; then
+    # Cargo compares mtimes. A fresh checkout looks newer than a cached build
+    # of the same commit, so set tracked files to the commit time.
+    t=$(git log -1 --format=%ct)
+    git ls-files -z | xargs -0 touch -h -d "@$t"
+    # thurn-core/build.rs watches these Git files.
+    dir=$(git rev-parse --absolute-git-dir)
+    for f in HEAD packed-refs refs/tags $(git symbolic-ref -q HEAD); do
+        if [[ -e $dir/$f ]]; then touch -d "@$t" "$dir/$f"; fi
+    done
+    exit 0
+fi
 output=${CARGO_TARGET_DIR:?Expected a dedicated CI target directory}
 snapshot=${2:-target/ci-deps}
 
@@ -40,7 +52,7 @@ if [[ $1 == restore ]]; then
     mv "$snapshot" "$output"
     exit 0
 elif [[ $1 != snapshot ]]; then
-    echo "Usage: $0 id PLATFORM | restore|snapshot [snapshot-directory]" >&2
+    echo "Usage: $0 id PLATFORM | pin | restore|snapshot [snapshot-directory]" >&2
     exit 2
 fi
 

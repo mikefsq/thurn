@@ -711,6 +711,9 @@ password="unused"
         let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
         let separate = &w.pane().p.account;
         wait(|| separate.is_mapped() && separate.text() == "first");
+        // Activating the message window selects its message in the list.
+        // Wait for that first, or it can undo the selection below.
+        wait(|| w.window.is_active());
         g.list.go_to(two);
         wait(|| g.preview.account.text() == "second");
         assert!(g.preview.account.has_css_class(&crate::folders::acct_class("second")));

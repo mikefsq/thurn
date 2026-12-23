@@ -1,11 +1,15 @@
 name: Compiled Cargo dependencies
-description: Restore or save a dependency snapshot without running the application build.
+description: Restore or save a dependency snapshot, and on Linux test jobs the whole build of one commit.
 inputs:
   mode: {description: restore or save, required: true}
   prefix: {description: Platform and build variant, default: ''}
   toolchain-hash: {description: Compiler and native package digest, default: ''}
   path: {description: Dependency snapshot, default: target/ci-deps}
   primary-key: {description: Exact key from restore, default: ''}
+  cache-hit: {description: Dependency exact match from restore, default: ''}
+  commit: {description: Commit whose whole build (Thurn crates too) is cached in CARGO_TARGET_DIR, default: ''}
+  build-key: {description: Commit build key from restore, default: ''}
+  build-hit: {description: Commit build match from restore, default: ''}
 outputs:
   cache-hit:
     description: Exact match
@@ -16,11 +20,24 @@ outputs:
   cache-primary-key:
     description: Key for a new snapshot
     value: ${{ steps.restore.outputs.cache-primary-key }}
+  build-hit:
+    description: This commit's whole build was restored
+    value: ${{ steps.build.outputs.cache-hit }}
+  build-key:
+    description: Key for this commit's whole build
+    value: ${{ steps.build.outputs.cache-primary-key }}
 runs:
   using: composite
   steps:
+    # ci.yml builds the commit first. debian.yml then reuses Thurn test binaries.
+    - id: build
+      if: inputs.mode == 'restore' && inputs.commit != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.CARGO_TARGET_DIR }}
+        key: build-${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}-${{ inputs.commit }}
     - id: restore
-      if: inputs.mode == 'restore'
+      if: inputs.mode == 'restore' && steps.build.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
@@ -30,11 +47,24 @@ runs:
     - if: inputs.mode == 'restore' && steps.restore.outputs.cache-matched-key != '' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
       shell: bash
       run: bash scripts/ci-cargo-cache.sh restore
-    - if: inputs.mode == 'save' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
+    # Cargo compares mtimes. Fresh checkout and apt installs look newer than the
+    # cached build, so pin them to old times.
+    - if: inputs.mode == 'restore' && inputs.commit != ''
+      shell: bash
+      run: |
+        bash scripts/ci-cargo-cache.sh pin
+        # yeslogic-fontconfig-sys watches the multiarch library directory.
+        sudo touch -d @946684800 "/usr/lib/$(gcc -dumpmachine)"
+    - if: inputs.mode == 'save' && inputs.primary-key != '' && inputs.cache-hit != 'true' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
       shell: bash
       run: bash scripts/ci-cargo-cache.sh snapshot
-    - if: inputs.mode == 'save'
+    - if: inputs.mode == 'save' && inputs.primary-key != '' && inputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
         key: ${{ inputs.primary-key }}
+    - if: inputs.mode == 'save' && inputs.build-key != '' && inputs.build-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.CARGO_TARGET_DIR }}
+        key: ${{ inputs.build-key }}
