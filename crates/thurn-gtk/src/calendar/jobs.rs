@@ -92,11 +92,7 @@ impl Gui {
     /// Answers you gave on another device: send them from the address the
     /// invitation came to? (Asked once per run each; "Later" asks again
     /// next time thurn starts.)
-    pub(crate) fn ask_elsewhere(self: &Rc<Self>, mut list: Vec<invite::Elsewhere>) {
-        thread_local! {
-            static ASKED: RefCell<std::collections::HashSet<(String, i64, String)>> = RefCell::new(Default::default());
-        }
-        list.retain(|e| ASKED.with(|a| a.borrow_mut().insert((e.uid.clone(), e.instance, e.partstat.clone()))));
+    pub(crate) fn ask_elsewhere(self: &Rc<Self>, list: Vec<invite::Elsewhere>) {
         let Some(e) = list.first().cloned() else { return };
         let rest = list[1..].to_vec();
         let ask = gtk::AlertDialog::builder()

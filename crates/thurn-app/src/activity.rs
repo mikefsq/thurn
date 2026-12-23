@@ -4,6 +4,7 @@ use crate::{App, sync::MailUpdate};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service { Mail, Calendar, Tasks, Contacts, Downloads, ClamAV }
 
+#[derive(Clone)]
 pub struct Entry {
     pub at: jiff::Zoned,
     pub text: String,
@@ -29,7 +30,7 @@ impl Entry {
         matches!(self.scope, Some((_, Service::ClamAV)))
     }
 
-    pub fn merge(&mut self, old: &Self) {
+    pub(crate) fn merge(&mut self, old: &Self) {
         if self.error && old.error && !self.is_scan() { self.count += old.count; }
         if self.last_ok.is_none() { self.last_ok = old.last_ok; }
     }
@@ -134,13 +135,13 @@ impl App {
         self.push_activity(e);
     }
 
-    pub fn scan_activity(&self, text: String, error: bool, progress: Option<(usize, usize)>) {
+    pub(crate) fn scan_activity(&self, text: String, error: bool, progress: Option<(usize, usize)>) {
         let mut e = Entry::new(text, error).scoped(String::new(), Service::ClamAV);
         e.progress = progress;
         self.push_activity(e);
     }
 
-    pub fn push_activity(&self, mut e: Entry) {
+    pub(crate) fn push_activity(&self, mut e: Entry) {
         let mut history = self.activity.borrow_mut();
         let previous = history.iter().rposition(|old| match &e.scope {
             Some(_) => old.scope == e.scope,
@@ -151,12 +152,14 @@ impl App {
         }
         let replaced = previous.map(|i| history.len() - 1 - i);
         if let Some(i) = previous { e.merge(&history.remove(i).unwrap()); }
+        history.push_back(e.clone());
+        if history.len() > 1000 { history.pop_front(); }
+        // A front end may read the history from these calls.
+        drop(history);
         if e.error && let Some((key, service)) = &e.scope && !key.is_empty() && e.count == 1 {
             self.background_status(&format!("{} · {service:?} · {}. See Activity.", self.account_label(key), failure(&e.text)), true);
         }
         self.ui(|ui| ui.activity(&e, replaced));
-        history.push_back(e);
-        if history.len() > 1000 { history.pop_front(); }
     }
 }
 

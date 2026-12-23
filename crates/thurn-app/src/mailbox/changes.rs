@@ -3,7 +3,7 @@ use super::bulk;
 use crate::{App, actions::Target, jobs, runtime, store::{self, Row, Store}, sync::Cmd};
 use std::{collections::HashSet, time::{Duration, Instant}};
 
-pub const UNDO_TIME: Duration = Duration::from_secs(20);
+pub(crate) const UNDO_TIME: Duration = Duration::from_secs(20);
 
 impl App {
     pub fn apply_tags(&self, rows: Vec<Row>, changes: &[(String, bool)]) {
@@ -84,7 +84,7 @@ impl App {
         });
     }
 
-    pub fn update_row(&self, mut row: Row, f: impl FnOnce(&mut Row)) {
+    pub(crate) fn update_row(&self, mut row: Row, f: impl FnOnce(&mut Row)) {
         f(&mut row);
         self.ui(|ui| ui.row_changed(row));
     }
@@ -120,7 +120,7 @@ impl App {
         self.finish_move(rows, target);
     }
 
-    pub fn can_move(&self, rows: &[Row]) -> bool {
+    pub(crate) fn can_move(&self, rows: &[Row]) -> bool {
         if !self.network.online() && rows.iter().any(|r|
             self.account_of(r.folder_id).is_some_and(|name| self.is_mail_account(&name)))
         {
@@ -130,7 +130,7 @@ impl App {
         true
     }
 
-    pub fn training_failed(&self) {
+    pub(crate) fn training_failed(&self) {
         let warning = "Spam training failed. Your correction was saved and Thurn will retry.";
         self.record_activity(warning, true);
         self.set_status(warning, true);
@@ -162,7 +162,7 @@ impl App {
         });
     }
 
-    pub fn finish_move(&self, rows: Vec<Row>, target: Target) {
+    pub(crate) fn finish_move(&self, rows: Vec<Row>, target: Target) {
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
         self.ui(|ui| ui.close_messages(&ids));
         let undo = self.enqueue_moves(&rows, target);
@@ -179,7 +179,7 @@ impl App {
         self.ui(|ui| ui.hide_rows(&ids));
     }
 
-    pub fn record_move_undo(&self, undo: Vec<UndoMove>) {
+    pub(crate) fn record_move_undo(&self, undo: Vec<UndoMove>) {
         self.ui(|ui| {
             ui.undo_changed(undo.len());
             ui.wake_at(Instant::now() + UNDO_TIME);
@@ -187,7 +187,7 @@ impl App {
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
     }
 
-    pub fn enqueue_moves(&self, rows: &[Row], target: Target) -> Vec<UndoMove> {
+    pub(crate) fn enqueue_moves(&self, rows: &[Row], target: Target) -> Vec<UndoMove> {
         let cfg = self.cfg();
         let mut undo = vec![];
         let mut destinations = std::collections::HashMap::new();

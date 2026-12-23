@@ -44,6 +44,7 @@ thurn-mail.workspace = true
 thurn-net.workspace = true
 thurn-pim.workspace = true
 thurn-store.workspace = true
+thurn-version.workspace = true
 thurn-ical.workspace = true
 thurn-render.workspace = true
 log.workspace = true

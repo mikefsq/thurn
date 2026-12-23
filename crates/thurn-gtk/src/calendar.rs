@@ -230,7 +230,6 @@ impl CalendarWin {
     pub(super) fn apply_preferences(self: &Rc<Self>, prefs: &thurn_app::config::CalendarPrefs, collections: bool) {
         let old = self.prefs.replace(prefs.clone());
         if old.day_start != prefs.day_start { self.timeline_offset.set(None); }
-        if old.time_format != prefs.time_format { text::set_twelve_hour(prefs.twelve_hour()); }
         if old.timezone_support != prefs.timezone_support {
             self.zone_selector.set_visible(prefs.timezone_support);
             if !prefs.timezone_support { self.zone_selector.set_selected(0); }

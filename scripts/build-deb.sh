@@ -123,6 +123,8 @@ docker run --rm \
         cargo test --release --locked --workspace --quiet
         sh scripts/test-calendar-zones.sh --release
         sh scripts/test-crypto.sh --release
+        # Tests replace thurn-cli with a test-support build. Put release one back.
+        cargo build --release --locked --workspace
         mkdir -p "$CARGO_TARGET_DIR/man"
         sh packaging/manpages.sh "$CARGO_TARGET_DIR/release" "$CARGO_TARGET_DIR/man"
         # Match the changelog version to the generated snapshot package.

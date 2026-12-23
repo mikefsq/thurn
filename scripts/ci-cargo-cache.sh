@@ -37,7 +37,7 @@ if [[ $1 == pin ]]; then
     # of the same commit, so set tracked files to the commit time.
     t=$(git log -1 --format=%ct)
     git ls-files -z | xargs -0 touch -h -d "@$t"
-    # thurn-app/build.rs watches these Git files.
+    # thurn-version/build.rs watches these Git files.
     dir=$(git rev-parse --absolute-git-dir)
     for f in HEAD packed-refs refs/tags $(git symbolic-ref -q HEAD); do
         if [[ -e $dir/$f ]]; then touch -d "@$t" "$dir/$f"; fi

@@ -10,7 +10,7 @@ pub enum Scope { One, Following, Series }
 
 /// After saving: the invitees set (from your chosen address), and the
 /// invitations sent if asked. `done`: what the save said.
-pub fn then_people(cfg: &Config, paths: &crate::Paths, c: &Calendar, url: &str, people: &Option<Guests>, send: bool, done: String) -> Result<String, String> {
+pub(crate) fn then_people(cfg: &Config, paths: &crate::Paths, c: &Calendar, url: &str, people: &Option<Guests>, send: bool, done: String) -> Result<String, String> {
     let Some((acct, from, list)) = people else { return Ok(done) };
     let r = (|| -> anyhow::Result<String> {
         use anyhow::Context;

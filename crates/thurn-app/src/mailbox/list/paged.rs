@@ -28,7 +28,7 @@ pub type ItemsChanged = (u32, u32, u32); // start, removed, added
 pub type Page = Vec<Option<Item>>;
 
 pub const PAGE: usize = 64;
-pub const CACHE_PAGES: usize = 4;
+pub(crate) const CACHE_PAGES: usize = 4;
 
 pub enum Positions {
     Flat(FlatSnapshot),
@@ -165,7 +165,7 @@ impl Paged {
         Ok(items)
     }
 
-    pub fn page_slots(&self, base: usize) -> anyhow::Result<(Vec<Slot>, Vec<bool>)> {
+    pub(crate) fn page_slots(&self, base: usize) -> anyhow::Result<(Vec<Slot>, Vec<bool>)> {
         let slots = self.slots(base)?;
         let open = slots
             .iter()
@@ -240,7 +240,7 @@ impl Paged {
         let _ = self.index.release_read_cache();
     }
 
-    pub fn cancel_reads(&mut self) {
+    pub(crate) fn cancel_reads(&mut self) {
         for (_, flag) in self.pending.drain() {
             flag.store(true, Ordering::Release);
         }

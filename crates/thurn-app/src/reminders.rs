@@ -21,14 +21,13 @@ pub struct AlertItem {
 pub struct Reminders {
     /// A watcher reports changes, so the queue can look further ahead.
     pub watched: Cell<bool>,
-    /// Only the newest timer may fire.
-    timer: Cell<u64>,
+    timer: RefCell<Option<runtime::Timer>>,
     pub running: Cell<bool>,
-    pub invalidated: Cell<bool>,
+    pub(crate) invalidated: Cell<bool>,
     pub checked: Cell<Option<Timestamp>>,
     pub until: Cell<Option<Timestamp>>,
     pub queue: RefCell<VecDeque<AlertItem>>,
-    pub fired: RefCell<HashSet<Key>>,
+    pub(crate) fired: RefCell<HashSet<Key>>,
     pub targets: RefCell<VecDeque<(i64, Key, Timestamp)>>,
 }
 
@@ -86,7 +85,7 @@ pub fn upcoming(
 impl App {
     pub fn refresh_reminders(&self) {
         let r = &self.reminders;
-        r.timer.set(r.timer.get() + 1);
+        r.timer.take();
         r.invalidated.set(true);
         if self.cfg().calendar.reminders == Some(false) {
             r.checked.set(None);
@@ -105,17 +104,12 @@ impl App {
         }
     }
 
-    pub fn arm_reminders(&self, delay: std::time::Duration) {
-        let timer = self.reminders.timer.get() + 1;
-        self.reminders.timer.set(timer);
+    pub(crate) fn arm_reminders(&self, delay: std::time::Duration) {
         let weak = self.weak.clone();
-        runtime::spawn(async move {
-            runtime::sleep(delay).await;
-            if let Some(g) = weak.upgrade() && g.reminders.timer.get() == timer { g.run_reminders(); }
-        });
+        self.reminders.timer.replace(Some(runtime::after(delay, move || if let Some(g) = weak.upgrade() { g.run_reminders(); })));
     }
 
-    pub fn run_reminders(&self) {
+    pub(crate) fn run_reminders(&self) {
         let r = &self.reminders;
         let now = Timestamp::now();
         if r.invalidated.replace(false) || r.until.get().is_none_or(|t| t <= now) {
@@ -214,7 +208,7 @@ impl Reminders {
         id
     }
 
-    pub fn pop_due(&self, now: Timestamp) -> Option<AlertItem> {
+    pub(crate) fn pop_due(&self, now: Timestamp) -> Option<AlertItem> {
         let mut queue = self.queue.borrow_mut();
         if queue.front()?.trigger > now { return None; }
         queue.pop_front()
@@ -289,5 +283,22 @@ fn alerts_follow_edits_and_hide_private_events() -> anyhow::Result<()> {
     app.refresh_reminders();
     s.wait(|| app.reminders.queue.borrow().is_empty());
     assert_eq!(s.ui.alerts.borrow().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn alert_times_follow_the_time_format_setting() -> anyhow::Result<()> {
+    let s = crate::headless::Session::new(0)?;
+    let start = Tz::LOCAL.display(Timestamp::now() + SignedDuration::from_hours(2));
+    let alert = AlertItem {
+        key: (1, String::new(), String::new(), 0, 0, None), trigger: start.instant, start, end: start,
+        all_day: false, private: false, summary: "Lunch".into(), location: String::new(),
+    };
+    let body = || alert.message(Timestamp::now(), false).1;
+    assert!(body().ends_with(&start.strftime("%H:%M").to_string()));
+    let mut cfg = (*s.app.cfg()).clone();
+    cfg.calendar.time_format = Some("12h".into());
+    s.app.replace_settings(cfg.into(), false);
+    assert!(body().ends_with(&start.strftime("%-I:%M %p").to_string()));
     Ok(())
 }

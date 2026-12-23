@@ -9,7 +9,8 @@ thread_local! {
     static TWELVE: Cell<bool> = const { Cell::new(false) };
 }
 
-pub fn set_twelve_hour(on: bool) { TWELVE.set(on); }
+/// App calls this on its thread at start and after each settings change.
+pub(crate) fn set_twelve_hour(on: bool) { TWELVE.set(on); }
 
 pub fn twelve_hour() -> bool { TWELVE.get() }
 

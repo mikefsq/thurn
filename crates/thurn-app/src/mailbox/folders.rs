@@ -7,11 +7,11 @@ pub struct FolderState {
     pub flag_counts: Cell<[i64; store::FlagColor::ALL.len()]>,
     pub vips: RefCell<Vec<store::Vip>>,
     pub vip_generation: Cell<u64>,
-    pub vip_pending: RefCell<Vec<i64>>,
+    pub(crate) vip_pending: RefCell<Vec<i64>>,
     pub list: RefCell<Vec<Folder>>,
     pub dirty: Cell<bool>,
     pub loading: Cell<bool>,
-    pub last_load: Cell<Instant>,
+    pub(crate) last_load: Cell<Instant>,
     pub restoring: Cell<bool>,
     pub excluded: RefCell<HashSet<String>>,
     pub collapsed: RefCell<HashSet<Vec<String>>>,
@@ -81,7 +81,7 @@ impl App {
         });
     }
 
-    pub fn notify_new_mail(&self) {
+    pub(crate) fn notify_new_mail(&self) {
         if !self.cfg().view.notify { return; }
         if self.notification_pending.replace(true) { return; }
         let weak = self.weak.clone();
@@ -94,7 +94,7 @@ impl App {
         });
     }
 
-    pub fn send_mail_notification(&self) {
+    pub(crate) fn send_mail_notification(&self) {
         let upto = self.notified_upto.get();
         let Ok(max) = self.store.max_message_id() else { return };
         let cfg = self.cfg();
@@ -137,7 +137,7 @@ impl App {
         self.show_mail_alert(&new);
     }
 
-    pub fn show_mail_alert(&self, new: &[(i64, String, String)]) {
+    pub(crate) fn show_mail_alert(&self, new: &[(i64, String, String)]) {
         let cfg = self.cfg();
         let Some((id, _, _)) = new.first() else { return };
         let (title, body) = mail_alert(new, cfg.view.private_notifications);

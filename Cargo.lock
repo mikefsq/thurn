@@ -6305,6 +6305,7 @@ dependencies = [
  "thurn-pim",
  "thurn-render",
  "thurn-store",
+ "thurn-version",
  "toml 1.2.3+spec-1.1.0",
  "unicode-segmentation",
  "unicode-width",
@@ -6338,6 +6339,7 @@ dependencies = [
  "thurn-pim",
  "thurn-render",
  "thurn-store",
+ "thurn-version",
  "windows-sys 0.61.2",
 ]
 
@@ -6498,6 +6500,10 @@ dependencies = [
  "toml_edit 0.25.22+spec-1.1.0",
  "uuid",
 ]
+
+[[package]]
+name = "thurn-version"
+version = "0.1.0"
 
 [[package]]
 name = "time"

@@ -80,10 +80,10 @@ pub struct App {
     pub last_act: RefCell<Option<(Vec<UndoMove>, Instant)>>,
     pub pending_flags: Cell<usize>,
     /// Notify only for messages above this inbox ID watermark.
-    pub notified_upto: Cell<i64>,
-    pub notification_pending: Cell<bool>,
-    pub launched: i64,
-    pub synced_inboxes: Vec<i64>,
+    pub(crate) notified_upto: Cell<i64>,
+    pub(crate) notification_pending: Cell<bool>,
+    pub(crate) launched: i64,
+    pub(crate) synced_inboxes: Vec<i64>,
     /// Contents of .eml files opened outside the store, by negative ID.
     pub files: RefCell<HashMap<i64, Arc<Vec<u8>>>>,
     pub manual_scan: RefCell<Option<Arc<AtomicBool>>>,
@@ -93,7 +93,9 @@ pub struct App {
     pub activity: RefCell<VecDeque<Entry>>,
     pub contact_sync: Refresh,
     pub calendar_sync: Refresh,
-    pub(crate) calendar_timer: Cell<u64>,
+    pub(crate) calendar_timer: RefCell<Option<runtime::Timer>>,
+    /// Event, occurrence and answer, so "Later" stays quiet until the next start.
+    pub(crate) asked_elsewhere: RefCell<HashSet<(String, i64, String)>>,
     pub invite_check_due: Cell<bool>,
     pub reminders: Reminders,
     pub contacts: contacts::Book,
@@ -105,6 +107,7 @@ pub struct App {
 impl App {
     /// Open the store and start sync. Attach a front end before the first event.
     pub fn start(paths: Paths, cfg: Config, network: Network) -> anyhow::Result<Rc<Self>> {
+        crate::events::text::set_twelve_hour(cfg.calendar.twelve_hour());
         let (tx, rx) = mpsc::channel();
         let tx = EventSender::notifying(tx, runtime::wake).with_reports();
         let store = Store::open(&paths)?;
@@ -146,6 +149,7 @@ impl App {
             contact_sync: Default::default(),
             calendar_sync: Default::default(),
             calendar_timer: Default::default(),
+            asked_elsewhere: Default::default(),
             invite_check_due: Default::default(),
             reminders: Default::default(),
             contacts,

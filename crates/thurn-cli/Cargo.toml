@@ -31,6 +31,7 @@ thurn-mail.workspace = true
 thurn-pim.workspace = true
 thurn-render.workspace = true
 thurn-store.workspace = true
+thurn-version.workspace = true
 rpassword = "7.5.5"
 base64.workspace = true
 toml.workspace = true

@@ -98,6 +98,8 @@ src_compile() {
 
 src_test() {
 	cargo_src_test
+	# Tests replace thurn-cli with a test-support build. Put release one back.
+	cargo_src_compile
 }
 
 src_install() {

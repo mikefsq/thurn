@@ -278,7 +278,7 @@ impl Profile<'_> {
         if let Err(e) = thurn_app::logging::init(&paths) {
             eprintln!("thurn: no log file ({e})");
         }
-        log::info!("thurn-cli {} started: {}", thurn_app::build::describe(), cmd.unwrap_or("tui"));
+        log::info!("thurn-cli {} started: {}", thurn_version::describe(), cmd.unwrap_or("tui"));
         {
             #[cfg(unix)]
             if cmd != Some("db") {
@@ -358,7 +358,7 @@ fn run() -> Result<()> {
         accounts_ui::parse_args(&args[1..], &[], &[], 0)?;
     }
     if version {
-        for line in thurn_app::build::version("thurn-cli").lines() { println!("{line}"); }
+        for line in thurn_version::version("thurn-cli").lines() { println!("{line}"); }
         return Ok(());
     }
     let profile = Profile(&args);

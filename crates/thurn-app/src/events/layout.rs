@@ -6,7 +6,7 @@ use jiff::{ToSpan, civil::{Date, Time}};
 pub const SNAP: i64 = 15;
 
 /// Minimum clickable height for short or zero-duration events, measured in minutes.
-pub const MIN_EVENT_MINUTES: i64 = 20;
+pub(crate) const MIN_EVENT_MINUTES: i64 = 20;
 
 #[derive(Clone)]
 pub enum Drag {

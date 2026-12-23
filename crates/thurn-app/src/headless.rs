@@ -33,7 +33,10 @@ impl Ui for Shown {
     fn mail_alert(&self, id: i64, title: &str, body: &str) { self.alerts.borrow_mut().push((id, title.into(), body.into())); }
     fn event_alert(&self, id: i64, title: &str, body: &str) { self.alerts.borrow_mut().push((id, title.into(), body.into())); }
     fn sign_in_needed(&self, _: &str, _: bool) {}
-    fn activity(&self, _: &Entry, _: Option<usize>) {}
+    fn activity(&self, entry: &Entry, _: Option<usize>) {
+        let app = self.app.get().unwrap().upgrade().unwrap();
+        assert_eq!(app.activity.borrow().back().unwrap().text, entry.text);
+    }
     fn undo_changed(&self, messages: usize) { self.undo.set(messages); }
     fn sends_changed(&self) {}
     fn folders_loaded(&self, folders: Vec<Folder>) { self.app.get().unwrap().upgrade().unwrap().set_folders(folders); }

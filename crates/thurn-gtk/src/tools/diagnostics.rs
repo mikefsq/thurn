@@ -20,7 +20,7 @@ impl DoctorReport {
 
 impl Gui {
     fn diagnostics(&self, report: Option<&DoctorReport>) -> String {
-        use thurn_app::build::{HASH, VERSION};
+        use thurn_version::{HASH, VERSION};
         let network = if self.network.online() { "online" } else { "offline" };
         let mut out = format!("Thurn {VERSION} ({HASH}) · {} {} · GTK {}.{}.{} · {network}\n",
             std::env::consts::OS, std::env::consts::ARCH, gtk::major_version(), gtk::minor_version(), gtk::micro_version());

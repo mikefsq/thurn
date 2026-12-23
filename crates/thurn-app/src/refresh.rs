@@ -19,7 +19,7 @@ impl Refresh {
             self.wake();
         }
     }
-    pub fn take_accounts(&self) -> std::collections::HashSet<String> { self.accounts.take() }
+    pub(crate) fn take_accounts(&self) -> std::collections::HashSet<String> { self.accounts.take() }
     pub fn request(&self) {
         self.accounts.borrow_mut().clear();
         self.wake();
@@ -41,7 +41,7 @@ impl Refresh {
         self.running.set(true);
         true
     }
-    pub fn retry_in(&self) -> Option<Duration> {
+    pub(crate) fn retry_in(&self) -> Option<Duration> {
         self.due.get().map(|due| due.saturating_duration_since(std::time::Instant::now()))
     }
     pub fn finish(&self, retry: bool) {
@@ -60,7 +60,7 @@ impl Refresh {
     }
 }
 
-pub fn refresh_status(lines: &[(String, bool)], retry: bool, online: bool) -> &str {
+pub(crate) fn refresh_status(lines: &[(String, bool)], retry: bool, online: bool) -> &str {
     if let Some((error, _)) = lines.iter().find(|(_, error)| *error) {
         return error;
     }

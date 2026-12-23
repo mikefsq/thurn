@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub const GROUPS: [&str; 6] = ["No grouping", "Project", "Tag", "Deadline", "Task list", "Task outline"];
 
-pub fn outline_group() -> u32 {
+pub(crate) fn outline_group() -> u32 {
     5
 }
 
@@ -106,7 +106,7 @@ impl Saved {
     pub fn outline(&self) -> bool {
         self.group == outline_group()
     }
-    pub fn rename_tag(&mut self, old: &str, new: &str) {
+    pub(crate) fn rename_tag(&mut self, old: &str, new: &str) {
         self.query = organize::rename_terms(&self.query, old, new);
         self.rules.rename(old, new);
     }

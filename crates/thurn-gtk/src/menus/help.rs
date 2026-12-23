@@ -65,13 +65,13 @@ pub(super) fn about(gui: &Rc<Gui>) {
         .transient_for(parent)
         .modal(true)
         .program_name("Thurn")
-        .version(thurn_app::build::VERSION)
+        .version(thurn_version::VERSION)
         .system_information(format!(
             "Commit\t{}\nTag\t{}\nBranch\t{}\nBuilt\t{}",
-            thurn_app::build::HASH,
-            thurn_app::build::TAG,
-            thurn_app::build::BRANCH,
-            thurn_app::build::DATE
+            thurn_version::HASH,
+            thurn_version::TAG,
+            thurn_version::BRANCH,
+            thurn_version::DATE
         ))
         .license_type(gtk::License::Gpl30)
         .build();

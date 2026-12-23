@@ -129,7 +129,7 @@ pub(super) fn run() -> glib::ExitCode {
         return glib::ExitCode::FAILURE;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("{}", thurn_app::build::version("thurn"));
+        println!("{}", thurn_version::version("thurn"));
         return glib::ExitCode::SUCCESS;
     }
     #[cfg(windows)]
@@ -174,7 +174,7 @@ pub(super) fn run() -> glib::ExitCode {
     if let Ok(paths) = Paths::discover() {
         let _ = thurn_app::logging::init(&paths);
     }
-    log::info!("thurn {} started (pid {})", thurn_app::build::describe(), std::process::id());
+    log::info!("thurn {} started (pid {})", thurn_version::describe(), std::process::id());
     // Route external mail links and files to the running instance. Development profiles run
     // separately.
     let dev = check_render || screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));

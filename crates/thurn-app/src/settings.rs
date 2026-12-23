@@ -34,6 +34,7 @@ impl App {
         if let Some(engine) = self.engine.current.borrow().as_ref() {
             engine.update_outgoing(cfg.clone());
         }
+        crate::events::text::set_twelve_hour(cfg.calendar.twelve_hour());
         if old.logging != cfg.logging { crate::logging::configure(&cfg.logging); }
 
         let accounts = old.accounts != cfg.accounts || old.local != cfg.local;

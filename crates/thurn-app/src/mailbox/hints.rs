@@ -2,7 +2,7 @@
 use crate::App;
 use std::ops::Range;
 
-pub const FIELDS: &[(&str, &str)] = &[
+pub(crate) const FIELDS: &[(&str, &str)] = &[
     ("From", "from:"),
     ("To", "to:"),
     ("Subject", "subject:"),

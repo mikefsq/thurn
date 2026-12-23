@@ -3,7 +3,7 @@
 use crate::{App, Paths, actions::Target, config::Config, jobs, runtime, store::{self, Row, Store}, sync::Cmd};
 use std::{collections::HashSet, rc::Rc, sync::mpsc};
 
-pub fn train_spam(store: &Store, cfg: &Config, paths: &Paths, rows: &[Row], spam: bool) -> anyhow::Result<bool> {
+pub(crate) fn train_spam(store: &Store, cfg: &Config, paths: &Paths, rows: &[Row], spam: bool) -> anyhow::Result<bool> {
     let filters = crate::filters::Filters::spam_only(cfg, paths);
     let timer = crate::profile::Timer::start();
     let mut postponed = false;
@@ -23,11 +23,11 @@ pub enum Change {
 
 pub struct Selection {
     pub messages: Vec<(i64, i64)>, // message and original folder
-    pub common_flags: u8,
-    pub all_tagged: bool,
+    pub(crate) common_flags: u8,
+    pub(crate) all_tagged: bool,
 }
 
-pub fn checked_rows(store: &Store, batch: &[(i64, i64)]) -> anyhow::Result<Vec<Row>> {
+pub(crate) fn checked_rows(store: &Store, batch: &[(i64, i64)]) -> anyhow::Result<Vec<Row>> {
     let ids = batch.iter().map(|m| m.0).collect::<Vec<_>>();
     let rows = store.selected_rows(&ids)?;
     anyhow::ensure!(
@@ -38,7 +38,7 @@ pub fn checked_rows(store: &Store, batch: &[(i64, i64)]) -> anyhow::Result<Vec<R
 }
 
 impl App {
-    pub async fn wait_for_batch(&self, accounts: HashSet<String>) -> anyhow::Result<()> {
+    pub(crate) async fn wait_for_batch(&self, accounts: HashSet<String>) -> anyhow::Result<()> {
         let mut pending = vec![];
         for account in accounts {
             let (tx, rx) = mpsc::channel();

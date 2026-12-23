@@ -100,7 +100,7 @@ impl Catalogue {
         ids.sort_by_cached_key(|id| self.path(id).to_lowercase());
         ids
     }
-    pub fn includes_project(&self, id: &str, view: &str) -> bool {
+    pub(crate) fn includes_project(&self, id: &str, view: &str) -> bool {
         if let Some(folder) = view.strip_prefix("folder:") {
             return self.filing.get(id).is_some_and(|f| f == folder);
         }
@@ -109,7 +109,7 @@ impl Catalogue {
     pub fn folder_label(&self, view: &str) -> Option<String> {
         self.folders.get(view.strip_prefix("folder:")?).cloned()
     }
-    pub fn includes_task(&self, r: &TaskItem) -> bool {
+    pub(crate) fn includes_task(&self, r: &TaskItem) -> bool {
         if self.selected.is_empty() && (self.retired || !self.tags.values().any(|t| t.dropped)) {
             return !r.task.categories.is_empty();
         }

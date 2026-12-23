@@ -9,18 +9,14 @@ use thurn_pim::invite;
 impl App {
     /// Sync calendars and subscribed feeds at the interval in Settings. A new call replaces the timer.
     pub fn start_calendar_sync(&self) {
-        let timer = self.calendar_timer.get() + 1;
-        self.calendar_timer.set(timer);
         let every = Duration::from_secs(self.cfg().calendar.sync_minutes.unwrap_or(15).max(1) * 60);
         let weak = self.weak.clone();
-        runtime::spawn(async move {
-            loop {
-                runtime::sleep(every).await;
-                let Some(app) = weak.upgrade().filter(|a| a.calendar_timer.get() == timer) else { return };
-                app.invite_check_due.set(true);
-                app.calendar_sync.request();
-            }
-        });
+        self.calendar_timer.replace(Some(runtime::after(every, move || {
+            let Some(app) = weak.upgrade() else { return };
+            app.invite_check_due.set(true);
+            app.calendar_sync.request();
+            app.start_calendar_sync();
+        })));
     }
 
     /// One calendar sync. Then, if enabled, apply invitations and find answers given on another device.
@@ -80,8 +76,14 @@ impl App {
                 app.record_activity(l, *err);
             }
             batch.finish(&app, Service::Calendar, &mut lines);
-            app.ui(|ui| ui.calendar_synced(refresh_status(&lines, retry, app.network.online()), elsewhere));
+            app.ui(|ui| ui.calendar_synced(refresh_status(&lines, retry, app.network.online()), app.unasked(elsewhere)));
         });
+    }
+
+    /// Answers not yet asked about in this run.
+    fn unasked(&self, mut list: Vec<invite::Elsewhere>) -> Vec<invite::Elsewhere> {
+        list.retain(|e| self.asked_elsewhere.borrow_mut().insert((e.uid.clone(), e.instance, e.partstat.clone())));
+        list
     }
 
     /// Rebuild the completion list and the checks' history from the index.
@@ -145,4 +147,18 @@ impl App {
             if lines.iter().any(|(_, error)| !error) { app.reload_contacts(); }
         });
     }
+}
+
+#[test]
+fn each_answer_from_another_device_is_asked_once() -> anyhow::Result<()> {
+    let s = crate::headless::Session::new(0)?;
+    let answer = |uid: &str, partstat: &str| invite::Elsewhere {
+        uid: uid.into(), instance: 0, summary: String::new(), calendar: String::new(), calendar_id: 1,
+        account: String::new(), email: String::new(), partstat: partstat.into(), was: String::new(),
+    };
+    let both = vec![answer("a", "ACCEPTED"), answer("b", "ACCEPTED")];
+    assert_eq!(s.app.unasked(both.clone()), both);
+    assert!(s.app.unasked(both).is_empty());
+    assert_eq!(s.app.unasked(vec![answer("a", "DECLINED")]).len(), 1);
+    Ok(())
 }

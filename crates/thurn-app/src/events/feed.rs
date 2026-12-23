@@ -4,14 +4,14 @@ use jiff::civil::Date;
 use std::collections::HashSet;
 
 /// Plasma asks for about six weeks. Refuse requests that would scan years.
-pub const MAX_DAYS: i32 = 400;
+pub(crate) const MAX_DAYS: i32 = 400;
 
 /// Day, ID, title, start, end (Unix seconds), all day, location, colour, kind.
 pub type Row = (String, String, String, i64, i64, bool, String, String, u32);
 
-pub const EVENT: u32 = 0;
+pub(crate) const EVENT: u32 = 0;
 
-pub const TASK: u32 = 1;
+pub(crate) const TASK: u32 = 1;
 
 /// ID, name, account, colour, whether it holds tasks, whether Thurn shows it.
 /// A collection with both events and tasks has one entry for each.
@@ -24,7 +24,7 @@ pub enum Choice {
 }
 
 /// Stable across restarts and database rebuilds, so clients can save it.
-pub fn entry_id(c: &Calendar, tasks: bool) -> String {
+pub(crate) fn entry_id(c: &Calendar, tasks: bool) -> String {
     format!("{}/{}", if tasks { "tasks" } else { "events" }, c.task_list_id().id)
 }
 

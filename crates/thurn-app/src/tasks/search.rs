@@ -32,7 +32,7 @@ pub fn terms(query: &str) -> Vec<String> {
     words
 }
 
-pub fn date_matches(value: Option<Date>, q: &str, today: Date) -> bool {
+pub(crate) fn date_matches(value: Option<Date>, q: &str, today: Date) -> bool {
     if q == "none" {
         return value.is_none();
     }

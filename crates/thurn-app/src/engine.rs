@@ -99,7 +99,7 @@ impl LiveSync {
             e.sync_now();
         }
     }
-    pub fn sync_account(&self, key: &str) {
+    pub(crate) fn sync_account(&self, key: &str) {
         if let Some(e) = self.current.borrow().as_ref() {
             e.sync_account(key);
         }
@@ -113,7 +113,7 @@ impl LiveSync {
 }
 
 // Presentation changes do not invalidate connections or interrupt downloads.
-pub fn mail_changed(old: &Config, new: &Config) -> bool {
+pub(crate) fn mail_changed(old: &Config, new: &Config) -> bool {
     if old
         .local
         .iter()

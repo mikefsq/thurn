@@ -65,7 +65,7 @@ pub fn pages(paths: &Paths, ids: &[i64], file: Option<&Arc<Vec<u8>>>) -> anyhow:
 }
 
 /// Never overwrite another export or an existing file, even if subjects collide.
-pub fn export_eml(dir: &std::path::Path, base: &str, raw: &[u8],
+pub(crate) fn export_eml(dir: &std::path::Path, base: &str, raw: &[u8],
                          suffixes: &mut std::collections::HashMap<String, usize>) -> std::io::Result<std::path::PathBuf> {
     let n = suffixes.entry(base.to_owned()).or_default();
     loop {
