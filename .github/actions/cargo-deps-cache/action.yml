@@ -35,13 +35,13 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.CARGO_TARGET_DIR }}
-        key: build-${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}-${{ inputs.commit }}
+        key: build-${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}-${{ inputs.commit }}
     - id: restore
       if: inputs.mode == 'restore' && steps.build.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
-        key: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}
+        key: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}
         restore-keys: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-
     # MSYS2 and container builds move the snapshot in their own shell.
     - if: inputs.mode == 'restore' && steps.restore.outputs.cache-matched-key != '' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'

@@ -1,26 +1,19 @@
-//! Generated Slint windows, one module per area.
-//! Each module has its own copy of Theme and Cmd. Dress every window before showing it.
-macro_rules! area {
-    ($name:ident, $file:literal) => {
-        #[allow(clippy::all, unused_imports, dead_code)]
-        pub mod $name { include!(concat!(env!("OUT_DIR"), "/", $file)); }
-    };
-}
-
-area!(dialogs, "dialogs.rs");
+//! Generated Slint windows, one crate per area, so areas compile apart and in parallel.
+//! Each area has its own copy of Theme and Cmd. Dress every window before showing it.
+pub use thurn_slint_ui_dialogs as dialogs;
 #[cfg(feature = "mail")]
-area!(mail, "mail.rs");
+pub use thurn_slint_ui_mail as mail;
 #[cfg(feature = "compose")]
-area!(compose, "compose.rs");
+pub use thurn_slint_ui_compose as compose;
 #[cfg(feature = "calendar")]
-area!(calendar, "calendar.rs");
+pub use thurn_slint_ui_calendar as calendar;
 #[cfg(feature = "tasks")]
-area!(tasks, "tasks.rs");
+pub use thurn_slint_ui_tasks as tasks;
 #[cfg(feature = "contacts")]
-area!(contacts, "contacts.rs");
+pub use thurn_slint_ui_contacts as contacts;
 #[cfg(feature = "settings")]
-area!(settings, "settings.rs");
+pub use thurn_slint_ui_settings as settings;
 #[cfg(feature = "tools")]
-area!(tools, "tools.rs");
+pub use thurn_slint_ui_tools as tools;
 
 pub use slint;

@@ -8134,6 +8134,77 @@ name = "thurn-slint-ui"
 version = "0.1.0"
 dependencies = [
  "slint",
+ "thurn-slint-ui-calendar",
+ "thurn-slint-ui-compose",
+ "thurn-slint-ui-contacts",
+ "thurn-slint-ui-dialogs",
+ "thurn-slint-ui-mail",
+ "thurn-slint-ui-settings",
+ "thurn-slint-ui-tasks",
+ "thurn-slint-ui-tools",
+]
+
+[[package]]
+name = "thurn-slint-ui-calendar"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-compose"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-contacts"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-dialogs"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-mail"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-settings"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-tasks"
+version = "0.1.0"
+dependencies = [
+ "slint",
+ "slint-build",
+]
+
+[[package]]
+name = "thurn-slint-ui-tools"
+version = "0.1.0"
+dependencies = [
+ "slint",
  "slint-build",
 ]
 

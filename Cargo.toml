@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/thurn-base", "crates/thurn-ical", "crates/thurn-render", "crates/thurn-auth", "crates/thurn-net",
     "crates/thurn-store", "crates/thurn-mail", "crates/thurn-pim", "crates/thurn-blitz", "crates/thurn-app", "crates/thurn-version", "crates/thurn-cli",
-    "crates/thurn-slint-ui", "crates/thurn-slint",
+    "crates/thurn-slint-ui", "crates/thurn-slint-ui/areas/*", "crates/thurn-slint",
 ]
 # Old GTK app. Not built any more.
 exclude = ["crates/thurn-gtk"]
@@ -59,7 +59,35 @@ opt-level = 2
 debug = false
 
 # Generated screens. Optimizing them costs minutes and changes nothing visible.
-[profile.dev.package.thurn-slint-ui]
+[profile.dev.package.thurn-slint-ui-dialogs]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-mail]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-compose]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-calendar]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-tasks]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-contacts]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-settings]
+opt-level = 0
+debug = false
+
+[profile.dev.package.thurn-slint-ui-tools]
 opt-level = 0
 debug = false
 

@@ -2,6 +2,10 @@
 use crate::{Gui, windows::Frame};
 use std::{path::{Path, PathBuf}, rc::Rc};
 
+// Tests replace the dialogs. Without this Cargo calls rfd unused there.
+#[cfg(test)]
+use rfd as _;
+
 /// Label and extensions without a dot, such as ("Calendars", &["ics"]).
 pub type Filter<'a> = (&'a str, &'a [&'a str]);
 

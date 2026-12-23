@@ -9,23 +9,28 @@ authors.workspace = true
 repository.workspace = true
 description = "Slint screens for thurn. No mail code"
 
-# No tests inside. An empty test program would compile all screens again.
+# No tests inside.
 [lib]
 test = false
 doctest = false
 
 [features]
 default = ["mail", "compose", "calendar", "tasks", "contacts", "settings", "tools"]
-mail = []
-compose = []
-calendar = []
-tasks = []
-contacts = []
-settings = []
-tools = []
+mail = ["dep:thurn-slint-ui-mail"]
+compose = ["dep:thurn-slint-ui-compose"]
+calendar = ["dep:thurn-slint-ui-calendar"]
+tasks = ["dep:thurn-slint-ui-tasks"]
+contacts = ["dep:thurn-slint-ui-contacts"]
+settings = ["dep:thurn-slint-ui-settings"]
+tools = ["dep:thurn-slint-ui-tools"]
 
 [dependencies]
 slint.workspace = true
-
-[build-dependencies]
-slint-build = "1.19.1"
+thurn-slint-ui-dialogs = { version = "0.1.0", path = "areas/dialogs" }
+thurn-slint-ui-mail = { version = "0.1.0", path = "areas/mail", optional = true }
+thurn-slint-ui-compose = { version = "0.1.0", path = "areas/compose", optional = true }
+thurn-slint-ui-calendar = { version = "0.1.0", path = "areas/calendar", optional = true }
+thurn-slint-ui-tasks = { version = "0.1.0", path = "areas/tasks", optional = true }
+thurn-slint-ui-contacts = { version = "0.1.0", path = "areas/contacts", optional = true }
+thurn-slint-ui-settings = { version = "0.1.0", path = "areas/settings", optional = true }
+thurn-slint-ui-tools = { version = "0.1.0", path = "areas/tools", optional = true }
