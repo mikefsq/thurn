@@ -127,9 +127,11 @@ impl Ui for Gui {
             book.status.set_text(status);
         }
     }
-    fn contacts_loaded(&self) {
+    fn contacts_loaded(&self, address_books: bool) {
         self.refresh_sidebar(sidebar::Tab::Contacts);
-        if let Some(w) = self.windows.address_book.borrow().as_ref() { w.reload(); }
+        if let Some(w) = self.windows.address_book.borrow().as_ref() {
+            if address_books { w.reload(); } else { w.reload_collected(); }
+        }
     }
 
     fn settings_applying(&self) {

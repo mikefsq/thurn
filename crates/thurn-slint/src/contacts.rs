@@ -77,8 +77,10 @@ pub fn synced(gui: &Gui, status: &str) {
     }
 }
 
-pub fn loaded(gui: &Gui) {
-    if let Some(book) = open(gui) { book.reload(); }
+pub fn loaded(gui: &Gui, address_books: bool) {
+    if let Some(book) = open(gui) {
+        if address_books { book.reload(); } else { book.reload_collected(); }
+    }
 }
 
 fn window(gui: &Gui) -> Option<Rc<AddressBook>> {

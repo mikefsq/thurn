@@ -21,10 +21,13 @@ fn start(books: &[(&str, Vec<Card>)]) -> anyhow::Result<(Session, Vec<Book>, Rc<
     }
     s.run("address-book");
     let me = open(&s.gui).unwrap();
-    s.wait(|| !me.loading.get());
+    s.wait(|| settled(&s, &me));
     let window = s.window::<AddressBookWindow>();
     Ok((s, stored, me, window))
 }
+
+/// Rebuilding collected addresses reloads the book, which replaces the list and the status.
+fn settled(s: &Session, me: &AddressBook) -> bool { !s.gui.app.contacts_reloading() && !me.loading.get() && !me.jobs.busy() }
 
 fn answer(s: &Session, button: &str) { s.click(&s.window::<MessageDialog>(), button); }
 
@@ -232,7 +235,7 @@ fn import_is_reviewed_and_collected_addresses_become_contacts() -> anyhow::Resul
     s.wait(|| dialog.get_ready());
     assert!(!dialog.get_replace() && !dialog.get_has_matches());
     s.click(&dialog, "Import");
-    s.wait(|| !me.jobs.busy() && me.entries.borrow().len() == 2);
+    s.wait(|| settled(&s, &me) && me.entries.borrow().len() == 2);
     assert!(me.entries.borrow().iter().any(|e| e.book == books[1].id && e.card.name() == "Changed"));
 
     s.click(&w, "B");
@@ -362,5 +365,22 @@ fn every_field_comes_back_from_the_form() -> anyhow::Result<()> {
     s.click(&w, "More toolbar actions");
     s.shot(&w, "more-menu");
     s.click(&w, "Import…");
+    Ok(())
+}
+
+#[test]
+fn completion_notice_does_not_reload_synced_address_book() -> anyhow::Result<()> {
+    use thurn_app::Ui;
+    let (s, _, me, _) = start(&[("Friends", vec![card("a", "Alice", "a@example.org")])])?;
+    s.gui.contacts_synced("Up to date");
+    s.wait(|| !me.loading.get());
+    s.gui.contacts_loaded(false);
+    assert!(!me.loading.get());
+    assert_eq!(names(&me), ["Alice"]);
+    // Independent address-book changes still request a full reload.
+    s.gui.contacts_loaded(true);
+    assert!(me.loading.get());
+    s.wait(|| !me.loading.get());
+    assert_eq!(names(&me), ["Alice"]);
     Ok(())
 }

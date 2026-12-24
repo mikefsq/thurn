@@ -25,8 +25,36 @@ impl Sanitizer {
             }
         }
         doc.set_viewport(viewport);
-        doc.resolve_and_settle(Timestamp::ZERO, None);
+        super::profile::timed("sanitize_resolve", || doc.resolve_and_settle(Timestamp::ZERO, None));
 
+        if !self.adapt(doc, palette) { return; }
+        // Incremental layout leaves nested blocks out of the rebuilt grid.
+        // Reconstruct it once. Scrolling needs no layout pass.
+        let incremental = doc.incremental_layout();
+        doc.set_incremental_layout(false);
+        super::profile::timed("sanitize_rebuild", || doc.resolve_and_settle(Timestamp::ZERO, None));
+        doc.set_incremental_layout(incremental);
+    }
+
+    /// A fresh Clean/Quote document has its final viewport in DocumentConfig.
+    /// Resolve the cascade before layout so table repair does not discard an
+    /// already-shaped and laid-out tree. Original mode still restores sender
+    /// styles and re-evaluates them on every viewport change via `layout`.
+    pub fn initial_layout(&mut self, doc: &mut HtmlDocument) -> bool {
+        doc.handle_messages();
+        super::profile::timed("sanitize_styles", || doc.resolve_stylist(0.));
+        if self.adapt(doc, None) {
+            super::profile::timed("sanitize_restyle", || doc.resolve_stylist(0.));
+        }
+        let needed = super::clean::needs_layout(doc);
+        if needed {
+            super::profile::timed("sanitize_resolve", || doc.resolve_and_settle(Timestamp::ZERO, None));
+        }
+        needed
+    }
+
+    fn adapt(&mut self, doc: &mut HtmlDocument, palette: Option<Palette>) -> bool {
+        let style = QualName::new(None, Default::default(), "style".into());
         let mut changes = Vec::new();
         let mut stack = vec![(doc.root_element(), Surface::default())];
         while let Some((node, parent)) = stack.pop() {
@@ -50,18 +78,13 @@ impl Sanitizer {
             }
         }
         if changes.is_empty() {
-            return;
+            return false;
         }
         let mut dom = doc.mutate();
         for (id, css) in changes {
             dom.set_attribute(id, style.clone(), &css);
         }
         drop(dom);
-        // Incremental layout leaves nested blocks out of the rebuilt grid.
-        // Reconstruct it once. Scrolling needs no layout pass.
-        let incremental = doc.incremental_layout();
-        doc.set_incremental_layout(false);
-        doc.resolve_and_settle(Timestamp::ZERO, None);
-        doc.set_incremental_layout(incremental);
+        true
     }
 }

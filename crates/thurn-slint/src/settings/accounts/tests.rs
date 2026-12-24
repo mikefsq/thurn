@@ -425,8 +425,9 @@ fn a_maildir_is_renamed_moved_verified_and_removed() -> anyhow::Result<()> {
     assert_eq!(d.get_heading(), "Remove first from Thurn?");
     assert!(d.get_detail().contains("Scheduled sends to cancel: 0.") && d.get_buttons().row_count() == 3);
     s.click(&d, "Remove");
-    s.wait(|| !s.gui.engine.applying.get());
-    assert_eq!(disk(&s).accounts.len(), 1);
+    // The removal can finish within the click or start after it. A failed one reports why.
+    s.wait(|| !s.gui.engine.applying.get() && (disk(&s).account("first").is_err() || w.get_status_error()));
+    assert_eq!(disk(&s).accounts.len(), 1, "{}", w.get_status());
     assert!(moved.join("Saved").is_dir());
     Ok(())
 }

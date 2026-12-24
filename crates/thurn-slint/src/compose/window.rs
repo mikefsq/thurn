@@ -3,7 +3,7 @@ use super::{Response, recovery::Autosave};
 use crate::{Gui, addresses::strings, rich_editor::RichEditor, ui::compose as area, windows::Frame};
 use slint::ComponentHandle;
 use std::{cell::{Cell, RefCell}, collections::HashSet, path::PathBuf, rc::{Rc, Weak}};
-use thurn_app::{jobs, outgoing::{fmt_when, start_rich}, runtime};
+use thurn_app::{jobs, profile, outgoing::{fmt_when, start_rich}, runtime};
 use thurn_mail::{compose::{Addr, Draft, OriginalMessage, Priority, ReplyKind, parse_addrs, sender_identities, signature_block}, crypto::{self, EncryptPolicy, Protocol}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +45,8 @@ pub(super) fn list(addresses: &[Addr]) -> String {
 
 impl Compose {
     pub fn open(gui: &Gui, draft: Draft, response: Option<Response>, kind: Option<ReplyKind>) -> Option<Rc<Self>> {
-        let ui = match area::ComposeWindow::new() {
+        let total = profile::Timer::start();
+        let ui = match profile::timed("compose_window_construct", area::ComposeWindow::new) {
             Ok(ui) => ui,
             Err(e) => { log::error!("cannot open composer: {e}"); return None; }
         };
@@ -54,7 +55,7 @@ impl Compose {
         let c = Rc::new(Self {
             gui: gui.weak(),
             frame: gui.adopt(&ui, None, false),
-            editor: RichEditor::new(ui.as_weak()),
+            editor: profile::timed("compose_editor_construct", || RichEditor::new(ui.as_weak())),
             ui, original, identities,
             kind: Cell::new(kind),
             personal_keys: RefCell::default(),
@@ -70,7 +71,7 @@ impl Compose {
         });
         crate::addresses!(crate::ui::compose, gui, &c.ui);
         c.show_headers(gui);
-        c.load_body(gui, source);
+        profile::timed("compose_load_body", || c.load_body(gui, source));
         c.richen_signature();
         c.load_security();
         c.editor.place_shares(&mut c.draft.borrow_mut().shared);
@@ -82,14 +83,17 @@ impl Compose {
         if let Some(at) = c.draft.borrow().send_at { c.say(&format!("Scheduled for {}", fmt_when(at)), false); }
         c.pristine.replace(c.snapshot());
         gui.compose.composers.borrow_mut().push(c.clone());
-        c.frame.present();
+        profile::timed("compose_window_show", || c.frame.present());
+        total.record("compose_open", 1);
+        crate::latency::ready(crate::latency::Kind::Reply);
         if kind.is_some() {
-            c.editor.focus();
-            c.place_reply_cursor();
+            profile::timed("compose_focus_editor", || c.editor.focus());
+            profile::timed("compose_place_cursor", || c.place_reply_cursor());
         } else {
             c.ui.invoke_focus_to();
         }
-        c.start_autosave();
+        profile::timed("compose_start_autosave", || c.start_autosave());
+        total.record("compose_open_complete", 1);
         let weak = Rc::downgrade(&c);
         runtime::spawn(async move {
             let keys = jobs::work("personal-keys", crypto::personal_key_addresses).await;
@@ -178,6 +182,7 @@ impl Compose {
         self.ui.window().on_winit_window_event(move |_, event| {
             let Some(c) = weak.upgrade() else { return EventResult::Propagate };
             match event {
+                WindowEvent::RedrawRequested => crate::latency::redraw(crate::latency::Kind::Reply),
                 WindowEvent::Focused(on) => {
                     c.active.set(*on);
                     if *on && !c.busy() { c.show_files(); }

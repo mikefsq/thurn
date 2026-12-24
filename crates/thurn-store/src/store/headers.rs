@@ -59,10 +59,14 @@ impl Store {
                         for a in h.attachments.iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
                             att.execute(params![id, a.name, a.content_type, a.size as i64])?;
                         }
-                        index_headers(&self.db, id, &attachment_names(&self.db, id)?, true)?;
                         added.push((id, h.uid, h.message_id.clone()));
                     }
                 }
+            }
+            // Every row write opens a statement savepoint, which flushes FTS5's pending terms.
+            // Indexing after the rows lets the whole batch share one index segment.
+            for (id, _, _) in &added {
+                index_headers(&self.db, *id, &attachment_names(&self.db, *id)?, true)?;
             }
             Ok(added)
         })?;

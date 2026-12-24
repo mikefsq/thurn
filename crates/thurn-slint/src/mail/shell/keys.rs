@@ -10,6 +10,9 @@ pub fn install(gui: &Rc<Gui>) {
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent::Focused};
     let g = gui.weak();
     gui.main_window().window().on_winit_window_event(move |_window, event| {
+        if matches!(event, slint::winit_030::winit::event::WindowEvent::RedrawRequested) {
+            crate::latency::redraw(crate::latency::Kind::Reader);
+        }
         #[cfg(target_os = "macos")]
         if let Some(g) = g.upgrade() { drag_event(&g, _window, event); }
         match (event, g.upgrade()) {

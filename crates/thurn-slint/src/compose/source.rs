@@ -3,18 +3,19 @@ use super::{Response, quote, window::Compose};
 use crate::{Gui, ui::compose as area};
 use slint::{ModelRc, VecModel};
 use std::rc::Rc;
-use thurn_app::{jobs, runtime};
+use thurn_app::{jobs, profile, runtime};
 use thurn_mail::{compose::{Draft, DraftSchedule, OriginalMessage, ReplyKind}, sharing::Link, sync::Cmd};
 use thurn_store::store::Row;
 
 pub fn reply(gui: &Gui, row: Row, kind: ReplyKind, selection: Option<String>) {
+    crate::latency::begin(crate::latency::Kind::Reply);
     let Some(account) = gui.mail_account_for(Some(row.folder_id)) else { return };
-    let Some(raw) = gui.store.load_body(row.id).ok().flatten() else {
+    let Some(raw) = profile::timed("reply_body_read", || gui.store.load_body(row.id)).ok().flatten() else {
         gui.engine.send(&account, Cmd::FetchBody(row.id));
         return gui.status("the message is still downloading — try again in a moment", false);
     };
     let folder_role = gui.store.folder_special(row.folder_id).ok().flatten();
-    match Draft::reply_quoting(&gui.cfg(), &account, folder_role.as_deref(), &raw, kind, selection.as_deref()) {
+    match profile::timed("reply_draft_mime", || Draft::reply_quoting(&gui.cfg(), &account, folder_role.as_deref(), &raw, kind, selection.as_deref())) {
         Ok(mut draft) => {
             draft.answers = Some(row.id);
             respond(gui, draft, OriginalMessage { account, folder_role, raw }, Some(kind));
@@ -32,7 +33,9 @@ pub fn respond(gui: &Gui, mut draft: Draft, original: OriginalMessage, kind: Opt
     let gui = gui.weak();
     runtime::spawn(async move {
         // After a timeout or a rejection the plain text stays.
+        let timer = profile::Timer::start();
         let quote = quote::clean(std::mem::take(&mut source.html)).await.map(|html| { source.html = html; source });
+        timer.record("reply_clean_roundtrip", 1);
         if let Some(g) = gui.upgrade() { Compose::open(&g, draft, Some(Response { original, quote }), kind); }
     });
 }

@@ -444,6 +444,9 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        // A statement journal that outgrows its memory buffer becomes a file for the rest of
+        // the transaction, and each later page write in a batch is then a system call.
+        db.pragma_update(None, "temp_store", "MEMORY")?;
         initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
         let s = Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };

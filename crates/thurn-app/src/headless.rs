@@ -56,7 +56,7 @@ impl Ui for Shown {
     fn message_scanned(&self, _: Option<i64>) {}
     fn calendar_synced(&self, _: &str, _: Vec<thurn_pim::invite::Elsewhere>) {}
     fn contacts_synced(&self, _: &str) {}
-    fn contacts_loaded(&self) {}
+    fn contacts_loaded(&self, _: bool) {}
     fn settings_applying(&self) {}
     fn settings_applied(&self, result: anyhow::Result<()>, edit: anyhow::Result<Option<&'static str>>) { result.unwrap(); edit.unwrap(); }
     fn refresh_settings(&self, cfg: Config, _: bool) { self.app.get().unwrap().upgrade().unwrap().cfg.replace(cfg.into()); }

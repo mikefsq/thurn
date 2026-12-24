@@ -145,3 +145,50 @@ fn allocation_snapshot() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "fractional-scale software scrolling, requires THURN_TEST_BLITZ_BIN"]
+fn fractional_scroll() -> anyhow::Result<()> {
+    use slint::{ComponentHandle, Model, platform::WindowEvent};
+    use crate::ui::mail::Reader;
+    let s = Session::new(2)?;
+    s.wait(|| performance::ready(&s.gui, 4));
+    let w = s.gui.main_window();
+    let id = page(&s.db, s.first, 2)?;
+    list::reload_rows(&s.gui);
+    open(&s, id);
+    for scale in [1., 1.25, 1.5, 1.75, 2.] {
+        eprintln!("perf preparing fractional scale={scale}");
+        w.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        // TestingWindow's set_size assumes scale 1. Set its physical buffer size,
+        // then deliver the logical resize that a native backend would send.
+        w.window().set_size(slint::PhysicalSize::new((1000. * scale) as u32, (700. * scale) as u32));
+        w.window().dispatch_event(WindowEvent::Resized { size: slint::LogicalSize::new(1000., 700.) });
+        let reader = w.global::<Reader>();
+        reader.set_scroll_y(0.);
+        s.settle();
+        drop(w.window().take_snapshot().expect("layout"));
+        s.wait(|| main(&s.gui).is_some_and(|p| p.page_ready()));
+        // Includes 125% -> 150% -> 175%: identical worker scale, different cached pixels.
+        for tile in reader.get_tiles().iter() {
+            let size = tile.image.size();
+            assert!((tile.width * scale - size.width as f32).abs() < 0.01);
+            assert!((tile.height * scale - size.height as f32).abs() < 0.01);
+        }
+        s.shot(&w, &format!("fractional-{scale}"));
+        let bytes = || reader.get_tiles().iter().map(|t| {
+            let size = t.image.size(); u64::from(size.width) * u64::from(size.height) * 3
+        }).sum::<u64>();
+        let cached = bytes();
+        let frames = (0..90).map(|i| {
+            let start = Instant::now();
+            reader.set_scroll_y(-((i % 60) as f32 * 1.5));
+            s.settle();
+            drop(w.window().take_snapshot().expect("scroll frame"));
+            start.elapsed()
+        }).collect();
+        report(&format!("html_scroll_scale_{scale}"), frames);
+        eprintln!("perf html_tiles scale={scale} bytes={cached} after={}", bytes());
+    }
+    Ok(())
+}

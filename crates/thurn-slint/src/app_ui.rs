@@ -173,9 +173,9 @@ impl Ui for Gui {
         #[cfg(feature = "contacts")]
         crate::contacts::synced(self, status);
     }
-    fn contacts_loaded(&self) {
+    fn contacts_loaded(&self, address_books: bool) {
         #[cfg(feature = "contacts")]
-        crate::contacts::loaded(self);
+        crate::contacts::loaded(self, address_books);
         #[cfg(feature = "mail")]
         crate::mail::contacts_loaded(self);
     }

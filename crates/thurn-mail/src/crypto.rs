@@ -360,8 +360,8 @@ fn open_with(raw: &[u8], quiet: bool, refuse_decryption: bool) -> Opened {
         return Opened { report, display: None };
     }
     let display = unwrap(raw, raw, &mut report, 0);
-    if let Some(from) = from_addr(raw)
-        && !report.signatures.is_empty()
+    if !report.signatures.is_empty()
+        && let Some(from) = from_addr(raw)
         && report.signatures.iter().all(|s| !s.emails.is_empty() && !s.emails.contains(&from))
     {
         report.from_mismatch = true;

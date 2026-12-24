@@ -55,7 +55,11 @@ pub fn collect_state(gui: &Gui, saved: &mut UiState) {
 }
 
 /// Tell the panes around the list what is selected now. `refresh` draws the same message again.
-fn show(gui: &Gui, refresh: bool) {
+fn show(gui: &Gui, refresh: bool) { show_selection(gui, refresh, false); }
+
+fn show_clicked(gui: &Gui) { show_selection(gui, false, true); }
+
+fn show_selection(gui: &Gui, refresh: bool, clicked: bool) {
     commands::visited(gui);
     let label = match view::rows(gui).borrow_mut().scope() {
         (1, Some(t)) if t > 1 => format!("1 message selected · Select all {t} in conversation"),
@@ -65,7 +69,7 @@ fn show(gui: &Gui, refresh: bool) {
     };
     shell::set_scope(gui, &label);
     shell::selection_changed(gui);
-    reader::show_selected(gui, refresh);
+    if clicked { reader::show_clicked(gui); } else { reader::show_selected(gui, refresh); }
 }
 
 /// Select one message, in its open thread, and scroll to it.

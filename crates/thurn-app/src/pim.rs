@@ -87,18 +87,23 @@ impl App {
     }
 
     /// Rebuild the completion list and the checks' history from the index.
-    pub fn reload_contacts(&self) {
+    pub fn reload_contacts(&self) { self.reload_contact_index(true); }
+
+    fn reload_contact_index(&self, address_books: bool) {
         let generation = self.contacts_generation.get() + 1;
         self.contacts_generation.set(generation);
         let rx = self.contacts.reload(&self.paths);
         let weak = self.weak.clone();
         runtime::spawn(async move {
-            if jobs::reply(rx).await.is_err() { return; }
-            if let Some(app) = weak.upgrade() && app.contacts_generation.get() == generation {
-                app.ui(|ui| ui.contacts_loaded());
-            }
+            let built = jobs::reply(rx).await.is_ok();
+            let Some(app) = weak.upgrade() else { return };
+            if built && app.contacts_generation.get() == generation { app.ui(|ui| ui.contacts_loaded(address_books)); }
+            app.contacts_settled.set(app.contacts_settled.get().max(generation));
         });
     }
+
+    /// True until the latest reload has been handed to the UI.
+    pub fn contacts_reloading(&self) -> bool { self.contacts_settled.get() < self.contacts_generation.get() }
 
     /// Refresh address books on startup and every 15 minutes. Report errors in Activity.
     pub fn start_contacts_sync(&self) {
@@ -144,7 +149,7 @@ impl App {
             app.contact_sync.finish(retry);
             batch.finish(&app, Service::Contacts, &mut lines);
             app.ui(|ui| ui.contacts_synced(refresh_status(&lines, retry, app.network.online())));
-            if lines.iter().any(|(_, error)| !error) { app.reload_contacts(); }
+            if lines.iter().any(|(_, error)| !error) { app.reload_contact_index(false); }
         });
     }
 }

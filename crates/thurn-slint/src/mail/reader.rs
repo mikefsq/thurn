@@ -16,6 +16,8 @@ mod page;
 #[path = "reader/page_off.rs"]
 mod page;
 mod pane;
+#[cfg(feature = "blitz")]
+mod pixels;
 mod related;
 #[cfg(test)]
 mod tests;
@@ -65,7 +67,12 @@ fn visible(gui: &Gui) -> bool {
 }
 
 /// List selection changed. Show that message, or an empty pane.
-pub fn show_selected(gui: &Gui, refresh: bool) {
+pub fn show_selected(gui: &Gui, refresh: bool) { show_selection(gui, refresh, false); }
+
+/// A deliberate pointer selection need not wait for keyboard-repeat coalescing.
+pub fn show_clicked(gui: &Gui) { show_selection(gui, false, true); }
+
+fn show_selection(gui: &Gui, refresh: bool, clicked: bool) {
     let Some(p) = main(gui) else { return };
     if !visible(gui) { return; }
     let Some(row) = list::preview_row(gui) else {
@@ -91,7 +98,8 @@ pub fn show_selected(gui: &Gui, refresh: bool) {
         p.arm_read.set(true);
         p.shown_at.set(None);
         p.choice.set(view_choice(gui.cfg().view.default));
-        p.job.selection_delay(Instant::now())
+        let delay = p.job.selection_delay(Instant::now());
+        if clicked { Duration::ZERO } else { delay }
     };
     p.target.replace(Some(row));
     p.render(delay);
@@ -99,6 +107,7 @@ pub fn show_selected(gui: &Gui, refresh: bool) {
 
 /// Text of a message arrived.
 pub fn body_ready(gui: &Gui, id: i64) {
+    for p in panes(gui) { p.invalidate_related(Some(id)); }
     if main(gui).is_some_and(|p| p.id() == Some(id)) { show_selected(gui, true); }
     message_window::refresh(gui, |row, conversation| row == id || conversation
         && list::thread_summary(gui, row).is_some_and(|(root, _)| list::thread_summary(gui, id).is_some_and(|(other, _)| other == root)));
@@ -108,6 +117,7 @@ pub fn refresh_message(gui: &Gui) { show_selected(gui, true); }
 
 pub fn message_scanned(gui: &Gui, id: Option<i64>) {
     if let Some(id) = id { return body_ready(gui, id); }
+    for p in panes(gui) { p.invalidate_related(None); }
     show_selected(gui, true);
     message_window::refresh(gui, |_, _| true);
 }

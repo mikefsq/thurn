@@ -2,7 +2,7 @@
 use super::{Pane, files, main, output};
 use crate::{files::ANSWERS, mail::{list, message_window}, testing::Session, ui::{dialogs::MessageDialog, mail::{MessageWindow, SourceWindow}}, windows::Frame};
 use slint::{ComponentHandle, Model, platform::Key};
-use std::{rc::Rc, sync::Arc, time::{Duration, Instant}};
+use std::{rc::Rc, sync::Arc};
 use thurn_store::store::{self, SEEN};
 
 /// `count` stored messages per inbox, all read and with a body.
@@ -137,6 +137,11 @@ fn mark_read_waits_and_respects_the_user() -> anyhow::Result<()> {
         s.gui.apply_view();
     };
     let seen = |id| s.db.row(id).unwrap().unwrap().flags & SEEN != 0;
+    // The delay counts from when the message was shown. Show it that much earlier instead of waiting.
+    let elapse = |p: &Pane| {
+        let at = p.shown_at.get().expect("a timer runs");
+        p.shown_at.set(at.checked_sub(s.gui.cfg().view.mark_read_delay()));
+    };
     let mut cfg = (*s.gui.cfg()).clone();
     (cfg.view.smooth_scrolling, cfg.view.message_scroll_lines) = (false, Some(5.));
     s.gui.cfg.replace(Arc::new(cfg));
@@ -145,23 +150,28 @@ fn mark_read_waits_and_respects_the_user() -> anyhow::Result<()> {
     go(&s, ids[0]);
     assert!(p.shown_at.get().is_some());
     go(&s, ids[1]);
-    let start = p.shown_at.get().unwrap();
+    s.settle();
+    assert!(!seen(ids[1]));
     delay(1);
+    elapse(&p);
     s.wait(|| seen(ids[1]));
-    assert!(start.elapsed() >= Duration::from_secs(1) && !seen(ids[0]));
+    assert!(!seen(ids[0]));
     // An explicit mark wins over the timer.
+    delay(30);
     go(&s, ids[2]);
     super::read_state_set(&s.gui, &[ids[2]], true);
-    let start = Instant::now();
-    s.wait(|| start.elapsed() > Duration::from_millis(1300));
-    assert!(!seen(ids[2]));
+    s.settle();
+    assert!(p.shown_at.get().is_none() && !seen(ids[2]));
+    delay(1);
     // Without a reading pane the window itself counts as reading.
     s.gui.run("reading-pane", "hidden");
     s.gui.open_related(s.db.row(ids[0])?.unwrap());
     let (related, _) = opened(&s);
     assert!(related.shown_at.get().is_none());
     s.gui.open_message(s.db.row(ids[0])?.unwrap());
-    let (_, w) = opened(&s);
+    let (window, w) = opened(&s);
+    s.wait(|| window.shown_at.get().is_some());
+    elapse(&window);
     s.wait(|| seen(ids[0]));
     drop(w);
     Ok(())
@@ -256,6 +266,16 @@ fn conversation_opens_on_demand() -> anyhow::Result<()> {
     let row = p.ui.get_related().row_data(0).unwrap();
     assert!(row.title.contains("Re: Plan") && row.unread && !row.open);
     p.ui.invoke_related_toggled(0);
+    s.wait(|| format!("{:?}", p.ui.get_related().row_data(0).unwrap().text).contains("Second"));
+    // Reopening uses the already retained result synchronously.
+    p.ui.invoke_related_toggled(0);
+    p.ui.invoke_related_toggled(0);
+    assert!(format!("{:?}", p.ui.get_related().row_data(0).unwrap().text).contains("Second"));
+    // Changed bodies invalidate even a collapsed conversation item.
+    p.ui.invoke_related_toggled(0);
+    p.invalidate_related(Some(ids[1]));
+    p.ui.invoke_related_toggled(0);
+    assert!(format!("{:?}", p.ui.get_related().row_data(0).unwrap().text).contains("Loading"));
     s.wait(|| format!("{:?}", p.ui.get_related().row_data(0).unwrap().text).contains("Second"));
     s.shot(&w, "conversation");
     s.run("threads");
@@ -566,6 +586,7 @@ mod html {
         painted(&s, &p);
         let ui = &p.ui;
         assert!(ui.get_page() && ui.get_view() == "clean" && ui.get_page_height() > 1500.);
+        let initial_worker = p.worker_pid();
         assert_eq!(super::super::drawn(g), Some(true));
         s.shot(&w, "main-html");
         ui.set_find_text("alpha".into());
@@ -615,6 +636,8 @@ mod html {
         assert!(ui.get_held() && subject(&p) == "Page");
         painted(&s, &p);
         assert_eq!(subject(&p), "Both");
+        assert_eq!(p.worker_pid(), initial_worker, "selection and view changes reuse the renderer");
+        assert!(!ui.get_has_selection(), "old document selection must not survive replacement");
         p.enqueue(Event::Click(22., 17.));
         s.wait(|| ui.get_link_rev() > 0);
         assert_eq!((ui.get_link().title.as_str(), ui.get_link().target.as_str()), ("other.example", "https://other.example/report"));

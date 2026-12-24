@@ -237,7 +237,7 @@ impl AddressBook {
         Ok(())
     }
 
-    fn reload_collected(self: &Rc<Self>) {
+    pub(crate) fn reload_collected(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
         self.collected_generation.set(self.collected_generation.get().wrapping_add(1));
         let generation = self.collected_generation.get();

@@ -73,7 +73,8 @@ fn unsaved_event_asks_first() -> anyhow::Result<()> {
 #[test]
 fn unreadable_fields_and_files() -> anyhow::Result<()> {
     let (s, _) = session(&["Personal"])?;
-    window::new_event_now(&s.gui);
+    let late = feed::today(&s.gui).at(23, 0, 0, 0);
+    editor::new_event(&s.gui, late, late + 1.hour(), false);
     let form = s.window::<ui::EventEditor>();
     let start = form.get_start_time();
     form.set_start_time("noonish".into());
@@ -81,6 +82,9 @@ fn unreadable_fields_and_files() -> anyhow::Result<()> {
     let d = s.window::<MessageDialog>();
     assert!(d.get_heading() == "Not saved" && d.get_detail().starts_with("noonish: give a time like"));
     answer(&s, "Close");
+    // A late-evening default event ends tomorrow. This check needs both
+    // times on the same day, independent of the runner's clock/time zone.
+    form.set_end_date(form.get_start_date());
     form.set_start_time("23:59".into());
     form.set_end_time("0:10".into());
     s.click(&form, "Add");

@@ -118,9 +118,13 @@ pub fn install(gui: &Rc<Gui>) {
 fn connect(gui: &Rc<Gui>) {
     bridge(gui, |m| {
         let g = gui.weak();
-        m.on_press(move |row, extend, toggle| if let Some(g) = g.upgrade() { press(&g, row as usize, extend, toggle); });
+        m.on_press(move |row, extend, toggle| if let Some(g) = g.upgrade() {
+            crate::latency::input(crate::latency::Kind::Reader, || press(&g, row as usize, extend, toggle));
+        });
         let g = gui.weak();
-        m.on_release(move |row| if let Some(g) = g.upgrade() && view::rows(&g).borrow().selected.len() > 1 { pick(&g, row as usize, Pick::Only); });
+        m.on_release(move |row| if let Some(g) = g.upgrade() && view::rows(&g).borrow().selected.len() > 1 {
+            crate::latency::input(crate::latency::Kind::Reader, || pick_clicked(&g, row as usize, Pick::Only));
+        });
         let g = gui.weak();
         m.on_activate(move |row| if let Some(g) = g.upgrade() { activate(&g, row as usize); });
         let g = gui.weak();
@@ -190,7 +194,11 @@ fn block(gui: &Rc<Gui>) {
 enum Pick { Only, Extend { add: bool }, Toggle, Cursor }
 
 /// Move the keyboard row to `pos` and change the selection with it.
-fn pick(gui: &Gui, pos: usize, how: Pick) {
+fn pick(gui: &Gui, pos: usize, how: Pick) { pick_selection(gui, pos, how, false); }
+
+fn pick_clicked(gui: &Gui, pos: usize, how: Pick) { pick_selection(gui, pos, how, true); }
+
+fn pick_selection(gui: &Gui, pos: usize, how: Pick, clicked: bool) {
     view::edit(gui, false, |r| {
         if pos >= r.len() { return; }
         r.repaint(r.cursor..r.cursor + 1);
@@ -211,7 +219,9 @@ fn pick(gui: &Gui, pos: usize, how: Pick) {
         }
         r.anchor = pos;
     });
-    if how != Pick::Cursor { super::show(gui, false); }
+    if how != Pick::Cursor {
+        if clicked { super::show_clicked(gui); } else { super::show(gui, false); }
+    }
 }
 
 fn press(gui: &Gui, pos: usize, extend: bool, toggle: bool) {
@@ -222,7 +232,7 @@ fn press(gui: &Gui, pos: usize, extend: bool, toggle: bool) {
         _ if view::rows(gui).borrow().selected.contains(pos) => Pick::Cursor,
         _ => Pick::Only,
     };
-    pick(gui, pos, how);
+    pick_clicked(gui, pos, how);
 }
 
 fn activate(gui: &Gui, pos: usize) {

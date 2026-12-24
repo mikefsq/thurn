@@ -1,4 +1,4 @@
-//! Start a fresh worker for each document. Do not inherit credentials, proxy
+//! Start an isolated worker with a replaceable document and reusable fonts. Do not inherit credentials, proxy
 //! settings or the mail profile. Apply OS limits before reading any input.
 use std::{path::Path, process::Command};
 

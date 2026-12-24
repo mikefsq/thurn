@@ -535,3 +535,25 @@ fn emoji_chooser_inserts_at_the_caret() -> anyhow::Result<()> {
     assert_eq!(b.e.text(), "ax😀b");
     Ok(())
 }
+
+#[test]
+fn repeated_geometry_notification_preserves_editor_and_real_resize_reflows() -> anyhow::Result<()> {
+    let b = Bench::new()?;
+    b.type_text("An editable sentence that wraps when the window becomes narrower. ");
+    let before = b.state();
+    let caret = b.at();
+    b.e.resized();
+    b.e.resized();
+    assert_eq!(b.state().rev, before.rev, "unchanged geometry must not republish pixels or accessibility state");
+    assert_eq!(b.at(), caret);
+    let size = b.w.window().size();
+    b.w.window().set_size(slint::PhysicalSize::new(size.width + 100, size.height + 50));
+    b.s.settle();
+    let after = b.state();
+    assert!(after.rev > before.rev, "a real resize must update the editor");
+    assert_ne!(after.picture_width, before.picture_width);
+    assert_eq!(b.at(), caret);
+    b.type_text("Still editable.");
+    assert!(b.e.text().ends_with("Still editable."));
+    Ok(())
+}

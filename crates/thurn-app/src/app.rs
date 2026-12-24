@@ -54,7 +54,7 @@ pub trait Ui {
     /// `elsewhere` holds answers to invitations given on another device.
     fn calendar_synced(&self, status: &str, elsewhere: Vec<Elsewhere>);
     fn contacts_synced(&self, status: &str);
-    fn contacts_loaded(&self);
+    fn contacts_loaded(&self, address_books: bool);
 
     fn settings_applying(&self);
     fn settings_applied(&self, result: anyhow::Result<()>, edit: anyhow::Result<Option<&'static str>>);
@@ -100,6 +100,8 @@ pub struct App {
     pub reminders: Reminders,
     pub contacts: contacts::Book,
     pub contacts_generation: Cell<u64>,
+    /// The last reload whose outcome has reached the UI.
+    pub(crate) contacts_settled: Cell<u64>,
     pub checks: checks::Background,
     pub checks_dirty: Arc<AtomicBool>,
 }
@@ -154,6 +156,7 @@ impl App {
             reminders: Default::default(),
             contacts,
             contacts_generation: Default::default(),
+            contacts_settled: Default::default(),
             checks, checks_dirty,
         }))
     }

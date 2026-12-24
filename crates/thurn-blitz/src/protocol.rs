@@ -1,4 +1,4 @@
-//! One renderer per document. The parent determines all texture dimensions.
+//! One replaceable document per renderer. The parent determines all texture dimensions.
 //! Bound the document, text fallback, interaction messages and packed RGB pixels.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -49,11 +49,22 @@ impl Fallback {
         Ok(!self.rejected)
     }
 
-    fn rendered(self) -> Result<thurn_render::Rendered> {
-        use thurn_render::{Kind, Rendered};
+    fn validated(self) -> Result<TextBody> {
         ensure!(!self.text.contains('\0'));
         let links = inspect_links(self.links)?;
-        Ok(Rendered { lines: vec![vec![(self.text, Kind::Plain)]], links })
+        Ok(TextBody { text: self.text, links })
+    }
+}
+
+/// Validated fallback text, without rebuilding styled spans.
+pub struct TextBody {
+    pub text: String,
+    pub links: Vec<thurn_render::Link>,
+}
+
+impl TextBody {
+    pub fn rendered(self) -> thurn_render::Rendered {
+        thurn_render::Rendered { lines: vec![vec![(self.text, thurn_render::Kind::Plain)]], links: self.links }
     }
 }
 
@@ -249,11 +260,14 @@ pub struct Pipes(ChildStdin, ChildStdout);
 
 impl Pipes {
     pub fn launch(binary: &Path) -> Result<(Child, Self)> {
-        let mut child = super::sandbox::command(binary)
-            .arg("--blitz-worker")
+        let profiling = std::env::var_os("THURN_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let mut command = super::sandbox::command(binary);
+        command.arg("--blitz-worker");
+        if profiling { command.arg("--profile-renderer"); }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if profiling { Stdio::inherit() } else { Stdio::null() })
             .spawn()?;
         let pipes = Self(child.stdin.take().unwrap(), child.stdout.take().unwrap());
         Ok((child, pipes))
@@ -261,6 +275,7 @@ impl Pipes {
 
     /// Blocks until worker replies. Caller keeps deadline and kills worker.
     pub fn quote(&mut self, page: Input) -> Result<String> {
+        self.0.write_all(b"L")?;
         page.write(&mut self.0)?;
         let html = String::from_utf8(read_bytes(&mut self.1, MAX_PAGE)?)?;
         ensure!(!html.contains('\0'));
@@ -268,13 +283,32 @@ impl Pipes {
     }
 
     pub fn initialize(&mut self, page: Input) -> Result<(bool, Option<thurn_render::Rendered>)> {
+        let (accepted, body) = self.initialize_text(page)?;
+        Ok((accepted, body.map(TextBody::rendered)))
+    }
+
+    pub fn initialize_text(&mut self, page: Input) -> Result<(bool, Option<TextBody>)> {
+        self.0.write_all(b"L")?;
         page.write(&mut self.0)?;
         let fallback: Fallback = serde_json::from_slice(&read_bytes(&mut self.1, MAX_REPLY)?)?;
-        Ok((!fallback.rejected, Some(fallback.rendered()?)))
+        Ok((!fallback.rejected, Some(fallback.validated()?)))
+    }
+
+    /// Acknowledge startup only after font discovery, without accepting markup.
+    pub fn warm(&mut self) -> Result<()> { self.control(b'W') }
+    pub fn clear(&mut self) -> Result<()> { self.control(b'C') }
+    fn control(&mut self, command: u8) -> Result<()> {
+        self.0.write_all(&[command])?;
+        self.0.flush()?;
+        let mut ack = [0];
+        self.1.read_exact(&mut ack)?;
+        ensure!(ack == [command], "Invalid renderer acknowledgement");
+        Ok(())
     }
 
     pub fn transact(&mut self, area: Area, event: &Event) -> Result<(Reply, Vec<u8>)> {
         let (w, h) = area.dimensions()?;
+        self.0.write_all(b"F")?;
         write_bytes(&mut self.0, &serde_json::to_vec(&(area, event))?, 65536)?;
         let reply: Reply = serde_json::from_slice(&read_bytes(&mut self.1, MAX_REPLY)?)?;
         ensure!(reply.extent.0 <= 1_000_000 && reply.extent.1 <= 1_000_000);
@@ -291,4 +325,14 @@ impl Pipes {
         }
         Ok((reply, pixels))
     }
+}
+
+#[test]
+fn fallback_text_moves_without_rebuilding_spans_and_still_validates() {
+    let text = String::from("one\ntwo");
+    let allocation = text.as_ptr();
+    let body = Fallback { rejected: false, text, links: vec![] }.validated().unwrap();
+    assert_eq!(body.text.as_ptr(), allocation);
+    assert_eq!(body.text, "one\ntwo");
+    assert!(Fallback { rejected: false, text: "bad\0text".into(), links: vec![] }.validated().is_err());
 }

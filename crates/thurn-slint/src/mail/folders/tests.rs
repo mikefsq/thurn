@@ -299,8 +299,9 @@ fn contacts_complete_senders() -> anyhow::Result<()> {
     let sent = s.db.upsert_folder("first", "Sent", None, Some("sent"), true)?;
     let raw = b"From: first@example.org\r\nTo: Ann Example <ann@example.org>\r\n\r\nHello";
     s.db.insert_headers(sent, &[store::parse_header(1, raw, Some(1), 50, store::SEEN)])?;
-    s.db.refresh_contacts(&s.gui.cfg(), true)?;
-    s.wait(|| s.gui.contacts.ready());
+    // Build now rather than when background checks start.
+    s.gui.reload_contacts();
+    s.wait(|| !s.gui.contacts_reloading());
     type_query(&s, "from:ann");
     s.wait(|| hint(&s, "from:ann@example.org"));
     s.key(&s.gui.main_window(), Key::DownArrow, &[]);

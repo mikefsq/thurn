@@ -1,29 +1,21 @@
 //! Page painted by the isolated worker: this program again, started with `--blitz-worker`.
 //! It sends pixels, a text fallback, links and answers to the mouse.
-use super::pane::{Pane, model, on};
+use super::{pane::{Pane, model, on}, pixels};
 use crate::{clipboard::copy_text, ui::mail::Tile};
 use futures_util::future::{Either, select};
-use std::{cell::{Cell, RefCell}, collections::VecDeque, future::Future, pin::pin, process::Child, rc::Rc, time::{Duration, Instant}};
-use thurn_app::{config::ReadingWidth, jobs, reader::Page, runtime};
-use thurn_blitz::{Area, Event, Input, Mode, Palette, Pipes, Reply, Tiles, Unit, inspect_links, line_width_css, readable};
-use thurn_render::Rendered;
+use std::{cell::{Cell, RefCell}, collections::VecDeque, future::Future, pin::pin, rc::Rc, time::{Duration, Instant}};
+use thurn_app::{config::ReadingWidth, jobs, profile, reader::Page, runtime};
+use thurn_blitz::{Area, Event, Input, Mode, Palette, Reply, Tiles, Unit, inspect_links, line_width_css, readable};
+use thurn_blitz::TextBody;
 
-type Done = Box<dyn FnOnce(bool, Option<Rendered>) -> bool>;
+type Done = Box<dyn FnOnce(bool, Option<TextBody>) -> bool>;
 
 struct Session {
-    child: Child,
+    document: thurn_blitz::Document,
     queue: VecDeque<Event>,
     wake: async_channel::Sender<()>,
     /// Runs with the first frame.
     done: Option<Done>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // The supervisor takes its renderer along.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +23,7 @@ struct Press { x: f32, y: f32, single: bool, moved: bool }
 
 #[derive(Default)]
 pub struct State {
+    renderer: crate::renderer::Cache,
     session: RefCell<Option<Session>>,
     tiles: RefCell<Tiles<slint::Image>>,
     /// Body size and device pixels per pixel.
@@ -55,7 +48,17 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 pub fn connect(pane: &Rc<Pane>) {
-    on!(pane, on_resized, |p, w, h, scale| { p.page.size.set((w, h, scale)); p.draw() });
+    pane.page.renderer.warm();
+    on!(pane, on_resized, |p, w, h, scale| {
+        let old_scale = p.pixel_scale();
+        p.page.size.set((w, h, scale));
+        if old_scale != p.pixel_scale() {
+            // Fractional scales can share the same integer worker scale, but not filtered tiles.
+            p.page.tiles.borrow_mut().frames.clear();
+            p.enqueue(Event::Draw);
+        }
+        p.draw();
+    });
     on!(pane, on_scrolled, |p| p.draw());
     on!(pane, on_theme_changed, |p| {
         if let Some(g) = p.gui.upgrade() { p.set_zoom(g.state.borrow().zoom); }
@@ -73,15 +76,6 @@ pub fn connect(pane: &Rc<Pane>) {
     on!(pane, on_select_all, |p| p.enqueue(Event::All));
 }
 
-/// The test binary has no worker, so a script names a built program.
-fn launch() -> anyhow::Result<(Child, Pipes)> {
-    #[cfg(not(test))]
-    let binary = std::env::current_exe()?;
-    #[cfg(test)]
-    let binary = std::path::PathBuf::from(std::env::var_os("THURN_TEST_BLITZ_BIN").ok_or_else(|| anyhow::anyhow!("Missing test renderer"))?);
-    Pipes::launch(&binary)
-}
-
 /// None after a failure, a panic or the time limit.
 async fn limited<T>(work: impl Future<Output = Result<anyhow::Result<T>, String>>) -> Option<T> {
     match select(pin!(work), pin!(runtime::sleep(TIMEOUT))).await {
@@ -91,6 +85,11 @@ async fn limited<T>(work: impl Future<Output = Result<anyhow::Result<T>, String>
 }
 
 impl Pane {
+    fn pixel_scale(&self) -> f32 {
+        let scale = self.page.size.get().2;
+        if scale.is_finite() { scale.clamp(1., 4.) } else { 1. }
+    }
+
     fn area(&self) -> Area {
         let (w, h, scale) = self.page.size.get();
         let size = |v: f32, initial| if v > 1. { v.ceil() as u32 } else { initial };
@@ -145,7 +144,13 @@ impl Pane {
         self.ui.set_has_selection(false);
         self.ui.set_has_colors(false);
         self.ui.set_over_link(false);
-        drop(old);
+        if let Some(old) = old {
+            let document = old.document.clone();
+            drop(old);
+            // A new selection advances the generation before this job can clear
+            // anything; a delayed cleanup cannot erase its document.
+            let _ = jobs::start("html-clear", move || document.clear());
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -179,6 +184,7 @@ impl Pane {
         p.original.set(original.then(|| self.palette()));
         p.clean.replace((!original && input.fits()).then(|| input.clone()));
         p.selection.take();
+        self.ui.set_has_selection(false);
         p.find.take();
         self.start(input, Some(done));
     }
@@ -207,7 +213,8 @@ impl Pane {
     fn take_done(&self) -> Option<Done> { self.page.session.borrow_mut().as_mut().and_then(|s| s.done.take()) }
 
     /// The text of the message replaces the page.
-    fn fail(&self, body: Option<Rendered>) {
+    fn fail(&self, body: Option<TextBody>) {
+        if let Some(session) = self.page.session.borrow().as_ref() { session.document.stop(); }
         let done = self.take_done();
         self.release_page();
         log::debug!("Showing text fallback for Blitz");
@@ -226,60 +233,86 @@ impl Pane {
     fn start(self: &Rc<Self>, mut input: Input, done: Option<Done>) {
         let p = &self.page;
         let old = p.session.take();
-        drop(old);
-        let started = if input.fits() { launch().ok() } else { None };
-        let Some((child, mut pipes)) = started else {
+        profile::timed("reader_worker_stop", || drop(old));
+        let started = if input.fits() { profile::timed("reader_worker_acquire", || p.renderer.get()).map(|worker| worker.session()) } else { None };
+        let Some(pipes) = started else {
             self.release_page();
             if let Some(done) = done { done(false, None); }
             return;
         };
         if p.original.get().is_none() { input.css = self.css(); }
         let (wake, rx) = async_channel::bounded(1);
-        p.session.replace(Some(Session { child, wake, queue: VecDeque::new(), done }));
+        p.session.replace(Some(Session { document: pipes.clone(), wake, queue: VecDeque::new(), done }));
         let palette = p.original.get().filter(|_| !p.sender_colors.get());
-        self.enqueue(palette.map_or(Event::Draw, |p| Event::Colors(Some(p))));
+        let event = palette.map_or(Event::Draw, |p| Event::Colors(Some(p)));
+        let mut area = self.area();
+        if p.session.borrow().as_ref().is_some_and(|s| s.done.is_some()) { (area.x, area.y) = (0, 0); }
+        let pixel_scale = self.pixel_scale();
+        let initialized = profile::Timer::start();
+        // Keep the first frame on the same background job as initialization.
+        // Returning to the UI between them adds a scheduling/painting turn.
+        let started = jobs::start("html", move || {
+            let (accepted, body) = profile::timed("reader_initialize_roundtrip", || pipes.initialize(input))?;
+            let first = if accepted {
+                (|| {
+                    let (mut reply, pixels) = profile::timed("reader_frame_roundtrip", || pipes.transact(area, &event))?;
+                    let links = reply.clean_links.take().map(inspect_links).transpose()?;
+                    let frame = if pixels.is_empty() { None } else { Some(profile::timed("reader_tile_filter", || pixels::prepare(pixels, area, pixel_scale))?) };
+                    anyhow::Ok((area, pixel_scale, event, reply, frame, links))
+                })().ok()
+            } else { None };
+            anyhow::Ok((pipes, body, first))
+        });
+        let Ok(started) = started else { return self.fail(None) };
         let weak = Rc::downgrade(self);
         // Dropping the session closes `rx`, and with it this loop.
         runtime::spawn(async move {
-            let init = limited(jobs::work("html", move || {
-                let (accepted, body) = pipes.initialize(input)?;
-                anyhow::Ok((pipes, accepted, body))
-            })).await;
+            let init = limited(jobs::result(started)).await;
+            initialized.record("reader_initial_frame_dispatch", 1);
             if rx.is_closed() { return; }
-            let Some((mut pipes, true, mut body)) = init else {
-                if let Some(p) = weak.upgrade() { p.fail(init.and_then(|(.., body)| body)); }
+            let Some((mut pipes, mut body, Some(first))) = init else {
+                if let Some(p) = weak.upgrade() { p.fail(init.and_then(|(_, body, _)| body)); }
                 return;
             };
-            let mut initial = true;
-            while rx.recv().await.is_ok() {
+            let mut first = Some(first);
+            while first.is_some() || rx.recv().await.is_ok() {
                 loop {
                     if rx.is_closed() { return; }
-                    let Some(p) = weak.upgrade() else { return };
-                    let mut area = p.area();
-                    // Answers to the user go before tiles for later.
-                    let queued = p.page.session.borrow_mut().as_mut().and_then(|s| s.queue.pop_front());
-                    let event = if let Some(event) = queued {
-                        if initial && p.page.session.borrow().as_ref().is_some_and(|s| s.done.is_some()) { (area.x, area.y) = (0, 0); }
-                        event
+                    let (area, pixel_scale, reset, answer) = if let Some((area, scale, event, reply, frame, links)) = first.take() {
+                        (area, scale, true, Some((pipes, event, reply, frame, links)))
                     } else {
-                        let next = p.page.tiles.borrow().next(area);
-                        let Some(tile) = next else { break };
-                        area = tile;
-                        Event::Draw
+                        let Some(p) = weak.upgrade() else { return };
+                        let mut area = p.area();
+                        // Answers to the user go before tiles for later.
+                        let queued = p.page.session.borrow_mut().as_mut().and_then(|s| s.queue.pop_front());
+                        let event = if let Some(event) = queued { event } else {
+                            let Some(tile) = p.page.tiles.borrow().next(area) else { break };
+                            area = tile;
+                            Event::Draw
+                        };
+                        let pixel_scale = p.pixel_scale();
+                        drop(p);
+                        let reset = !matches!(event, Event::Draw);
+                        let painted = profile::Timer::start();
+                        let answer = limited(jobs::work("html", move || {
+                            let (mut reply, pixels) = profile::timed("reader_frame_roundtrip", || pipes.transact(area, &event))?;
+                            let links = reply.clean_links.take().map(inspect_links).transpose()?;
+                            let frame = if pixels.is_empty() { None } else { Some(profile::timed("reader_tile_filter", || pixels::prepare(pixels, area, pixel_scale))?) };
+                            anyhow::Ok((pipes, event, reply, frame, links))
+                        })).await;
+                        painted.record("reader_frame_dispatch", 1);
+                        (area, pixel_scale, reset, answer)
                     };
-                    drop(p);
-                    let reset = std::mem::take(&mut initial) || !matches!(event, Event::Draw);
-                    let answer = limited(jobs::work("html", move || {
-                        let (mut reply, pixels) = pipes.transact(area, &event)?;
-                        let links = reply.clean_links.take().map(inspect_links).transpose()?;
-                        anyhow::Ok((pipes, event, reply, pixels, links))
-                    })).await;
                     if rx.is_closed() { return; }
                     let Some(p) = weak.upgrade() else { return };
-                    let Some((next, event, reply, pixels, links)) = answer else { return p.fail(body.take()) };
+                    let Some((next, event, reply, frame, links)) = answer else { return p.fail(body.take()) };
                     pipes = next;
+                    if let (Some(body), Some(links)) = (&mut body, links) { body.links = links; }
+                    // A resize may finish before this frame. Keep the old message held
+                    // until a frame at the new scale can replace its headers and body
+                    // together. Preserve the one-time Clean link report for that frame.
+                    if frame.is_some() && pixel_scale != p.pixel_scale() { continue; }
                     if let Some(done) = p.take_done() {
-                        if let (Some(body), Some(links)) = (&mut body, links) { body.links = links; }
                         let wanted = done(true, body.take());
                         if rx.is_closed() { return; }
                         if !wanted {
@@ -289,13 +322,14 @@ impl Pane {
                         p.ui.set_scroll_x(0.);
                         p.ui.set_scroll_y(0.);
                     }
-                    p.answer(area, event, reply, &pixels, reset);
+                    profile::timed("reader_tile_publish", || p.answer(area, event, reply, frame, pixel_scale, reset));
                 }
             }
         });
     }
 
-    fn answer(&self, area: Area, event: Event, reply: Reply, pixels: &[u8], reset: bool) {
+    fn answer(&self, area: Area, event: Event, reply: Reply,
+        frame: Option<pixels::Pixels>, pixel_scale: f32, reset: bool) {
         if reply.unchanged { return; }
         let link = reply.link.filter(|(uri, _)| thurn_render::browser::allowed_link(uri));
         match &event {
@@ -312,15 +346,18 @@ impl Pane {
             self.ui.set_has_selection(reply.selection.is_some());
             self.page.selection.replace(reply.selection);
         }
-        let Ok((w, h)) = area.dimensions() else { return };
-        let frame = slint::Image::from_rgb8(slint::SharedPixelBuffer::clone_from_slice(pixels, w, h));
+        // A scale change queues another Draw. Never cache an in-flight tile at the old scale.
+        let Some(frame) = frame.filter(|_| pixel_scale == self.pixel_scale()) else { return };
+        // The background job filled this final buffer; publishing only moves it.
+        let frame = slint::Image::from_rgb8(frame);
         let extent = (reply.extent.0.max(area.width), reply.extent.1.max(area.height));
         let shown: Vec<_> = {
             let mut tiles = self.page.tiles.borrow_mut();
             tiles.fixed = reply.fixed;
             tiles.put(area, frame, extent, reset || reply.fixed, self.area());
-            tiles.frames.iter().map(|(a, image)| Tile {
-                x: a.x as f32, y: a.y as f32, width: a.width as f32, height: a.height as f32, image: image.clone(),
+            tiles.frames.iter().map(|(a, image)| {
+                let g = pixels::geometry(*a, pixel_scale);
+                Tile { x: g.x, y: g.y, width: g.width, height: g.height, image: image.clone() }
             }).collect()
         };
         self.ui.set_page_width(extent.0 as f32);
@@ -374,15 +411,15 @@ impl Pane {
     #[cfg(test)]
     pub fn body_size(&self) -> (f32, f32) { (self.page.size.get().0, self.page.size.get().1) }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", feature = "compose", feature = "calendar", feature = "contacts")))]
     pub fn page_ready(&self) -> bool { self.ui.get_page() && !self.page.tiles.borrow().frames.is_empty() && self.page.tiles.borrow().next(self.area()).is_none() }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub fn worker_pid(&self) -> u32 { self.page.session.borrow().as_ref().expect("worker").child.id() }
+    #[cfg(any(test, all(target_os = "linux", feature = "compose", feature = "calendar", feature = "contacts")))]
+    pub fn worker_pid(&self) -> u32 { self.page.session.borrow().as_ref().expect("worker").document.pid() }
 
     #[cfg(test)]
     pub fn kill_worker(&self) {
-        self.page.session.borrow_mut().as_mut().expect("worker").child.kill().expect("kill");
+        self.page.session.borrow_mut().as_mut().expect("worker").document.stop();
         self.enqueue(Event::Draw);
     }
 }

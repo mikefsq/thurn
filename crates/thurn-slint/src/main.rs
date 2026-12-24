@@ -20,6 +20,9 @@ mod startup;
 mod system;
 mod vault;
 mod windows;
+mod latency;
+#[cfg(feature = "blitz")]
+mod renderer;
 #[cfg(test)]
 mod testing;
 

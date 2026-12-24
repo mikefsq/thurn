@@ -84,12 +84,14 @@ fn new_mail_scrolls_into_view_only_near_the_top() -> anyhow::Result<()> {
     loaded(&s, 200);
     let top = || (id_at(g, view::top(g).round() as usize), view::top(g).round() as usize);
     let uid = std::cell::Cell::new(200);
+    // Refresh now: the list waits between refreshes, and this test needs a dozen.
+    let stale = || { super::rows_stale(g, Some(s.first)); super::refresh_rows(g); };
     let deliver = |n: u32, refs: &str| {
         for _ in 0..n {
             uid.set(uid.get() + 1);
             s.db.insert_headers(s.first, &[header(uid.get(), refs, 0)]).unwrap();
         }
-        super::rows_stale(g, Some(s.first));
+        stale();
         loaded(&s, uid.get() as usize);
         s.db.max_message_id().unwrap()
     };
@@ -113,7 +115,7 @@ fn new_mail_scrolls_into_view_only_near_the_top() -> anyhow::Result<()> {
     view::scroll_to(g, 2.);
     let reading = top().0;
     s.db.set_flag(reading, store::SEEN, true)?;
-    super::rows_stale(g, Some(s.first));
+    stale();
     s.wait(|| !shown(g, 2).unread);
     assert_eq!(top(), (reading, 2));
     // A reply replaces the line of the first conversation without moving it.
@@ -487,10 +489,15 @@ fn bulk_changes_reach_a_local_maildir() -> anyhow::Result<()> {
 #[test]
 fn big_lists_load_by_pages() -> anyhow::Result<()> {
     const N: u32 = 100_000;
+    // The rows `header` would give, written in one statement: the list doesn't use the word index.
     let s = Session::seeded("", |db, f| {
-        for start in (1..=N).step_by(10_000) {
-            db.insert_headers(f, &(start..start + 10_000).map(|n| header(n, "", 1)).collect::<Vec<_>>())?;
-        }
+        db.test_db().execute(
+            "WITH RECURSIVE n(uid) AS (SELECT 1 UNION ALL SELECT uid + 1 FROM n WHERE uid < ?2)
+             INSERT INTO messages (folder_id, uid, date, received, sender, sender_addr, recipients, subject, message_id, size, flags, synced_flags)
+             SELECT ?1, uid, 1750000000 + uid * 3600, 1750000000 + uid * 3600, 'Ann Example', 'ann@example.org',
+                    'Bob <bob@example.org>', 'Message ' || uid, 'm' || uid || '@x', 5000, 1, 1 FROM n",
+            [f, i64::from(N)],
+        )?;
         Ok(())
     })?;
     let (g, w) = (&s.gui, s.window::<MainWindow>());

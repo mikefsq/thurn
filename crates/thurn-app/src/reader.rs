@@ -13,11 +13,16 @@ use thurn_store::attachments::{Attachment, PreviewMime};
 
 #[derive(Default)]
 pub struct Job {
-    current: RefCell<Option<Arc<AtomicBool>>>,
+    cancellation: Cancellation,
     last_selection: Cell<Option<Instant>>,
 }
 
-impl Job {
+#[derive(Default)]
+pub struct Cancellation {
+    current: RefCell<Option<Arc<AtomicBool>>>,
+}
+
+impl Cancellation {
     pub fn cancel(&self) {
         if let Some(flag) = self.current.take() {
             flag.store(true, Ordering::Release);
@@ -35,20 +40,25 @@ impl Job {
         flag
     }
 
+}
+
+impl Drop for Cancellation {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+impl Job {
+    pub fn cancel(&self) { self.cancellation.cancel(); }
+    pub fn current(&self) -> Arc<AtomicBool> { self.cancellation.current() }
+    pub fn start(&self) -> Arc<AtomicBool> { self.cancellation.start() }
+
     /// Keep single selections responsive. During a run of selection changes,
     /// wait for a pause longer than the key repeat interval before reading mail.
     pub fn selection_delay(&self, now: Instant) -> Duration {
         const QUIET: Duration = Duration::from_millis(135);
         match self.last_selection.replace(Some(now)) {
             Some(last) if now.duration_since(last) < QUIET => QUIET,
-            _ => Duration::from_millis(35),
+            _ => Duration::ZERO,
         }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancel();
     }
 }
 
@@ -124,13 +134,13 @@ impl Request {
 
     pub fn prepare_message(&self) -> anyhow::Result<Option<Ready>> {
         self.check()?;
-        let mut store = Store::open_browser(&self.paths)?;
+        let mut store = crate::profile::timed("preview_database_open", || Store::open_browser(&self.paths))?;
         store.cancel_reads_when(self.cancelled.clone())?;
         let data;
         let (raw, digest) = match &self.file {
             Some(file) => (file.as_slice(), None),
             None => {
-                let Some((body, hash)) = store.load_preview_body(self.row.id, &self.cancelled)? else {
+                let Some((body, hash)) = crate::profile::timed("preview_body_read", || store.load_preview_body(self.row.id, &self.cancelled))? else {
                     return Ok(None);
                 };
                 data = body;
@@ -138,7 +148,7 @@ impl Request {
             }
         };
         self.check()?;
-        let opened = crypto::open_quiet(raw);
+        let opened = crate::profile::timed("preview_message_security", || crypto::open_quiet(raw));
         let report = opened.report;
         let sealed = report.decrypt_error.is_some() || report.locked;
         self.check()?;
@@ -152,11 +162,11 @@ impl Request {
             store.malware_scan(&hash)?
         };
         let allow_images = !sealed && verdict == Some(None);
-        let mime = if allow_images {
+        let mime = crate::profile::timed("preview_mime", || if allow_images && (!self.blitz || self.original && self.choice == Choice::Html) {
             PreviewMime::new(shown)
         } else {
             PreviewMime::for_index(if sealed { &[] } else { shown })
-        };
+        });
         self.check()?;
         let parser = MessageParser::default();
         let msg = if sealed {
@@ -165,7 +175,7 @@ impl Request {
             parser.parse(mime.raw())
         };
         self.check()?;
-        let checks = if self.file.is_some() {
+        let checks = crate::profile::timed("preview_sender_checks", || if self.file.is_some() {
             Ok(checks::Report::default())
         } else {
             let evaluate = || {
@@ -178,7 +188,7 @@ impl Request {
             };
             checks::cached(&store, &self.cfg, self.row.id, evaluate)
                 .and_then(|cached| cached.map_or_else(evaluate, Ok))
-        };
+        });
         self.check()?;
         // Use the delivery headers even when the displayed body was decrypted or
         // the checks came from a cached report created by an older version.
@@ -236,7 +246,7 @@ impl Request {
             let end = m.parts.first()?.raw_body_offset() as usize;
             Some((invite, mime.raw().get(..end)?.to_vec()))
         });
-        let list = visible.and_then(|_| compose::list_info(mime.raw()));
+        let list = visible.and_then(compose::parsed_list_info);
         let bodies = visible.map(thurn_render::parsed_bodies);
         let shared = bodies.as_ref().and_then(|b| b.text.as_deref())
             .map(|t| thurn_mail::sharing::links(t, &self.paths, self.file.is_none() && special.as_deref()==Some("sent"))).unwrap_or_default();
@@ -426,16 +436,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_omits_inline_payload_but_keeps_attachment_metadata() -> anyhow::Result<()> {
+        let s = crate::headless::Session::new(1)?;
+        let raw = b"From: sender@example.org\r\nList-Id: test.example\r\nContent-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Hello</p><img src=\"cid:logo\">\r\n--b\r\nContent-Type: image/png; name=logo.png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJjZA==\r\n--b--\r\n";
+        let mut cfg = (*s.app.cfg()).clone();
+        cfg.filters.virus = crate::config::ClamMode::Off;
+        let mut req = Request { paths: s.app.paths.clone(), cfg: Arc::new(cfg),
+            history: s.app.contacts.history(), file: Some(Arc::new(raw.to_vec())),
+            row: s.db.row(1)?.unwrap(), account: "first".into(), choice: Choice::Html,
+            blitz: true, original: false, cancelled: Arc::new(AtomicBool::new(false)) };
+        let clean = req.prepare()?.unwrap();
+        assert!(matches!(clean.page, Some(Page::Html { ref inline, .. }) if inline.is_empty()));
+        assert_eq!(clean.items[0].size, 4);
+        assert_eq!(clean.list.unwrap().id.as_deref(), Some("test.example"));
+        req.original = true;
+        let original = req.prepare()?.unwrap();
+        assert!(matches!(original.page, Some(Page::Html { ref inline, .. }) if inline.len() == 1 && inline[0].2 == b"abcd"));
+        assert_eq!(original.items[0].size, clean.items[0].size);
+        Ok(())
+    }
+
+    #[test]
     fn selection_bursts_wait_for_a_pause_then_reset() {
         let job = Job::default();
         let start = Instant::now();
         let delay = |ms| job.selection_delay(start + Duration::from_millis(ms));
-        assert_eq!(delay(0), Duration::from_millis(35));
+        assert_eq!(delay(0), Duration::ZERO);
         for ms in [25, 75, 175, 275, 375] {
             job.cancel();
             assert_eq!(delay(ms), Duration::from_millis(135));
         }
-        assert_eq!(delay(555), Duration::from_millis(35));
+        assert_eq!(delay(555), Duration::ZERO);
     }
 
     #[test]

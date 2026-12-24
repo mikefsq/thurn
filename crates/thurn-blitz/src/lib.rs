@@ -1,17 +1,20 @@
 //! Offline HTML mail renderer, no windowing toolkit. The parent process sends
-//! one document to a sandboxed worker. The worker returns pixels, a bounded text
+//! a document to a sandboxed worker with reusable system fonts. The worker returns pixels, a bounded text
 //! fallback, link metadata, interaction results and Clean HTML for the composer.
 mod clean;
 mod colors;
 mod engine;
 mod protocol;
+mod profile;
 mod sandbox;
 mod sanitize;
 mod tiles;
+mod worker;
+pub use worker::{Worker, Document};
 
 pub use colors::{Palette, readable};
 pub use engine::run;
-pub use protocol::{Area, Event, Input, Mode, Pipes, Reply, Unit, inspect_links};
+pub use protocol::{Area, Event, Input, Mode, Pipes, Reply, TextBody, Unit, inspect_links};
 pub use tiles::Tiles;
 
 pub fn line_width_css(columns: Option<i32>) -> String {

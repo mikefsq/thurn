@@ -258,6 +258,11 @@ fn angle_list(v: &str) -> Vec<String> {
 /// The mailing list a message came through, if any.
 pub fn list_info(raw: &[u8]) -> Option<ListInfo> {
     let msg = MessageParser::default().parse_headers(raw)?;
+    parsed_list_info(&msg)
+}
+
+/// Mailing-list actions from an already parsed message.
+pub fn parsed_list_info(msg: &mail_parser::Message<'_>) -> Option<ListInfo> {
     let get = |h: &str| msg.header_raw(h).map(|v| v.replace(['\r', '\n'], " "));
     let post = get("List-Post")
         .and_then(|v| angle_list(&v).into_iter().find_map(|u| Mailto::parse(&u).map(|m| m.to)));

@@ -21,12 +21,18 @@ use window::Compose;
 screen!(crate::ui::compose => ComposeWindow, SendLaterDialog, TemplateDialog, StoredPicker);
 
 #[derive(Default)]
-pub struct State { composers: RefCell<Vec<Rc<Compose>>> }
+pub struct State {
+    composers: RefCell<Vec<Rc<Compose>>>,
+    #[cfg(feature = "blitz")]
+    renderer: crate::renderer::Cache,
+}
 
 /// Message being answered, and its quote with sender formatting.
 pub struct Response { original: OriginalMessage, quote: Option<Box<RichQuote>> }
 
 pub fn install(gui: &Rc<Gui>) {
+    #[cfg(feature = "blitz")]
+    gui.compose.renderer.warm();
     let add = |name: &str, run: fn(&Rc<Gui>, &str)| gui.commands.add(name, run);
     add("compose", |g, _| { compose_new(g); });
     for name in ["reply", "reply-all", "reply-list", "forward", "forward-attached", "edit-new", "send-again", "redirect"] {

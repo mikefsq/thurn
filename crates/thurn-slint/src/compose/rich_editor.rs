@@ -1080,6 +1080,7 @@ impl RichEditor {
 
     /// Paint and tell the window. `reveal` scrolls to the caret.
     fn refresh(&self, reveal: bool) {
+        let timer = thurn_app::profile::Timer::start();
         let shown = {
             let s = &mut *self.state.borrow_mut();
             let landing = s.moving.flatten();
@@ -1116,12 +1117,17 @@ impl RichEditor {
             }
         };
         self.host.show(shown);
+        timer.record("editor_refresh", 1);
     }
 
     pub(crate) fn resized(&self) {
         let Some(look) = self.host.look() else { return };
         {
             let s = &mut *self.state.borrow_mut();
+            // Slint may notify width, height, scale and colours together. Each
+            // callback reads the same final look; only its first change needs
+            // layout, rasterization and an accessibility revision.
+            if s.view.look == look { return; }
             s.view.set_look(look, &s.doc);
         }
         self.refresh(false);

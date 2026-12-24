@@ -9,12 +9,38 @@ use blitz_traits::{
     shell::Viewport,
 };
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+thread_local! {
+    static FONTS: parley::FontContext = {
+        use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
+        let mut collection = super::profile::timed("font_discovery", || Collection::new(CollectionOptions {
+            shared: false, system_fonts: !cfg!(target_arch = "wasm32"),
+        }));
+        collection.register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _), None);
+        let mut fonts = parley::FontContext { collection, source_cache: SourceCache::new_shared() };
+        // Keep the default faces in this startup cache. Other faces use the
+        // upstream weak shared cache; don't map thousands of unused fonts.
+        use parley::fontique::GenericFamily::{SystemUi, SansSerif, Serif, Monospace};
+        super::profile::timed("font_sources_warm", || {
+            for generic in [SystemUi, SansSerif, Serif, Monospace] {
+                let id = fonts.collection.generic_families(generic).next();
+                if let Some(family) = id.and_then(|id| fonts.collection.family(id)) {
+                    for font in family.fonts() { let _ = fonts.source_cache.get(font.source()); }
+                }
+            }
+        });
+        fonts
+    };
+}
+fn font_config() -> DocumentConfig {
+    DocumentConfig { font_ctx: Some(FONTS.with(Clone::clone)), ..Default::default() }
+}
 
 #[derive(Default)]
 struct Images {
@@ -87,7 +113,7 @@ impl Page {
     fn prepare(mut page: Input, out: &mut impl Write) -> Result<Option<Self>> {
         let text_mode = page.mode == Mode::Text;
         let raw = if text_mode { page.alternative.take() } else { Some(std::mem::take(&mut page.source)) };
-        let html = raw.as_deref().and_then(thurn_render::blitz::filter);
+        let html = super::profile::timed("html_filter", || raw.as_deref().and_then(thurn_render::blitz::filter));
         if page.mode == Mode::Quote {
             let filtered = html.ok_or_else(|| anyhow::anyhow!("Rejected quote"))?;
             let clean = Self::clean(&filtered, "")?;
@@ -106,7 +132,7 @@ impl Page {
             thurn_render::quotable_body(&thurn_render::Bodies { text, html })
         } else {
             page.source = html.unwrap_or_default();
-            thurn_render::html_to_text(&page.source, 110)
+            super::profile::timed("text_fallback", || thurn_render::html_to_text(&page.source, 110))
         };
         let text = body.plain_text();
         if text_mode {
@@ -128,13 +154,19 @@ impl Page {
     /// Both the reader and composer resolve visibility before dropping sender
     /// styles. No network provider, image decoding or display theme is needed for quotes.
     fn clean(source: &str, css: &str) -> Result<String> {
-        let mut page = Self::parse(source, DocumentConfig::default());
-        page.sanitizer.layout(
-            &mut page.doc,
-            Viewport { window_size: (800, 600), ..Default::default() },
-            None,
-        );
-        super::clean::document(&page.doc, css)
+        Self::clean_with_config(source, css, font_config())
+    }
+
+    fn clean_with_config(source: &str, css: &str, mut config: DocumentConfig) -> Result<String> {
+        // The style prepass must see the same device as the final layout.
+        config.viewport = Some(Viewport { window_size: (800, 600), ..Default::default() });
+        let mut page = Self::parse(source, config);
+        let laid_out = super::profile::timed("clean_layout", || page.sanitizer.initial_layout(&mut page.doc));
+        super::profile::timed("clean_serialize", || if laid_out {
+            super::clean::document(&page.doc, css)
+        } else {
+            super::clean::styled_document(&page.doc, css)
+        })
     }
 
     fn from_filtered(page: Input) -> Result<Self> {
@@ -142,11 +174,11 @@ impl Page {
         Ok(match mode {
             Mode::Original => {
                 let images = Images { inline: images, ..Default::default() };
-                Self::parse(&source, DocumentConfig { net_provider: Some(Arc::new(images)), ..Default::default() })
+                Self::parse(&source, DocumentConfig { net_provider: Some(Arc::new(images)), ..font_config() })
             }
             Mode::Clean | Mode::Quote => {
-                let clean = Self::clean(&source, &css)?;
-                let mut page = Self::parse(&clean, DocumentConfig::default());
+                let clean = Self::clean_with_config(&source, &css, font_config())?;
+                let mut page = Self::parse(&clean, font_config());
                 let mut links = Vec::new();
                 for (_, node) in page.doc.tree().iter() {
                     if let Some(href) = node.attr("href".into()) {
@@ -169,11 +201,11 @@ impl Page {
             "<!doctype html><meta charset=utf-8><style>body{{margin:8px 12px;line-height:1.4}}pre{{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}}{css}{extra}</style><body><pre>{}</pre>",
             super::literal(text)
         );
-        Self::parse(&html, DocumentConfig::default())
+        Self::parse(&html, font_config())
     }
 
     fn parse(html: &str, config: DocumentConfig) -> Self {
-        let doc = HtmlDocument::from_html(html, config);
+        let doc = super::profile::timed("html_parse_images_fonts", || HtmlDocument::from_html(html, config));
         Self {
             doc,
             drag: Drag::default(),
@@ -346,7 +378,7 @@ impl Page {
             color_scheme: self.palette.map(Palette::scheme).unwrap_or_default(),
         };
         if changed || self.doc.viewport() != &vp {
-            self.sanitizer.layout(&mut self.doc, vp, self.palette);
+            super::profile::timed("display_layout", || self.sanitizer.layout(&mut self.doc, vp, self.palette));
             // Viewport-anchored boxes would appear once in every cached tile.
             use style::computed_values::position::T as Position;
             self.fixed = self
@@ -399,11 +431,11 @@ impl Page {
         if read_selection {
             reply.selection = self.selected_text(self.doc.get_text_selection_ranges());
         }
-        let buf = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
+        let buf = super::profile::timed("rasterize", || anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
             |scene| blitz_paint::paint_scene(scene, &mut self.doc, 1.0, w, h, 0, 0),
             w,
             h,
-        );
+        ));
         Ok((reply, buf))
     }
 }
@@ -412,20 +444,46 @@ pub fn run() -> Result<()> {
     // Limit the helper before parsing untrusted markup. A crash or exceeded
     // limit closes the pipe and makes the parent display its text fallback.
     super::sandbox::restrict()?;
+    super::profile::enable();
     let (mut input, mut out) = (io::stdin().lock(), io::stdout().lock());
-    let Some(mut page) = Page::prepare(Input::read(&mut input)?, &mut out)? else { return Ok(()) };
+    // Discover fonts once, before the first request. Cloned contexts share font
+    // sources, but each document owns its DOM, images, selection and link state.
+    let _ = font_config();
+    serve(&mut input, &mut out)
+}
+
+fn serve(input: &mut impl Read, out: &mut impl Write) -> Result<()> {
+    let mut page = None;
     loop {
-        let (area, event) = serde_json::from_slice(&read_bytes(&mut input, 65536)?)?;
-        let (reply, mut pixels) = page.handle(area, event)?;
-        opaque_rgb(&mut pixels);
-        write_bytes(&mut out, &serde_json::to_vec(&reply)?, MAX_REPLY)?;
-        out.write_all(&pixels)?;
-        out.flush()?;
-        drop(pixels);
-        release_when_idle();
+        let mut command = [0];
+        if input.read(&mut command)? == 0 { return Ok(()); }
+        match command[0] {
+            b'W' => { out.write_all(b"W")?; out.flush()?; }
+            b'C' => { page = None; out.write_all(b"C")?; out.flush()?; }
+            b'L' => {
+                // Free the previous message before allocating the next. Failed or
+                // quoted loads must never leave the old document reachable.
+                drop(page.take());
+                page = Page::prepare(Input::read(input)?, out)?;
+            }
+            b'F' => {
+                let (area, event) = serde_json::from_slice(&read_bytes(input, 65536)?)?;
+                let page = page.as_mut().ok_or_else(|| anyhow::anyhow!("No document"))?;
+                let (reply, mut pixels) = page.handle(area, event)?;
+                super::profile::timed("pack_rgb", || opaque_rgb(&mut pixels));
+                write_bytes(out, &serde_json::to_vec(&reply)?, MAX_REPLY)?;
+                out.write_all(&pixels)?;
+                out.flush()?;
+                drop(pixels);
+                #[cfg(not(test))]
+                release_when_idle();
+            }
+            _ => anyhow::bail!("Invalid renderer command"),
+        }
     }
 }
 
+#[cfg(not(test))]
 fn release_when_idle() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -516,6 +574,93 @@ unsafe fn opaque_rgb_ssse3(pixels: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_resets_document_state_and_quotes_clear_the_page() -> Result<()> {
+        let area = Area { width: 240, height: 100, x: 0, y: 0, scale: 1, zoom: 1. };
+        let load = |wire: &mut Vec<u8>, page: Input| -> Result<()> {
+            wire.push(b'L'); page.write(wire)
+        };
+        let frame = |wire: &mut Vec<u8>, event| -> Result<()> {
+            wire.push(b'F'); write_bytes(wire, &serde_json::to_vec(&(area, event))?, 65536)
+        };
+        let mut wire = vec![];
+        load(&mut wire, Input::html("<a href='https://first.example'>First secret</a>".into(), false, vec![]))?;
+        frame(&mut wire, Event::All)?;
+        load(&mut wire, Input::html("<p>Second message</p>".into(), false, vec![]))?;
+        frame(&mut wire, Event::Draw)?;
+        frame(&mut wire, Event::All)?;
+        let mut out = vec![];
+        serve(&mut wire.as_slice(), &mut out)?;
+        let mut data = out.as_slice();
+        let _: Fallback = serde_json::from_slice(&read_bytes(&mut data, MAX_REPLY)?)?;
+        let first: Reply = serde_json::from_slice(&read_bytes(&mut data, MAX_REPLY)?)?;
+        assert!(first.selection.as_deref().is_some_and(|s| s.contains("First secret")));
+        data = &data[240 * 100 * 3..];
+        let _: Fallback = serde_json::from_slice(&read_bytes(&mut data, MAX_REPLY)?)?;
+        let second: Reply = serde_json::from_slice(&read_bytes(&mut data, MAX_REPLY)?)?;
+        assert!(second.selection.is_none() && second.clean_links.as_ref().unwrap().is_empty());
+        data = &data[240 * 100 * 3..];
+        let selected: Reply = serde_json::from_slice(&read_bytes(&mut data, MAX_REPLY)?)?;
+        assert_eq!(selected.selection.as_deref().map(str::trim), Some("Second message"));
+        for clear in [false, true] {
+            let mut wire = vec![];
+            load(&mut wire, Input::html("Old private text".into(), true, vec![]))?;
+            if clear { wire.push(b'C'); }
+            else { load(&mut wire, Input::quote("A quote".into()))?; }
+            frame(&mut wire, Event::All)?;
+            assert!(serve(&mut wire.as_slice(), &mut vec![]).is_err(), "old page must be gone");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prewarmed_font_source_survives_document_cache_drop() -> Result<()> {
+        use parley::fontique::{SourceCache, SourceInfo, SourceKind, SourceId};
+        let path = std::env::temp_dir().join(format!("thurn-font-cache-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        std::fs::write(&path, b"font cache test bytes")?;
+        let source = SourceInfo::new(SourceId::new(), SourceKind::Path(path.clone().into()));
+        let mut cache = SourceCache::new_shared();
+        // Like FONTS above, the owner loads a default face before cloning into
+        // documents. Upstream sharing keeps that face available while it lives.
+        let blob = cache.get(&source).unwrap();
+        let pointer = blob.as_ref().as_ptr();
+        drop(blob);
+        let mut first = cache.clone();
+        assert_eq!(first.get(&source).unwrap().as_ref().as_ptr(), pointer);
+        drop(first);
+        // On Unix, removal proves a later document doesn't reopen the file.
+        #[cfg(unix)]
+        std::fs::remove_file(&path)?;
+        let mut second = cache.clone();
+        assert_eq!(second.get(&source).unwrap().as_ref().as_ptr(), pointer);
+        drop(second);
+        drop(cache);
+        #[cfg(not(unix))]
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reused_font_discovery_keeps_clean_pixels_and_geometry() -> Result<()> {
+        let html = "<style>.hidden{display:none}body{font-family:serif}</style><p class=hidden>Hidden</p><h2>Résumé</h2><ul><li>One <b>bold</b></li><li><i>Ελληνικά 日本語</i></li></ul>";
+        let filtered = thurn_render::blitz::filter(html).unwrap();
+        let css = "body{font-family:system-ui;font-size:14px}";
+        let clean = Page::clean(&filtered, css)?;
+        let mut independent = Page::parse(&clean, DocumentConfig::default());
+        let mut input = Input::html(html.into(), false, vec![]);
+        input.css = css.into();
+        let mut reused = Page::new(input);
+        for scale in [1, 2] {
+            let area = Area { width: 480, height: 260, x: 0, y: 0, scale, zoom: 1. };
+            let (expected, pixels) = independent.handle(area, Event::Draw)?;
+            let (actual, reused_pixels) = reused.handle(area, Event::Draw)?;
+            assert_eq!(actual.extent, expected.extent);
+            assert!(pixels == reused_pixels, "font reuse must preserve the rendered image");
+        }
+        Ok(())
+    }
 
     #[test]
     fn rgb_frames_preserve_white_canvas_compositing() {
@@ -856,6 +1001,56 @@ mod tests {
                     ["Newsletter", "Alert", "Build", "failed", "Footer"]
                 );
                 assert_eq!(page.handle(a, Event::Find("Build failed".into()))?.0.matches, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clean_style_prepass_matches_full_layout_before_repair() -> Result<()> {
+        for source in [
+            "<p>Ordinary <b>text</b></p>",
+            "<table><tr><td><div><hr><p>After rule</p></div></td></tr></table>",
+            "<hr style='height:0;width:0;max-height:0;max-width:0'>",
+            "<hr style='height:0;width:0;border:0'>",
+            "<div style='overflow:hidden;border:1px solid;width:0;height:0'>Bordered</div>",
+            "<div style='overflow:hidden;border:1px solid'><div style='height:0;overflow:hidden'>Hidden</div>Visible</div>",
+            "<div style='display:table-row'><hr></div>",
+            "<div style='display:contents;overflow:hidden;border:1px solid'>Contents</div>",
+            "<div style='display:flex;width:0;height:0'><hr></div>",
+            "<div style='position:relative'><hr style='position:absolute;width:0;height:0'></div>",
+            "<div style='display:none;overflow:hidden'>Preheader</div><p>Visible</p>",
+            "<div style='width:0'><div style='width:100%;overflow:hidden'>Clipped</div></div><p>Visible</p>",
+            "<div style='max-height:0;overflow:hidden'>Clipped</div><p>Visible</p>",
+            "<div style='overflow:hidden'>Visible clipped container</div>",
+            "<table><tr><td style='display:block'><p>Nested</p><table><tr><th style='display:block'>Heading</th></tr><tr><td>Value</td></tr></table></td></tr></table>",
+            "<style>td {display:block} @media(max-width:900px){.hide{display:none}}</style><table><tr><td>Keep</td><td class=hide>Hide</td></tr></table>",
+            "<style>td{display:block!important}</style><table><tr><td style='height:0;overflow:hidden'>Clipped</td><td>Visible</td></tr></table>",
+            "<div style='opacity:0'><table><tr><td style='display:block'>Invisible</td></tr></table></div><p>Visible</p>",
+            "<table><tr><td style='display:block;position:absolute'>Floating</td><td>Normal</td></tr></table>",
+            "<style>.cell{display:inline-block;visibility:hidden}.cell b{visibility:visible}</style><table><tr><td class=cell><b>Child</b></td></tr></table>",
+        ] {
+            let mut old = Page::parse(source, font_config());
+            old.sanitizer.layout(&mut old.doc, Viewport { window_size: (800, 600), ..Default::default() }, None);
+            let expected = super::super::clean::document(&old.doc, "")?;
+            assert_eq!(Page::clean(source, "")?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bordered_visibility_matches_geometry_across_layout_contexts() -> Result<()> {
+        for parent in ["", "display:flex", "display:grid", "display:table", "display:table-row",
+            "display:contents", "width:0;height:0;overflow:hidden", "float:left", "position:absolute",
+            "writing-mode:vertical-rl", "max-height:0;max-width:0", "visibility:hidden"] {
+            for child in ["", "width:0;height:0;max-width:0;max-height:0;box-sizing:border-box",
+                "border:0", "border:1px hidden", "border:0.1px solid", "border:1px solid",
+                "display:none", "display:contents", "position:absolute"] {
+                let source = format!("<table style='border-collapse:collapse;height:0'><tr><td><div style='{parent}'><hr style='{child}'><div style='overflow:hidden;{child}'>Text</div></div></td></tr></table>");
+                let mut old = Page::parse(&source, font_config());
+                old.sanitizer.layout(&mut old.doc, Viewport { window_size: (800, 600), ..Default::default() }, None);
+                let expected = super::super::clean::document(&old.doc, "")?;
+                assert_eq!(Page::clean(&source, "")?, expected, "{source}");
             }
         }
         Ok(())

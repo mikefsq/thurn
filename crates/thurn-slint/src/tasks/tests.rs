@@ -485,3 +485,17 @@ fn narrow_window_shows_one_page() -> Result<()> {
     s.shot(&w.window, "narrow");
     Ok(())
 }
+
+#[cfg(feature = "calendar")]
+#[test]
+fn calendar_sync_refreshes_tasks_once() -> Result<()> {
+    use thurn_app::Ui;
+    let d = Desk::new(&["Work"], |d| vec![task(&d.lists[0], "One", TaskEdit::default(), Workflow::default())])?;
+    d.settle();
+    let before = d.w.refresh_generation.get();
+    d.s.gui.calendar_synced("Up to date", vec![]);
+    assert_eq!(d.w.refresh_generation.get(), before + 1);
+    d.settle();
+    assert!(d.titles().contains(&"One".to_string()));
+    Ok(())
+}

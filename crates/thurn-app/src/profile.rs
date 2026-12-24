@@ -2,6 +2,7 @@
 //! folder names, row IDs, URLs, addresses, or error details.
 use std::sync::OnceLock;
 use std::time::Instant;
+use std::io::Write;
 
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -37,9 +38,11 @@ impl Timer {
 pub fn report(stage: &'static str, start: Instant, count: usize) {
     let Some(origin) = START.get() else { return };
     let now = Instant::now();
-    eprintln!(
-        "thurn-perf elapsed_us={} stage={stage} duration_us={} count={count}",
+    // One write keeps worker and GUI records from interleaving mid-line.
+    let line = format!(
+        "thurn-perf elapsed_us={} stage={stage} duration_us={} count={count}\n",
         (now - *origin).as_micros(),
         (now - start).as_micros(),
     );
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }

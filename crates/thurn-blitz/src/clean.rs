@@ -25,9 +25,17 @@ th { border-bottom: 1px solid }
 ";
 
 pub(super) fn document(doc: &HtmlDocument, theme: &str) -> Result<String> {
+    serialize(doc, theme, visible)
+}
+
+pub(super) fn styled_document(doc: &HtmlDocument, theme: &str) -> Result<String> {
+    serialize(doc, theme, styled_visible)
+}
+
+fn serialize(doc: &HtmlDocument, theme: &str, visible: fn(&Node) -> bool) -> Result<String> {
     let mut out = format!("<!doctype html><meta charset=utf-8><style>{CSS}{theme}</style><body>");
     if let Some(body) = doc.find_body_node() {
-        append(body, false, false, 0, &mut out)?;
+        append(body, false, false, 0, &mut out, visible)?;
     }
     // Only data tables and real preformatted blocks survive the Clean pass.
     // Give them the whole pane, keeping ordinary paragraphs at the chosen measure.
@@ -80,14 +88,69 @@ fn data_table(table: &Node) -> bool {
     rows >= 2
 }
 
-fn visible(node: &Node) -> bool {
+fn styled_visible(node: &Node) -> bool {
     let Some(style) = node.primary_styles() else { return false };
-    let size = node.final_layout().size;
     node.attr("hidden".into()).is_none()
         && style.clone_display() != Display::None
         && style.get_inherited_box().visibility == Visibility::Visible
         && style.get_effects().opacity > 0.
-        && !(style.clone_overflow_y() == Overflow::Hidden && size.height == 0.)
+}
+
+// Serialization uses geometry only to reject zero-sized clipped boxes. Walk
+// exactly the visible DOM branches it visits; hidden preheaders must not force
+// shaping and layout of an otherwise purely style-based Clean conversion.
+pub(super) fn needs_layout(doc: &HtmlDocument) -> bool {
+    let Some(body) = doc.find_body_node() else { return false };
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        if matches!(tag(node), "" | "style" | "head" | "col" | "colgroup") || !styled_visible(node) {
+            continue;
+        }
+        let style = node.primary_styles().unwrap();
+        if (style.clone_overflow_x() == Overflow::Hidden || style.clone_overflow_y() == Overflow::Hidden) && !bordered_block(node) {
+            return true;
+        }
+        pending.extend(node.children.iter().map(|&id| node.with(id)));
+    }
+    false
+}
+
+// A painted border gives a block's border box a positive minimum size,
+// even with width/height/max-size zero. Restrict this inference to ordinary
+// block/table flow; malformed table children and other formatting contexts
+// still take the full layout path rather than guessing whether a box exists.
+fn bordered_block(node: &Node) -> bool {
+    if node.display_style() != Some(Display::Block) { return false; }
+    let Some(style) = node.primary_styles() else { return false };
+    let b = style.get_border();
+    let x = (!b.border_left_style.none_or_hidden() && b.border_left_width.0.to_f32_px() > 0.)
+        || (!b.border_right_style.none_or_hidden() && b.border_right_width.0.to_f32_px() > 0.);
+    let y = (!b.border_top_style.none_or_hidden() && b.border_top_width.0.to_f32_px() > 0.)
+        || (!b.border_bottom_style.none_or_hidden() && b.border_bottom_width.0.to_f32_px() > 0.);
+    if !x || !y { return false; }
+    let mut child = node;
+    while let Some(parent) = child.parent_node().filter(|p| p.is_element()) {
+        if child.position().is_absolutely_positioned() { return false; }
+        let Some(display) = child.display_style() else { return false };
+        let valid = match parent.display_style() {
+            Some(Display::Block | Display::TableCell) => matches!(display, Display::Block | Display::Table | Display::InlineTable),
+            Some(Display::Table | Display::InlineTable) => matches!(display,
+                Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup),
+            Some(Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) => display == Display::TableRow,
+            Some(Display::TableRow) => display == Display::TableCell,
+            _ => false,
+        };
+        if !valid { return false; }
+        child = parent;
+    }
+    true
+}
+
+fn visible(node: &Node) -> bool {
+    if !styled_visible(node) { return false; }
+    let style = node.primary_styles().unwrap();
+    let size = node.final_layout().size;
+    !(style.clone_overflow_y() == Overflow::Hidden && size.height == 0.)
         && !(style.clone_overflow_x() == Overflow::Hidden && size.width == 0.)
 }
 
@@ -98,7 +161,7 @@ fn decorative(node: &Node) -> bool {
         || node.attr("role".into()).is_some_and(|r| matches!(r, "presentation" | "none"))
 }
 
-fn append(node: &Node, grid: bool, in_link: bool, depth: usize, out: &mut String) -> Result<()> {
+fn append(node: &Node, grid: bool, in_link: bool, depth: usize, out: &mut String, visible: fn(&Node) -> bool) -> Result<()> {
     ensure!(depth <= 160 && out.len() <= MAX_PAGE);
     if let Some(text) = node.text_data() {
         // A layout cell may have a zero font size but still contain children
@@ -175,7 +238,7 @@ fn append(node: &Node, grid: bool, in_link: bool, depth: usize, out: &mut String
     }
     let start = out.len();
     for &child in &node.children {
-        append(node.with(child), grid, in_link || output_tag == "a", depth + 1, out)?;
+        append(node.with(child), grid, in_link || output_tag == "a", depth + 1, out, visible)?;
     }
     // Keep image-only actions usable without loading the image or inventing a destination.
     if output_tag == "a"

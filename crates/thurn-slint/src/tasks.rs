@@ -100,6 +100,9 @@ pub use capture::from_message;
 pub fn synced(gui: &Gui, status: &str) {
     if let Some(w) = open_window(gui) {
         w.window.global::<TaskShell>().set_sync(status.into());
+        // calendar_synced calls calendar::reload first, which refreshes tasks
+        // even when the calendar window is closed.
+        #[cfg(not(feature = "calendar"))]
         w.refresh();
     }
 }

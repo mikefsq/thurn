@@ -3,7 +3,7 @@ use super::{files, invite, links, page, related};
 use crate::{Gui, mail::{folders, list}, ui::mail::{Tag, Notice, Reader, SenderCheck, Tone}, windows::Frame};
 use slint::{Image, ModelRc, SharedString, VecModel};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}, sync::atomic::Ordering, time::{Duration, Instant}};
-use thurn_app::{config::view_choice, jobs, reader::{Job, Ready, Request, ScanBanner, sender_info}, runtime};
+use thurn_app::{config::view_choice, jobs, profile, reader::{Job, Ready, Request, ScanBanner, sender_info}, runtime};
 use thurn_mail::{compose::DraftSchedule, sync::Cmd};
 use thurn_render::Choice;
 use thurn_store::store::{Row, SEEN};
@@ -132,6 +132,8 @@ impl Pane {
     pub fn render(self: &Rc<Self>, delay: Duration) {
         let (Some(g), Some(row)) = (self.gui.upgrade(), self.target.borrow().clone()) else { return };
         self.ui.set_retry(false);
+        let total = profile::Timer::start();
+        if !self.window { crate::latency::begin(crate::latency::Kind::Reader); }
         let cancelled = self.job.start();
         let (choice, original) = self.choice.get();
         let request = Request {
@@ -140,11 +142,25 @@ impl Pane {
             file: g.files.borrow().get(&row.id).cloned(),
             blitz: cfg!(feature = "blitz"), original, cancelled: cancelled.clone(),
         };
+        // A click or isolated key selection needs no debounce. Begin the read before yielding
+        // to the event loop, so row-highlight painting can overlap preparation.
+        // Rapid keyboard navigation still waits before starting work for its target.
+        let prepare = profile::Timer::start();
+        let (started, request) = if delay.is_zero() {
+            (Some(jobs::start("preview", move || request.prepare())), None)
+        } else { (None, Some(request)) };
         let pane = Rc::downgrade(self);
         runtime::spawn(async move {
             if !delay.is_zero() { runtime::sleep(delay).await; }
             if cancelled.load(Ordering::Acquire) { return; }
-            let result = jobs::work("preview", move || request.prepare()).await;
+            total.record("reader_selection_delay", 1);
+            let prepare = if started.is_some() { prepare } else { profile::Timer::start() };
+            let result = match started {
+                Some(Ok(reply)) => jobs::result(reply).await,
+                Some(Err(error)) => Err(error),
+                None => jobs::work("preview", move || request.expect("delayed preview").prepare()).await,
+            };
+            prepare.record("reader_prepare_roundtrip", 1);
             if cancelled.load(Ordering::Acquire) { return; }
             let (Some(p), Some(g)) = (pane.upgrade(), pane.upgrade().and_then(|p| p.gui.upgrade())) else { return };
             match result {
@@ -155,12 +171,18 @@ impl Pane {
                         p.paint(id, page, Box::new(move |drawn, fallback| {
                             let Some(p) = pane.upgrade().filter(|_| !cancelled.load(Ordering::Acquire)) else { return false };
                             let Some(g) = p.gui.upgrade() else { return false };
-                            if let Some(body) = fallback.filter(|_| drawn || !ready.body.both) { ready.body.rendered = body; }
-                            p.display(&g, &row, ready, drawn);
+                            let fallback = fallback.filter(|_| drawn || !ready.body.both);
+                            profile::timed("reader_ui_models", || p.display(&g, &row, ready, drawn, fallback));
+                            total.record("reader_selection_to_models", 1);
+                            if !p.window { crate::latency::ready(crate::latency::Kind::Reader); }
                             true
                         }));
                     }
-                    None => p.display(&g, &row, ready, false),
+                    None => {
+                        p.display(&g, &row, ready, false, None);
+                        total.record("reader_selection_to_models", 1);
+                        if !p.window { crate::latency::ready(crate::latency::Kind::Reader); }
+                    }
                 },
                 Ok(Ok(None)) => p.fetch(&g, &row),
                 Ok(Err(e)) => {
@@ -189,7 +211,7 @@ impl Pane {
         });
     }
 
-    fn display(self: &Rc<Self>, g: &Rc<Gui>, row: &Row, ready: Ready, drawn: bool) {
+    fn display(self: &Rc<Self>, g: &Rc<Gui>, row: &Row, ready: Ready, drawn: bool, fallback: Option<thurn_blitz::TextBody>) {
         g.engine.browsed();
         let (ui, report) = (&self.ui, &ready.report);
         let account = g.account_of(row.folder_id);
@@ -211,13 +233,16 @@ impl Pane {
         } else { ready.body.auto_reason.map(|r| format!("({r}: showing the HTML version)")).unwrap_or_default() };
         self.set_unsubscribe(row.folder_id, ready.list);
         self.show_tags(g, row);
-        let text = ready.body.rendered.plain_text();
+        let (text, links) = match fallback {
+            Some(body) => (body.text, body.links),
+            None => (ready.body.rendered.plain_text(), ready.body.rendered.links),
+        };
         self.picked.set((0, 0));
         ui.set_text_note(note.into());
         ui.set_text(text.into());
         ui.set_page(drawn);
         if drawn { self.show_colors(); } else { self.release_page(); }
-        self.set_links(ready.body.rendered.links);
+        self.set_links(links);
         ui.set_images(model(ready.images.iter().filter_map(|(_, data)| decode(data))));
         self.set_files(g, row.id, ready.items, ready.hash, report.encrypted.is_some(), ready.scan);
         self.set_shared(g, ready.shared);
