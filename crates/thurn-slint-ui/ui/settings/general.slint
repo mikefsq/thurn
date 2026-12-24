@@ -22,6 +22,12 @@ component AppearancePage inherits Page {
     property <int> points: Form.index(Form.rev, "appearance.points");
     Section {
         title: "Appearance";
+        ChoiceRow {
+            key: "appearance.icons";
+            label: "Icon set";
+            options: ["Adwaita", "Breeze", "Phosphor", "Lucide", "Tabler", "Fluent", "Phosphor Duotone", "Fluent Color"];
+            tip: "Applies to application icons in all windows.";
+        }
         Row {
             label: "Interface text size";
             HorizontalLayout {

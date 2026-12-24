@@ -3,7 +3,7 @@ use super::{Config, Form, area, config, fill_list, finish_save, form, frame, glo
 use crate::Gui;
 use slint::ComponentHandle;
 use thurn_app::stored_files::{first_region, preset, provider_of, submit};
-use thurn_mail::sharing::{Accounts, Mode, Rule, RuleChange, Settings as Bucket};
+use thurn_mail::sharing::{Accounts, Mode, Rule, Settings as Bucket};
 
 pub const PREFIX: &str = "#file-storage:";
 pub const TESTED: &str = "Bucket listing succeeded. Upload and delete permissions were not tested.";
@@ -17,6 +17,15 @@ pub fn fields(form: &mut Form, bucket: &Bucket) {
     form.extra("storage.provider").at(provider_of(bucket) as i32);
     form.extra("storage.secret");
     form.extra("storage.read_only").starts_on(bucket.read_only);
+    form.extra("storage.include_sha256").starts_on(bucket.include_sha256);
+    form.extra("storage.tasks_database").starts_on(bucket.tasks_database);
+    let policy = bucket.sharing.clone().unwrap_or_default();
+    form.extra("storage.policy_managed").starts_on(bucket.sharing.is_some());
+    form.extra("storage.mode").at(policy.mode as i32);
+    form.extra("storage.threshold").at(bucket.threshold_mb as i32);
+    form.extra("storage.days").at(bucket.days as i32);
+    form.extra("storage.accounts").picks(vec![("*".into(), "All Accounts".into())],
+        &if policy.all_accounts { vec!["*".into()] } else { policy.accounts });
     secret_hint(form, bucket);
 }
 
@@ -33,6 +42,7 @@ pub fn edited(form: &mut Form, saved: &Bucket, key: &str) {
         let endpoint = preset(provider, form.text("storage.region").trim());
         form.set_text("storage.endpoint", endpoint);
     }
+    if key == "storage.accounts" { account_hint(form); }
     secret_hint(form, saved);
 }
 
@@ -48,7 +58,16 @@ pub fn values(form: &Form, id: &str) -> Bucket {
         access_key: text("access"),
         prefix: text("prefix").trim_matches('/').into(),
         read_only: form.on("storage.read_only"),
-        ..Default::default()
+        include_sha256: form.on("storage.include_sha256"),
+        tasks_database: form.on("storage.tasks_database"),
+        threshold_mb: form.index("storage.threshold") as u32,
+        days: form.index("storage.days") as u32,
+        sharing: (form.on("storage.policy_managed") || ["storage.accounts", "storage.mode", "storage.threshold", "storage.days"]
+            .iter().any(|key| form.changed_field(key))).then(|| thurn_mail::sharing::StoragePolicy {
+                mode: [Mode::Disabled, Mode::Ask, Mode::Automatic, Mode::Manual][form.index("storage.mode") as usize],
+                all_accounts: form.chosen("storage.accounts").iter().any(|s| s == "*"),
+                accounts: form.chosen("storage.accounts").iter().filter(|s| *s != "*").cloned().collect(),
+            }),
     }
 }
 
@@ -58,7 +77,19 @@ pub fn load(gui: &Gui, cfg: &Config, id: &str) {
         Err(e) => return say(gui, &format!("{e:#}"), true),
     };
     let Ok(bucket) = accounts.find(id) else { return say(gui, "Storage account unavailable.", true) };
-    fields(&mut gui.settings.form.borrow_mut(), bucket);
+    {
+        let mut form = gui.settings.form.borrow_mut();
+        let (policy, threshold, days) = accounts.storage_policy(bucket);
+        let shown = Bucket { sharing: Some(policy.clone()), threshold_mb: threshold, days, ..bucket.clone() };
+        fields(&mut form, &shown);
+        form.extra("storage.policy_legacy").starts_on(bucket.sharing.is_none() && !policy.all_accounts);
+        form.baseline_on("storage.policy_managed", bucket.sharing.is_some());
+        let mut items = vec![("*".into(), "All Accounts".into())];
+        items.extend(cfg.mail_accounts().map(|a| (thurn_app::config::account_id(&a.name).to_string(), a.label().to_owned())));
+        let chosen = if policy.all_accounts { vec!["*".into()] } else { policy.accounts };
+        // Replace the initial picker with the account inventory, preserving its baseline.
+        form.set_picks("storage.accounts", items, &chosen);
+    }
     let users: Vec<_> = cfg.accounts.iter().filter_map(|mail| {
         let rule = accounts.rule(&mail.name);
         (rule.storage == id).then(|| area::StorageUser {
@@ -76,6 +107,7 @@ pub fn load(gui: &Gui, cfg: &Config, id: &str) {
         }.into());
         a.set_storage_users(list(users));
     });
+    account_hint(&mut gui.settings.form.borrow_mut());
     gui.settings.accounts.page.borrow_mut().storage = Some(bucket.clone());
 }
 
@@ -112,7 +144,11 @@ pub fn save(gui: &Gui) {
         "Existing links stay active until they expire.".to_owned()
     };
     if !users.is_empty() {
-        detail.push_str(&format!("\n\nThis clears the sharing settings for {users}. Select storage again for each account to resume sharing."));
+        let effect = if new.sharing.is_some() {
+            if new.read_only { "Sharing through this service is paused while it is read only." }
+            else { "The selected accounts will share new files to the new location." }
+        } else { "This clears the previous sharing settings. Configure sharing on the Shared Files tab to resume." };
+        detail.push_str(&format!("\n\nAccounts affected: {users}. {effect}"));
     }
     // The save that waits for this answer has not failed.
     let next = gui.settings.after.take();
@@ -174,91 +210,35 @@ pub fn stored_files(gui: &std::rc::Rc<Gui>) {
     if let Some(id) = key.strip_prefix(PREFIX) { gui.stored_files(Some(&frame), id); }
 }
 
-/// Sharing rule of one mail account while its page is open.
-pub struct RuleForm {
-    original: Rule,
-    /// ID and location per choice. The first is None.
-    storage: Vec<(String, String)>,
-}
-
-pub fn load_rule(gui: &Gui, a: &area::Account<'_>, form: &mut Form, mail: &str) -> Option<RuleForm> {
-    let accounts = Accounts::load(&gui.paths);
-    a.set_sharing_error(accounts.as_ref().map_or_else(|e| slint::format!("{e:#}"), |_| "".into()));
-    let accounts = accounts.unwrap_or_default();
-    let writable: Vec<_> = accounts.storage.iter().filter(|s| !s.read_only).collect();
-    a.set_has_storage(!writable.is_empty());
-    if writable.is_empty() { return None; }
-    let original = accounts.rule(mail);
-    let at = writable.iter().position(|s| s.id == original.storage).map_or(0, |i| i as i32 + 1);
-    form.extra("share.storage").at(at).labels(std::iter::once("None").chain(writable.iter().map(|s| s.name.as_str())));
-    form.extra("share.mode").at(if at == 0 { 0 } else { original.mode as i32 });
-    form.extra("share.threshold").at(original.threshold_mb as i32);
-    form.extra("share.days").at(original.days as i32);
-    form.extra("share.switch").starts_on(original.allow_switch);
-    let storage = std::iter::once(Default::default()).chain(writable.iter().map(|s| (s.id.clone(), s.target()))).collect();
-    Some(RuleForm { original, storage })
-}
-
-pub fn rule_edited(form: &mut Form, key: &str) {
-    if key != "share.storage" { return; }
-    match (form.index(key), form.index("share.mode")) {
-        (0, _) => form.set_index("share.mode", Mode::Disabled as i32),
-        (_, 0) => form.set_index("share.mode", Mode::Ask as i32),
-        _ => {}
-    }
-}
-
-impl RuleForm {
-    fn chosen(&self, form: &Form) -> &(String, String) { &self.storage[form.index("share.storage") as usize] }
-
-    pub fn change(&self, form: &Form) -> Option<RuleChange> {
-        let (storage, target) = self.chosen(form).clone();
-        let rule = Rule {
-            storage,
-            mode: [Mode::Disabled, Mode::Ask, Mode::Automatic, Mode::Manual][form.index("share.mode") as usize],
-            threshold_mb: form.index("share.threshold") as u32,
-            days: form.index("share.days") as u32,
-            allow_switch: form.on("share.switch"),
-        };
-        (rule != self.original).then(|| RuleChange { previous: self.original.clone(), rule, target })
-    }
-}
-
-pub fn edit_selected(gui: &Gui) {
-    let id = gui.settings.accounts.page.borrow().sharing.as_ref().map(|rule| rule.chosen(&gui.settings.form.borrow()).0.clone());
-    if let Some(id) = id { leave(gui, move |g| fill_list(g, Some(&format!("{PREFIX}{id}")))); }
-}
-
-/// Choose a new storage account for the open mail account. Save still has to write it.
-pub fn select(gui: &Gui, id: &str) {
-    let at = gui.settings.accounts.page.borrow().sharing.as_ref().and_then(|rule| rule.storage.iter().position(|(s, _)| s == id));
-    let Some(at) = at else { return };
-    {
-        let mut form = gui.settings.form.borrow_mut();
-        form.set_index("share.storage", at as i32);
-        rule_edited(&mut form, "share.storage");
-    }
-    super::super::changed(gui);
-    super::refresh(gui);
-}
-
 pub fn focus_sharing(gui: &Gui) {
-    super::super::set_tab(gui, "Account");
-    if let Some(w) = window(gui) { form::focus(&w.global::<area::Form>(), "share.storage"); }
+    super::super::set_tab(gui, "Shared Files");
+    if let Some(w) = window(gui) { form::focus(&w.global::<area::Form>(), "storage.accounts"); }
 }
 
-/// File Sharing settings of a mail account.
+/// Open service-wide sharing controls from a composer.
 pub fn file_sharing(gui: &Gui, mail: &str) {
+    let accounts = Accounts::load(&gui.paths).unwrap_or_default();
+    let preferred = accounts.rule(mail).storage;
+    let id = accounts.find(&preferred).ok().or_else(|| accounts.storage.first()).map(|s| s.id.clone());
     super::super::show(gui, "");
-    if key(gui).as_deref() == Some(mail) { return focus_sharing(gui); }
-    let mail = mail.to_owned();
     leave(gui, move |g| {
-        fill_list(g, Some(&mail));
-        focus_sharing(g);
+        if let Some(id) = id {
+            fill_list(g, Some(&format!("{PREFIX}{id}")));
+            focus_sharing(g);
+        } else { setup::open(g, setup::Type::Storage, None); }
     });
 }
 
 pub fn add(gui: &Gui) {
     super::super::show(gui, "");
     leave(gui, |g| setup::open(g, setup::Type::Storage, None));
+}
+
+fn account_hint(form: &mut Form) {
+    let chosen = form.chosen("storage.accounts");
+    let hint = if chosen.iter().any(|s| s == "*") { "All Accounts".into() }
+        else if chosen.is_empty() { "No accounts selected".into() }
+        else if chosen.len() == 1 { "1 account selected".into() }
+        else { format!("{} accounts selected", chosen.len()) };
+    form.set_hint("storage.accounts", &hint);
 }

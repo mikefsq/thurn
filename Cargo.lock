@@ -8096,6 +8096,7 @@ dependencies = [
  "emojis",
  "futures-executor",
  "futures-util",
+ "gethostname",
  "i-slint-backend-testing",
  "image",
  "jiff",
@@ -8125,7 +8126,10 @@ dependencies = [
  "thurn-store",
  "thurn-version",
  "tokio",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
+ "x11rb",
  "zbus 5.19.0",
 ]
 

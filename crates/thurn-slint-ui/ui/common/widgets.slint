@@ -19,10 +19,11 @@ export component DimLabel inherits Label { color: Theme.dim; }
 export component Title inherits Label { font-weight: 700; }
 
 export component Icon inherits Image {
+    image-fit: contain;
     in property <brush> tint: Theme.foreground;
     width: Theme.icon;
     height: Theme.icon;
-    colorize: tint;
+    colorize: Icons.is-color(self.source) ? transparent : tint;
     accessible-role: none;
 }
 

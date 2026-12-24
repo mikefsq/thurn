@@ -816,3 +816,61 @@ fn rejects_stale_inventory_and_pending_work() -> Result<()> {
     assert!(check().is_err());
     Ok(())
 }
+
+#[test]
+fn clearing_local_data_keeps_disabled_account_and_other_accounts() -> Result<()> {
+    let (_tmp, paths, store, folder) = fixture(true)?;
+    store.store_body(folder, 1, RAW)?;
+    let other = store.upsert_folder("other", "INBOX", Some("/"), Some("inbox"), true)?;
+    let book = store.upsert_book("test", "remote", "People")?;
+    store.put_card(book, "card", "etag", "test")?;
+    for kind in ["password", "dav", "cal", "client_secret"] {
+        crate::secrets::set(kind, "test", "saved-secret")?;
+        crate::secrets::set(kind, "other", "other-secret")?;
+    }
+    let original = fs::read_to_string(&paths.config_file)?;
+    let inline = original.replace("method='password'", "method='password'\npassword='inline-secret'");
+    fs::write(&paths.config_file, inline)?;
+    let (_, review) = accounts::Removal::review(&paths, &store, "test")?;
+    assert!(review.clear_local_data(&paths)?.is_none());
+    let cfg = Config::load(&paths.config_file)?;
+    let account = cfg.account("test")?;
+    assert!(!account.enabled);
+    assert_eq!(account.identities[0].address, "me@example.org");
+    assert!(!fs::read_to_string(&paths.config_file)?.contains("inline-secret"));
+    assert!(!paths.mail().join("test").exists());
+    assert!(store.folder_named("test", "INBOX")?.is_none());
+    assert_eq!(store.folder_named("other", "INBOX")?, Some(other));
+    assert!(store.cards(None)?.is_empty());
+    for kind in ["password", "dav", "cal"] { assert!(crate::secrets::lookup(kind, "test")?.is_none()); }
+    assert_eq!(crate::secrets::lookup("client_secret", "test")?.as_deref(), Some("saved-secret"));
+    assert_eq!(crate::secrets::lookup("password", "other")?.as_deref(), Some("other-secret"));
+    assert!(!recovery_needed(&paths)?);
+    Ok(())
+}
+
+#[test]
+fn clear_local_data_crash_recovery() -> Result<()> {
+    if let Some(home) = std::env::var_os("THURN_TEST_CLEAR_HOME") {
+        let paths = Paths { config_file: Path::new(&home).join("config.toml"), data_dir: Path::new(&home).join("data") };
+        let store = Store::open(&paths)?;
+        let (_, review) = accounts::Removal::review(&paths, &store, "test")?;
+        review.clear_local_data(&paths)?;
+        panic!("clear finished without interruption");
+    }
+    for step in ["marked", "renamed_for_deletion", "detached", "purged", "index_cleared", "delete_settings", "delete_credentials"] {
+        let (tmp, paths, store, folder) = fixture(true)?;
+        store.store_body(folder, 1, RAW)?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "accounts::archive_tests::clear_local_data_crash_recovery"])
+            .env("THURN_TEST_CLEAR_HOME", tmp.path()).env("THURN_TEST_CRASH_AT", step)
+            .env("THURN_HOME", tmp.path()).env("THURN_KEYRING", "0").output()?;
+        assert_eq!(result.status.code(), Some(86), "{step}: {}", String::from_utf8_lossy(&result.stderr));
+        recover(&paths)?;
+        assert!(!recovery_needed(&paths)?, "{step}");
+        assert!(!Config::load(&paths.config_file)?.account("test")?.enabled, "{step}");
+        assert!(!paths.mail().join("test").exists(), "{step}");
+        assert!(store.folder_named("test", "INBOX")?.is_none(), "{step}");
+    }
+    Ok(())
+}

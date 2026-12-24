@@ -1,5 +1,5 @@
-//! Storage credentials are bound to a destination. Sending policy belongs to
-//! the stable mail account, never to its display name or a From alias.
+//! Storage credentials and sharing policy belong to a storage service.
+//! Account selections use stable IDs, never display names or From aliases.
 use super::*;
 use crate::config::account_id;
 use std::collections::BTreeMap;
@@ -35,6 +35,23 @@ impl Rule {
     }
     pub fn permits(&self, id: &str) -> bool {
         self.enabled() && (self.storage == id || self.allow_switch)
+    }
+}
+
+/// One storage service's policy. Account identifiers are stable config IDs.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoragePolicy {
+    pub mode: Mode,
+    pub all_accounts: bool,
+    pub accounts: Vec<String>,
+}
+impl Default for StoragePolicy {
+    fn default() -> Self { Self { mode: Mode::Disabled, all_accounts: true, accounts: vec![] } }
+}
+impl StoragePolicy {
+    pub fn includes(&self, mail: &str) -> bool {
+        self.all_accounts || self.accounts.contains(&account_id(mail).to_string())
     }
 }
 
@@ -126,6 +143,9 @@ impl Accounts {
         // Removed senders must not transfer their old policies to a new profile.
         let owners = cfg.accounts.iter().map(|a| account_id(&a.name).to_string()).collect::<std::collections::HashSet<_>>();
         self.rules.retain(|id, _| owners.contains(id));
+        for storage in &mut self.storage {
+            if let Some(policy) = &mut storage.sharing { policy.accounts.retain(|id| owners.contains(id)); }
+        }
         for a in &cfg.accounts {
             self.sending(&a.name, None)?;
         }
@@ -159,24 +179,50 @@ impl Accounts {
         );
         saved.secret(paths)
     }
-    pub fn rule(&self, mail: &str) -> Rule {
-        self.rules
-            .get(&account_id(mail).to_string())
-            .cloned()
-            .unwrap_or_else(Rule::off)
-    }
-    pub fn sending(&self, mail: &str, override_id: Option<&str>) -> Result<Option<Settings>> {
-        let rule = self.rule(mail);
-        if !rule.enabled() {
-            return Ok(None);
+    /// Effective policy for a particular service, including legacy sender rules.
+    fn service_rule(&self, mail: &str, s: &Settings) -> Option<Rule> {
+        if !s.enabled || s.read_only { return None; }
+        if let Some(policy) = &s.sharing {
+            return (policy.includes(mail) && policy.mode != Mode::Disabled).then(|| Rule {
+                storage: s.id.clone(), mode: policy.mode, threshold_mb: s.threshold_mb,
+                days: s.days, allow_switch: false,
+            });
         }
-        let id = override_id.unwrap_or(&rule.storage);
-        ensure!(
-            rule.permits(id),
-            "This sender does not allow that storage account"
-        );
+        self.rules.get(&account_id(mail).to_string())
+            .filter(|r| r.permits(&s.id)).map(|r| Rule { storage: s.id.clone(), ..r.clone() })
+    }
+
+    /// Preserve an existing preferred service; otherwise use the first eligible service.
+    pub fn rule(&self, mail: &str) -> Rule {
+        let old = self.rules.get(&account_id(mail).to_string());
+        if self.storage.iter().all(|s| s.sharing.is_none()) {
+            return old.cloned().unwrap_or_else(Rule::off);
+        }
+        let preferred = old.and_then(|r| self.find(&r.storage).ok()).and_then(|s| self.service_rule(mail, s));
+        let mut rule = preferred.or_else(|| self.storage.iter().find_map(|s| self.service_rule(mail, s)))
+            .unwrap_or_else(Rule::off);
+        rule.allow_switch = self.storage.iter().filter(|s| self.service_rule(mail, s).is_some()).count() > 1;
+        rule
+    }
+
+    /// Legacy policy to display until this service's controls are explicitly edited.
+    pub fn storage_policy(&self, s: &Settings) -> (StoragePolicy, u32, u32) {
+        if let Some(p) = &s.sharing { return (p.clone(), s.threshold_mb, s.days); }
+        let owners: Vec<_> = self.rules.iter().filter(|(_, r)| r.storage == s.id).collect();
+        let Some((_, first)) = owners.first() else { return (StoragePolicy::default(), s.threshold_mb, s.days); };
+        (StoragePolicy { mode: first.mode, all_accounts: false,
+            accounts: owners.iter().map(|(id, _)| (*id).clone()).collect() }, first.threshold_mb, first.days)
+    }
+
+    pub fn sending(&self, mail: &str, override_id: Option<&str>) -> Result<Option<Settings>> {
+        let default = self.rule(mail);
+        if !default.enabled() { return Ok(None); }
+        let id = match override_id {
+            Some(id) => id,
+            None => &default.storage,
+        };
         let mut s = self.find(id)?.clone();
-        ensure!(!s.read_only, "Storage account is read-only");
+        let rule = self.service_rule(mail, &s).context("This sender does not allow that storage account")?;
         s.days = rule.days;
         s.threshold_mb = rule.threshold_mb;
         s.validate()?;
@@ -271,7 +317,8 @@ impl Accounts {
                 crate::secrets::set("sharing", &key, &value)
                     .context("Could not store the key securely")?;
             }
-            // A new destination needs an explicit choice by each sender.
+            // Discard legacy sender rules when the destination changes.
+            // Service-wide policies are explicitly saved with the new settings.
             if s.read_only || a.find(&s.id).is_ok_and(|old| old.target() != s.target()) {
                 a.rules.retain(|_, r| r.storage != s.id);
             }

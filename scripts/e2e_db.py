@@ -47,11 +47,10 @@ with tempfile.TemporaryDirectory() as tmp:
         url = "https://example.org/"
     """)
     # Model two supported schema-7 revisions on copies of a populated profile.
-    # Both include a removed renderer setting and a saved search.
+    # Both include current view preferences and a saved search.
     original = database.read_bytes()
     settings = config.read_text() + """
         [view]
-        html_renderer = "webkit"
         mark_read_seconds = 4
         [compose]
         format = "rich"

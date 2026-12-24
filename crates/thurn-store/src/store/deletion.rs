@@ -23,6 +23,8 @@ struct Plan {
     updated: String,
     local: bool,
     purge: bool,
+    #[serde(default)]
+    keep_account: bool,
     cache: Option<Cache>,
 }
 
@@ -157,6 +159,17 @@ pub fn remove(
     purge: bool,
     reviewed: Option<(i64, i64)>,
 ) -> Result<Option<&'static str>> {
+    remove_inner(paths, key, original, updated, local, purge, reviewed, false)
+}
+
+/// Same durable deletion journal, but retain the disabled account configuration.
+pub fn clear_local_data(paths: &Paths, key: &str, original: &str, updated: &str, reviewed: (i64, i64)) -> Result<Option<&'static str>> {
+    remove_inner(paths, key, original, updated, false, true, Some(reviewed), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_inner(paths: &Paths, key: &str, original: &str, updated: &str, local: bool, purge: bool,
+    reviewed: Option<(i64, i64)>, keep_account: bool) -> Result<Option<&'static str>> {
     if purge {
         managed(paths, key)?;
     }
@@ -176,6 +189,7 @@ pub fn remove(
         updated: sha_hex(updated.as_bytes()),
         local,
         purge,
+        keep_account,
         cache: if purge {
             Cache::capture(paths, key)?
         } else {
@@ -230,7 +244,8 @@ impl Plan {
                 "Settings changed during removal. Restore the matching config.toml and restart Thurn."
             );
             let updated = if hash == self.original {
-                edit::without_account_text(&text, key)?
+                if self.keep_account { edit::cleared_account_text(&text, key)? }
+                else { edit::without_account_text(&text, key)? }
             } else {
                 text.clone()
             };
@@ -270,7 +285,9 @@ impl Plan {
                 [id.to_string()],
             )?;
         }
-        let warning = if self.local { None } else {
+        let warning = if self.keep_account {
+            credentials::after_local_data_clear(paths, key, &text, self.provider)
+        } else if self.local { None } else {
             credentials::after_removal(paths, key, &text, self.provider)
         };
         if warning == Some(credentials::RETRY) { return Ok(warning); }

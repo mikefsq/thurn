@@ -207,9 +207,23 @@ impl Form {
 
     pub fn chosen(&self, key: &str) -> &[String] { self.get(key).map_or(&[], |f| &f.now.chosen) }
 
+    pub fn set_picks(&mut self, key: &str, items: Vec<(String, String)>, chosen: &[String]) {
+        if let Some(field) = self.at(key) { field.picks(items, chosen); }
+    }
+
+    pub fn baseline_on(&mut self, key: &str, value: bool) {
+        if let Some(field) = self.at(key) { field.starts_on(value); }
+    }
+
+    pub fn changed_field(&self, key: &str) -> bool { self.get(key).is_some_and(Field::changed) }
+
     pub fn pick(&mut self, key: &str, index: usize, on: bool) {
         let Some(f) = self.at(key) else { return };
         let Some(value) = f.values.get(index).cloned() else { return };
+        if key == "storage.accounts" && on {
+            if value == "*" { f.now.chosen.clear(); }
+            else { f.now.chosen.retain(|v| v != "*"); }
+        }
         f.now.chosen.retain(|v| *v != value);
         if on { f.now.chosen.push(value); }
     }

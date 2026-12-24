@@ -30,7 +30,9 @@ pub struct State {
 /// Build the window hidden, then let each pane connect its global.
 pub fn install(gui: &Rc<Gui>) -> anyhow::Result<()> {
     let window = area::MainWindow::new()?;
-    gui.mail.frame.replace(Some(gui.adopt(&window, None, false)));
+    let frame = gui.adopt(&window, None, false);
+    frame.workspace();
+    gui.mail.frame.replace(Some(frame));
     gui.mail.window.replace(Some(window));
     shell::install(gui);
     folders::install(gui);

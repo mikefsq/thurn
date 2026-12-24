@@ -1,6 +1,9 @@
 import { Palette } from "std-widgets.slint";
 
 export global Theme {
+    /// 0 Adwaita, 1 Breeze, 2 Phosphor, 3 Lucide, 4 Tabler, 5 Fluent, 6 Phosphor Duotone, 7 Fluent Color.
+    in property <int> icon-set: 6;
+    out property <bool> breeze-icons: icon-set == 1;
     /// Interface text size from Settings. 0 keeps the platform size.
     in property <length> text-size: 0px;
     in property <length> platform-size: 13px;

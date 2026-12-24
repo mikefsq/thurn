@@ -36,7 +36,7 @@ pub fn load(gui: &Gui, a: &area::Account<'_>, form: &mut Form, cfg: &Config, acc
         name: id.name.as_deref().unwrap_or_default().into(),
         signature: id.use_signature.as_deref().filter(|n| signatures.iter().any(|s| s == n)).unwrap_or("no signature").into(),
     })));
-    a.set_open_identity(if acct.identities.len() == 1 { 0 } else { -1 });
+    a.set_open_identity(-1);
 }
 
 /// Settings of `account` after an edit of its identities.

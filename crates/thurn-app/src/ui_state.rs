@@ -5,6 +5,31 @@ use std::collections::HashSet;
 pub const MIN_PT: i32 = 9;
 pub const MAX_PT: i32 = 24;
 
+/// Bundled application icon set. Unknown saved values fall back to Phosphor Duotone.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum IconSet {
+    Adwaita,
+    Breeze,
+    Phosphor,
+    Lucide,
+    Tabler,
+    Fluent,
+    #[default]
+    PhosphorDuotone,
+    FluentColor,
+
+}
+
+impl IconSet {
+    fn parse(value: &str) -> Self {
+        match value { "adwaita" => Self::Adwaita, "breeze" => Self::Breeze, "phosphor" => Self::Phosphor, "lucide" => Self::Lucide, "tabler" => Self::Tabler, "fluent" => Self::Fluent, "phosphor-duotone" => Self::PhosphorDuotone, "fluent-color" => Self::FluentColor, _ => Self::default() }
+    }
+
+    fn name(self) -> &'static str {
+        match self { Self::Adwaita => "adwaita", Self::Breeze => "breeze", Self::Phosphor => "phosphor", Self::Lucide => "lucide", Self::Tabler => "tabler", Self::Fluent => "fluent", Self::PhosphorDuotone => "phosphor-duotone", Self::FluentColor => "fluent-color" }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Pane {
     #[default]
@@ -60,8 +85,7 @@ pub struct UiState {
     /// Message text size (1.0 = as the theme has it).
     pub zoom: f64,
     pub interface_points: Option<i32>,
-    /// Older macOS text size. The front end turns it into points.
-    pub legacy_text_percent: Option<i32>,
+    pub icon_set: IconSet,
     #[cfg(target_os = "macos")]
     pub hide_menu_bar: bool,
     pub account_order: Vec<String>,
@@ -79,7 +103,6 @@ impl UiState {
         s.collapsed.insert(Vec::new());
         s.collapsed.insert(flagged::key(None));
         let Ok(text) = std::fs::read_to_string(path) else { return s };
-        let mut layout_version = 1;
         for line in text.lines() {
             let Some((k, v)) = line.split_once(" = ") else { continue };
             match k {
@@ -104,7 +127,7 @@ impl UiState {
                 "threads" => s.threads = v == "on",
                 "hidden" => s.hidden = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
                 "zoom" => s.zoom = v.parse::<f64>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
-                "interface_text_size" | "list_text_size" => s.legacy_text_percent = v.parse().ok(),
+                "icon_set" => s.icon_set = IconSet::parse(v),
                 "interface_points" => s.interface_points = v.parse().ok().filter(|n| (MIN_PT..=MAX_PT).contains(n)),
                 #[cfg(target_os = "macos")]
                 "hide_menu_bar" => s.hide_menu_bar = v == "true",
@@ -118,31 +141,15 @@ impl UiState {
                 "unified.exclude" => { s.excluded_accounts.insert(v.to_owned()); }
                 "compose.headers" => s.compose_headers = v.split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
                 "columns" => s.extra = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
-                "column_layout" => layout_version = v.parse::<u32>().unwrap_or(1),
                 "order" => s.order = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
                 _ => {}
             }
-        }
-        // Migrate the old three-slot column once. Keep later manual rearrangements.
-        if layout_version < 2 {
-            s.widths.retain(|(key, _)| key != "status");
-            if !s.order.is_empty() {
-                s.order.retain(|key| key != "status" && key != "attach");
-                s.order.insert(0, "status".into());
-                s.order.push("attach".into());
-            }
-        }
-        // Bookend the saved layout without moving any user-arranged columns.
-        if layout_version < 3 && !s.order.is_empty() {
-            s.order.retain(|key| key != "flag" && key != "priority");
-            s.order.insert(0, "flag".into());
-            s.order.push("priority".into());
         }
         s
     }
 
     pub fn save(&self, path: &std::path::Path) {
-        let mut t = String::from("column_layout = 3\n");
+        let mut t = String::new();
         for (k, w) in &self.widths {
             t.push_str(&format!("width.{k} = {w}\n"));
         }
@@ -188,6 +195,7 @@ impl UiState {
         t.push_str(&format!("threads = {}\n", if self.threads { "on" } else { "off" }));
         t.push_str(&format!("hidden = {}\n", self.hidden.join(",")));
         t.push_str(&format!("zoom = {:.2}\n", self.zoom));
+        t.push_str(&format!("icon_set = {}\n", self.icon_set.name()));
         if let Some(points) = self.interface_points {
             t.push_str(&format!("interface_points = {points}\n"));
         }
@@ -213,17 +221,17 @@ impl UiState {
 }
 
 #[test]
-fn migrate_message_columns_once() -> std::io::Result<()> {
+fn message_columns_preserve_saved_order_and_widths() -> std::io::Result<()> {
     let path = std::env::temp_dir().join(format!("thurn-columns-{}", uuid::Uuid::new_v4()));
     std::fs::write(&path, "order = attach,from,status,subject,date\nwidth.status = 76\nwidth.from = 170\nhidden = attach\n")?;
     let mut state = UiState::load(&path);
-    assert_eq!(state.order, ["flag", "status", "from", "subject", "date", "attach", "priority"]);
-    assert_eq!(state.widths, [("from".into(), 170)]);
+    assert_eq!(state.order, ["attach", "from", "status", "subject", "date"]);
+    assert_eq!(state.widths, [("status".into(), 76), ("from".into(), 170)]);
     assert_eq!(state.hidden, ["attach"]);
     assert!(!state.layout.multiline && !state.layout.folders_hidden);
     assert_eq!(state.layout.pane, Pane::Bottom);
-    state.order.swap(0, 6);
-    state.widths.push(("status".into(), 42));
+    state.order.swap(0, 4);
+    state.widths[0].1 = 42;
     state.save(&path);
     let saved = UiState::load(&path);
     std::fs::remove_file(path)?;
@@ -259,4 +267,18 @@ fn desktop_layout_round_trips_independently_of_reader_zoom() -> std::io::Result<
     assert!(saved.layout.multiline && saved.layout.folders_hidden);
     assert_eq!((saved.layout.width, saved.layout.height), (Some(393), Some(340)));
     Ok(())
+}
+
+#[test]
+fn icon_set_round_trips_and_unknown_values_use_default() -> std::io::Result<()> {
+    let path = std::env::temp_dir().join(format!("thurn-icons-{}", uuid::Uuid::new_v4()));
+    assert_eq!(UiState::load(&path).icon_set, IconSet::PhosphorDuotone);
+    for icons in [IconSet::Breeze, IconSet::Phosphor, IconSet::Lucide, IconSet::Tabler, IconSet::Fluent, IconSet::PhosphorDuotone, IconSet::FluentColor, IconSet::Adwaita] {
+        let state = UiState { icon_set: icons, ..UiState::default() };
+        state.save(&path);
+        assert_eq!(UiState::load(&path).icon_set, icons);
+    }
+    std::fs::write(&path, "icon_set = future-icons\n")?;
+    assert_eq!(UiState::load(&path).icon_set, IconSet::PhosphorDuotone);
+    std::fs::remove_file(path)
 }

@@ -24,7 +24,7 @@ pub use auth::sign_in;
 pub use setup::setup;
 pub use storage::{PREFIX as STORAGE_PREFIX, file_sharing};
 
-screen!(crate::ui::settings => SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, VerifyWindow, ArchiveWindow);
+screen!(crate::ui::settings => SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, BackupWindow, VerifyWindow, ArchiveWindow);
 
 const PRIVACY_URL: &str = "https://www.6l6.us/thurn/privacy/";
 const GRAPH: &str = "https://graph.microsoft.com";
@@ -38,7 +38,6 @@ struct Page {
     google: Option<google::GoogleForm>,
     registration: Option<registration::Registration>,
     sync: Vec<sync::Quantity>,
-    sharing: Option<storage::RuleForm>,
     storage: Option<thurn_mail::sharing::Settings>,
     /// Mail went out through Graph when the page opened.
     graph: Option<bool>,
@@ -69,12 +68,13 @@ pub fn connect(gui: &Gui, window: &area::SettingsWindow) {
     let a = window.global::<area::Account>();
     a.on_sign_in(on(|g| if let Some(a) = saved_account(g) { sign_in(g, a); }));
     a.on_sign_out(on(|g| if let Some(a) = saved_account(g) { auth::sign_out(g, a, false); }));
+    a.on_clear_local_data(on(auth::clear_local_data));
     a.on_sign_in_again(on(auth::sign_in_again));
     a.on_change_auth(on(auth::change));
     a.on_add_storage(on(|g| leave(g, |g| setup::open(g, setup::Type::Storage, key(g)))));
-    a.on_edit_storage(on(storage::edit_selected));
+    a.on_settings_backup(text(|g, action| { let action = action.to_owned(); leave(g, move |g| transfer::storage_backup(g, &action)); }));
     a.on_stored_files(on(|g| leave(g, storage::stored_files)));
-    a.on_open_account(text(|g, mail| { let mail = mail.to_owned(); leave(g, move |g| { fill_list(g, Some(&mail)); storage::focus_sharing(g); }); }));
+    a.on_open_account(text(|g, mail| { let mail = mail.to_owned(); leave(g, move |g| { fill_list(g, Some(&mail)); super::set_tab(g, "Account"); }); }));
     a.on_add_identity(on(identities::add));
     a.on_remove_identity(on(identities::remove));
     a.on_rename(on(rename));
@@ -139,7 +139,7 @@ pub fn load(gui: &Gui, key: &str) {
     a.set_id(key.into());
     if let Some(id) = key.strip_prefix(STORAGE_PREFIX) {
         a.set_page(area::AccountPageKind::Storage);
-        tabs(&["File Storage"]);
+        tabs(&["Account", "Shared Files", "Application Storage"]);
         return storage::load(gui, &cfg, id);
     }
     a.set_page(area::AccountPageKind::Mail);
@@ -258,7 +258,6 @@ fn load_mail(gui: &Gui, a: &area::Account<'_>, cfg: &Config, acct: &Account, val
     form.field(values, "enabled", Kind::CheckOn);
     if !acct.mail_archived {
         form.field(values, "mail_enabled", Kind::CheckOn);
-        page.sharing = storage::load_rule(gui, a, form, name);
     }
 
     if microsoft {
@@ -403,7 +402,6 @@ pub fn edited(gui: &Gui, key: &str) {
         let page = gui.settings.accounts.page.borrow();
         let mut form = gui.settings.form.borrow_mut();
         if let Some(google) = &page.google { google.edited(&mut form, key); }
-        if page.sharing.is_some() { storage::rule_edited(&mut form, key); }
         if let Some(saved) = &page.storage { storage::edited(&mut form, saved, key); }
     }
     match key {
@@ -466,22 +464,21 @@ pub fn save(gui: &Gui) {
     };
     let passwords = gui.settings.form.borrow().passwords();
     credentials |= !passwords.is_empty();
-    let sharing = gui.settings.accounts.page.borrow().sharing.as_ref().and_then(|rule| rule.change(&gui.settings.form.borrow()));
     if let Some((_, value)) = edits.iter().find(|(path, _)| path == &["mail_dir"]) {
         clear_checks(gui);
         let parent = match value { Value::Str(path) => thurn_base::expand_home(path), _ => gui.paths.mail() };
         super::moving_mail(gui);
         return gui.change_storage(move |paths| {
             Store::check_maildir_parent(paths, &name, &parent)?;
-            accounts::update_settings(paths, &name, &borrowed(&edits), sharing.as_ref(), &passwords).map(|_| None)
+            accounts::update_settings(paths, &name, &borrowed(&edits), None, &passwords).map(|_| None)
         });
     }
-    if edits.is_empty() && sharing.is_none() && passwords.is_empty() {
+    if edits.is_empty() && passwords.is_empty() {
         show_account(gui, &name);
         say(gui, "nothing changed", false);
         return finish_save(gui);
     }
-    let cfg = match accounts::update_settings(&gui.paths, &name, &borrowed(&edits), sharing.as_ref(), &passwords) {
+    let cfg = match accounts::update_settings(&gui.paths, &name, &borrowed(&edits), None, &passwords) {
         Ok(cfg) => cfg,
         Err(e) => return say(gui, &format!("Not saved: {e:#}"), true),
     };
@@ -620,7 +617,7 @@ pub fn take_sign_in(gui: &Gui) -> Option<Account> { gui.settings.accounts.after_
 
 pub fn needs_sign_in(gui: &Gui) -> bool { gui.settings.accounts.page.borrow().google.as_ref().is_some_and(|g| g.needs_sign_in) }
 
-/// Open the Servers tab, and the sign-in when asked.
+/// Open connection settings, or Account and sign-in when requested.
 pub fn repair(gui: &Gui, account: &str, sign_in: bool) {
     super::show(gui, "");
     let key = account.to_owned();
@@ -628,7 +625,7 @@ pub fn repair(gui: &Gui, account: &str, sign_in: bool) {
         let Some(cfg) = config(g) else { return say(g, "Reload the account settings and try again.", true) };
         let Ok(acct) = cfg.account(&key) else { return say(g, "The account has changed. Reload settings and try again.", true) };
         fill_list(g, Some(&key));
-        super::set_tab(g, "Servers");
+        super::set_tab(g, if sign_in { "Account" } else { "Servers" });
         if sign_in && acct.oauth_provider().is_some() { self::sign_in(g, acct.clone()); }
     });
 }

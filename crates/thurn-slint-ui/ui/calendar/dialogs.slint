@@ -1,5 +1,5 @@
 import { Button, LineEdit, SpinBox, ScrollView, RadioGroup } from "std-widgets.slint";
-import { AppWindow, ButtonRow, DimLabel, Frame, Label, Theme, Title } from "../common/widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Icon, Icons, Label, Theme, Title } from "../common/widgets.slint";
 import { AddressField, AddressList } from "../common/address-field.slint";
 import { Caption, Choice, ColorField, Date, DateField, DimNote, Note, SelectableNote, TopCaption } from "editor-fields.slint";
 
@@ -379,7 +379,7 @@ export component LinkDialog inherits Form {
     VerticalLayout {
         spacing: 6px;
         Title { text: root.host; wrap: word-wrap; }
-        for warning in root.warnings: Note { text: "⚠ " + warning; color: Theme.warning; }
+        for warning in root.warnings: HorizontalLayout { spacing: Theme.gap; Icon { source: Icons.dialog-warning; tint: Theme.warning; } Note { text: warning; color: Theme.warning; horizontal-stretch: 1; } }
         if root.link-text != "": DimNote { text: "Link text: " + root.link-text; }
         SelectableNote { text: root.target; }
         if root.unwrapped != "": Note { text: root.unwrapped; }

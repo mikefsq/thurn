@@ -181,6 +181,7 @@ impl Compose {
         let dropped: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
         self.ui.window().on_winit_window_event(move |_, event| {
             let Some(c) = weak.upgrade() else { return EventResult::Propagate };
+            c.frame.activation_event(event);
             match event {
                 WindowEvent::RedrawRequested => crate::latency::redraw(crate::latency::Kind::Reply),
                 WindowEvent::Focused(on) => {

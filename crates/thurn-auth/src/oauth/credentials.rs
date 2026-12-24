@@ -262,6 +262,19 @@ pub fn after_removal(paths: &Paths, account: &str, updated: &str,
     })
 }
 
+/// Clear account sign-ins and local passwords while retaining OAuth registration.
+pub fn after_local_data_clear(paths: &Paths, account: &str, text: &str,
+    provider: Option<crate::config::Provider>) -> Option<&'static str> {
+    let result = (|| -> Result<Option<&'static str>> {
+        let cfg = validate_text(text)?;
+        ensure!(!cfg.account(account)?.enabled, "Disable the account before clearing its credentials.");
+        let warning = clear(paths, account, text, &cfg, provider, true)?;
+        for kind in ["password", "dav", "cal"] { secrets::delete(kind, account)?; }
+        Ok(warning)
+    })();
+    result.unwrap_or_else(|_| { log::warn!("{RETRY}"); Some(RETRY) })
+}
+
 // Both recovery journals require a durable config before advancing, even
 // if a previous attempt already replaced the file before a crash.
 pub fn publish_removal(file: &ConfigEdit, paths: &Paths, original: &str, updated: &str) -> Result<()> {

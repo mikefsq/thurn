@@ -1,4 +1,4 @@
-import { Theme, Cmd, Label } from "../../common/widgets.slint";
+import { Theme, Cmd, Icons, Label } from "../../common/widgets.slint";
 import { Messages, Column } from "state.slint";
 
 component HeaderCell inherits Rectangle {
@@ -49,8 +49,8 @@ component HeaderCell inherits Rectangle {
             Image {
                 width: Theme.icon;
                 height: Theme.icon;
-                source: root.column.key == "flag" ? @image-url("flag.svg") : @image-url("../../icons/mail-attachment.svg");
-                colorize: Theme.dim;
+                source: root.column.key == "flag" ? Icons.flag : Icons.mail-attachment;
+                colorize: Icons.is-color(self.source) ? transparent : Theme.dim;
                 accessible-role: none;
             }
         }

@@ -34,7 +34,7 @@ pub fn manage(gui: &Gui, parent: Option<&Rc<Frame>>, id: &str) {
     let Ok(s) = accounts.find(id) else { return };
     let Ok(w) = StoredFilesWindow::new() else { return };
     let cfg = gui.cfg();
-    let senders: Vec<_> = cfg.mail_accounts().filter(|a| !a.mail_archived && accounts.rule(&a.name).permits(id)).map(|a| a.name.clone()).collect();
+    let senders: Vec<_> = cfg.mail_accounts().filter(|a| !a.mail_archived && accounts.sending(&a.name, Some(id)).is_ok_and(|s| s.is_some())).map(|a| a.name.clone()).collect();
     w.set_heading(format!("Stored Files — {}", s.name).into());
     w.set_accounts(super::model(accounts.storage.iter().map(|s| s.name.as_str().into())));
     w.set_account(accounts.storage.iter().position(|v| v.id == id).unwrap_or_default() as i32);

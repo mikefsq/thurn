@@ -28,6 +28,7 @@ macro_rules! screen {
                 fn restyle(&self, gui: &$crate::Gui) {
                     use slint::ComponentHandle as _;
                     let theme = self.global::<area::Theme>();
+                    theme.set_icon_set(gui.state.borrow().icon_set as i32);
                     theme.set_text_size($crate::windows::text_size(gui));
                     let system = gui.system.text_size.get();
                     if system > 0. { theme.set_platform_size(system); }
@@ -77,6 +78,11 @@ pub struct Frame {
     title: Box<dyn Fn() -> String>,
     parent: Option<Weak<Frame>>,
     modal: bool,
+    workspace: Cell<bool>,
+    keep_above: Cell<bool>,
+    owner: RefCell<Option<Weak<Frame>>>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    activation_target: RefCell<Option<(slint::winit_030::winit::event_loop::AsyncRequestSerial, Weak<Frame>)>>,
     modals: RefCell<Vec<Weak<Frame>>>,
     /// Unsaved edits: return false, ask the user, then call `close`.
     pub may_close: RefCell<Option<Rc<dyn Fn() -> bool>>>,
@@ -106,6 +112,28 @@ impl Frames {
         visible.iter().find(|f| f.focused()).or(visible.last()).cloned()
     }
 
+    fn workspace_owner(&self, except: Option<&Frame>) -> Option<Rc<Frame>> {
+        let windows: Vec<_> = self.all().into_iter().filter(|f| f.workspace.get() && f.is_open() && f.visible()
+            && !except.is_some_and(|e| std::ptr::eq(e, &**f))).collect();
+        windows.iter().find(|f| f.focused()).or(windows.first()).cloned()
+    }
+
+    fn workspace_raised(&self, workspace: &Frame) {
+        if !workspace.workspace.get() { return; }
+        let all = self.all();
+        let owner = all.iter().find(|f| std::ptr::eq(&***f, workspace));
+        for f in &all { if f.keep_above.get() && f.is_open() && f.visible() { f.set_owner(owner); } }
+    }
+
+    fn workspace_leaving(&self, workspace: &Frame) {
+        if !workspace.workspace.get() { return; }
+        let next = self.workspace_owner(Some(workspace));
+        for f in self.all() {
+            let owned = f.owner.borrow().as_ref().is_some_and(|p| std::ptr::eq(p.as_ptr(), workspace));
+            if owned { f.set_owner(next.as_ref()); }
+        }
+    }
+
     /// Newest open window of this type.
     pub fn find<T: ComponentHandle + 'static>(&self) -> Option<T> {
         self.all.borrow().iter().rev().find_map(|f| f.screen.downcast_ref::<T>().map(ComponentHandle::clone_strong))
@@ -113,6 +141,19 @@ impl Frames {
 }
 
 impl Frame {
+    pub fn workspace(&self) { self.workspace.set(true); }
+
+    /// A nonmodal application settings window survives its current owner's closure.
+    pub fn keep_above_workspaces(&self) { self.keep_above.set(true); }
+
+    fn set_owner(&self, owner: Option<&Rc<Frame>>) {
+        self.owner.replace(owner.map(Rc::downgrade));
+        self.window(|w| match owner {
+            Some(parent) => parent.window(|p| crate::system::set_owner(w, Some(p), false)),
+            None => crate::system::set_owner(w, None, false),
+        });
+    }
+
     /// Title bar button, Escape and Ctrl+W come here.
     pub fn ask_close(self: &Rc<Self>) {
         if !self.blocked() {
@@ -151,6 +192,7 @@ impl Frame {
 
     /// Off screen but still open. `present` brings it back.
     pub fn hide(&self) {
+        if let Some(g) = self.gui.upgrade() { g.frames.workspace_leaving(self); }
         // Slint destroys a hidden window. On macOS the menu bar of the app goes with it.
         self.away.set(cfg!(target_os = "macos") && self.order(false));
         if !self.away.get() { (self.hide)(); }
@@ -160,6 +202,8 @@ impl Frame {
     pub fn close(&self) {
         if !self.open.replace(false) { return; }
         let Some(gui) = self.gui.upgrade() else { return };
+        gui.frames.workspace_leaving(self);
+        if self.keep_above.get() { self.set_owner(None); }
         // Children go with their parent.
         let children: Vec<_> = gui.frames.all().into_iter()
             .filter(|f| f.parent.as_ref().is_some_and(|p| std::ptr::eq(p.as_ptr(), self))).collect();
@@ -186,11 +230,53 @@ impl Frame {
         let shown = self.visible();
         (self.show)();
         if self.away.take() { self.order(true); }
-        self.window(crate::system::focus_window);
         if self.modal && let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade).filter(|p| p.visible()) {
             self.window(|w| parent.window(|p| crate::system::set_parent(w, Some(p))));
         }
+        if let Some(g) = self.gui.upgrade() {
+            if self.keep_above.get() { self.set_owner(g.frames.workspace_owner(None).as_ref()); }
+            g.frames.workspace_raised(self);
+        }
+        if self.blocked() { self.raise_modal(); }
+        else {
+            self.window(crate::system::focus_window);
+            self.request_activation();
+        }
         if !shown && let Some(gui) = self.gui.upgrade() { gui.windows_changed(); }
+    }
+
+    /// Wayland focus needs a token from the window where the user acted.
+    fn request_activation(&self) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use slint::winit_030::winit::{platform::startup_notify::WindowExtStartupNotify, raw_window_handle::{HasWindowHandle, RawWindowHandle}};
+            let Some(g) = self.gui.upgrade() else { return };
+            if !self.window(|w| w.with_winit_window(|w| matches!(w.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))).unwrap_or(false)) { return; }
+            if let Some(token) = g.system.activation_token.take() {
+                self.window(|w| crate::system::activate_window(&g, w, token.clone()));
+                return;
+            }
+            let frames = g.frames.all();
+            let Some(target) = frames.iter().find(|f| std::ptr::eq(&***f, self)) else { return };
+            let source = frames.iter().find(|f| f.visible() && f.focused()).unwrap_or(target);
+            if std::ptr::eq(&**source, self) && self.focused() { return; }
+            if let Some(Ok(serial)) = source.window(|w| w.with_winit_window(|w| w.request_activation_token())) {
+                source.activation_target.replace(Some((serial, Rc::downgrade(target))));
+            }
+        }
+    }
+
+    /// Custom native event filters must forward activation replies as well as focus.
+    pub fn activation_event(&self, _event: &WindowEvent) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let WindowEvent::ActivationTokenDone { serial, token } = _event {
+            if !self.activation_target.borrow().as_ref().is_some_and(|(s, _)| s == serial) { return; }
+            if let Some((_, target)) = self.activation_target.take()
+                && let Some(target) = target.upgrade().filter(|f| f.is_open() && f.visible())
+                && let Some(g) = self.gui.upgrade() {
+                target.window(|w| crate::system::activate_window(&g, w, token.clone().into_raw()));
+            }
+        }
     }
 
     fn raise_modal(&self) {
@@ -203,6 +289,7 @@ impl Frame {
         thurn_app::runtime::spawn(async move {
             let Some(f) = frame.upgrade() else { return };
             crate::system::window_focused(f.gui.upgrade().and_then(|g| g.main_frame()).is_some_and(|m| Rc::ptr_eq(&m, &f)));
+            if let Some(g) = f.gui.upgrade() { g.frames.workspace_raised(&f); }
             if f.blocked() { f.raise_modal(); }
         });
     }
@@ -235,6 +322,11 @@ impl Gui {
             title: Box::new(move || t.title()),
             parent: parent.map(Rc::downgrade),
             modal,
+            workspace: Cell::new(false),
+            keep_above: Cell::new(false),
+            owner: RefCell::default(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            activation_target: RefCell::default(),
             modals: RefCell::default(),
             may_close: RefCell::default(),
             closed: RefCell::default(),
@@ -251,6 +343,7 @@ impl Gui {
         // A window has one filter. Areas that set their own call `focus_gained` too.
         let f = Rc::downgrade(&frame);
         screen.window().on_winit_window_event(move |_, event| {
+            if let Some(f) = f.upgrade() { f.activation_event(event); }
             if let (WindowEvent::Focused(true), Some(f)) = (event, f.upgrade()) { f.focus_gained(); }
             EventResult::Propagate
         });
@@ -326,5 +419,51 @@ impl Gui {
             frame.close();
             done(text);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_follow_workspaces_and_survive_background_and_owner_closure() -> anyhow::Result<()> {
+        let s = crate::testing::Session::new(1)?;
+        let g = &s.gui;
+        let main = g.main_frame().unwrap();
+        main.hide();
+        crate::settings::show(g, "first");
+        let settings = crate::settings::frame(g).unwrap();
+        let owner = || settings.owner.borrow().as_ref().and_then(Weak::upgrade);
+        assert!(settings.keep_above.get() && !settings.modal && owner().is_none());
+        main.present();
+        assert!(owner().is_some_and(|f| Rc::ptr_eq(&f, &main)));
+        crate::calendar::show(g);
+        let calendar = g.calendar.frame.borrow().clone().unwrap();
+        assert!(owner().is_some_and(|f| Rc::ptr_eq(&f, &calendar)));
+        crate::tasks::show(g);
+        let tasks = g.frames.all().into_iter().find(|f| f.workspace.get() && !Rc::ptr_eq(f, &main) && !Rc::ptr_eq(f, &calendar)).unwrap();
+        assert!(owner().is_some_and(|f| Rc::ptr_eq(&f, &tasks)));
+        tasks.close();
+        assert!(settings.is_open() && settings.visible());
+        assert!(owner().is_some());
+        calendar.close();
+        main.hide();
+        assert!(settings.is_open() && settings.visible() && owner().is_none());
+        main.present();
+        assert!(owner().is_some_and(|f| Rc::ptr_eq(&f, &main)));
+        let index = g.frames.visible().iter().position(|f| Rc::ptr_eq(f, &settings)).unwrap();
+        g.run("window", &index.to_string());
+        assert!(settings.visible());
+        // Settings never blocks the application windows, but its confirmation does.
+        assert!(!main.blocked());
+        let dialog = ui::dialogs::MessageDialog::new()?;
+        let modal = g.open_modal(&dialog, Some(&settings));
+        assert!(settings.blocked());
+        settings.present();
+        assert!(modal.visible());
+        modal.close();
+        assert!(!settings.blocked());
+        Ok(())
     }
 }

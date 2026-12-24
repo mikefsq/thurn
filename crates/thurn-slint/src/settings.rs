@@ -102,13 +102,17 @@ fn create(gui: &Gui, account: Option<&str>) -> Result<Rc<Frame>, slint::Platform
     accounts::connect(gui, &window);
 
     let frame = gui.adopt(&window, None, false);
+    frame.keep_above_workspaces();
     let (g, f) = (gui.weak(), Rc::downgrade(&frame));
     frame.may_close.replace(Some(Rc::new(move || {
         let Some(g) = g.upgrade() else { return true };
-        if busy(&g) { return false; }
+        if busy(&g) || g.settings.asking.get() { return false; }
         if !dirty(&g) { return true; }
         let f = f.clone();
-        leave(&g, move |_| if let Some(f) = f.upgrade() { f.close(); });
+        g.settings.after.replace(Some(Box::new(move |_| if let Some(f) = f.upgrade() { f.close(); })));
+        save(&g);
+        // Validation failures keep the window open without a pending close.
+        if !busy(&g) { g.settings.after.take(); }
         false
     })));
     let g = gui.weak();
@@ -327,7 +331,7 @@ pub fn saved(gui: &Gui) {
 }
 
 pub fn say_applied(gui: &Gui) {
-    say(gui, if accounts::needs_sign_in(gui) { "Settings applied. Sign in on the Servers tab to finish." } else { "Settings applied." }, false);
+    say(gui, if accounts::needs_sign_in(gui) { "Settings applied. Sign in on the Account tab to finish." } else { "Settings applied." }, false);
 }
 
 pub fn reconnect(gui: &Gui) {

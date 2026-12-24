@@ -1,7 +1,9 @@
 //! Linked attachments. A private local snapshot remains local through Undo Send.
 //! Only the actual submission signs links. No bearer URL or file path in drafts.
 mod accounts;
-pub use accounts::{Accounts, Mode, Rule, RuleChange};
+mod backup;
+pub use backup::settings_backup_filename;
+pub use accounts::{Accounts, Mode, Rule, RuleChange, StoragePolicy};
 mod objects;
 use thurn_net::s3::{self, ObjectStore};
 pub use objects::{Object, State, Storage};
@@ -32,6 +34,12 @@ pub struct Settings {
     pub name: String,
     pub prefix: String,
     pub read_only: bool,
+    /// Include the checksum in the recipient-facing shared-file block.
+    pub include_sha256: bool,
+    /// Saved preference; task database synchronization is not implemented yet.
+    pub tasks_database: bool,
+    /// None preserves legacy per-mail-account rules until the sharing controls are edited.
+    pub sharing: Option<StoragePolicy>,
     pub enabled: bool,
     pub endpoint: String,
     pub region: String,
@@ -48,6 +56,9 @@ impl Default for Settings {
             name: String::new(),
             prefix: String::new(),
             read_only: false,
+            include_sha256: true,
+            tasks_database: false,
+            sharing: None,
             enabled: false,
             endpoint: "https://s3.us-east-1.amazonaws.com".into(),
             region: "us-east-1".into(),
@@ -596,8 +607,9 @@ pub(crate) async fn build(paths: &Paths, d: &Draft) -> Result<crate::compose::Bu
         let url = storage.link(&obj)?;
         let expires = jiff::Timestamp::from_second(obj.expires)?.strftime("%Y-%m-%d %H:%M:%S UTC");
         let label = format!("Shared file: {} ({} bytes)", p.name(), p.size());
-        let hash = format!("SHA-256: {}", p.info.sha256);
-        let text = format!("{label}\nDownload until {expires}\n{url}\n{hash}");
+        let hash = if storage.s.include_sha256 { format!("SHA-256: {}", p.info.sha256) } else { String::new() };
+        let mut text = format!("{label}\nDownload until {expires}\n{url}");
+        if !hash.is_empty() { text.push('\n'); text.push_str(&hash); }
         if p.info.inline {
             outgoing.body = outgoing.body.replacen(&p.draft_block(), &text, 1);
         } else {
@@ -620,8 +632,10 @@ pub(crate) async fn build(paths: &Paths, d: &Draft) -> Result<crate::compose::Bu
     outgoing.build()
 }
 fn share_html(label: &str, url: &str, expires: &str, hash: &str) -> String {
+    let checksum = if hash.is_empty() { String::new() }
+        else { format!("<br><small style=\"overflow-wrap:anywhere\">{hash}</small>") };
     format!(
-        "<p><strong>{}</strong><br><a href=\"{}\">Download until {expires}</a><br><small style=\"overflow-wrap:anywhere\">{hash}</small></p>",
+        "<p><strong>{}</strong><br><a href=\"{}\">Download until {expires}</a>{checksum}</p>",
         escape(label), escape(url)
     )
 }

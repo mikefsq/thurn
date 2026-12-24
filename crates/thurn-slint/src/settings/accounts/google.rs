@@ -48,10 +48,10 @@ impl GoogleForm {
         }
         g.limits(form);
         let (state, action) = match (in_use, signed_in) {
-            (false, false) => ("Tick a service and save to sign in.", "Sign In…"),
-            (true, false) => ("Signed out. Sign in to use the ticked services.", "Sign In…"),
-            _ if consent => ("Sign in again to allow access to the ticked services.", "Sign In Again…"),
-            _ => ("Signed in.", "Sign In Again…"),
+            (false, false) => ("Google OAuth: not in use. Select a service and save to enable sign-in.", "Sign In…"),
+            (true, false) => ("Google OAuth: Signed out. Sign in to use the selected OAuth services.", "Sign In…"),
+            _ if consent => ("Google OAuth: Sign in again to allow access to the selected services.", "Sign In Again…"),
+            _ => ("Google OAuth: Signed in.", "Sign In Again…"),
         };
         a.set_google_state(state.into());
         a.set_google_action(action.into());

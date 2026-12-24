@@ -90,6 +90,7 @@ fn window(gui: &Gui) -> Option<Rc<AddressBook>> {
     }
     let screen = AddressBookWindow::new().inspect_err(|e| log::error!("cannot open the address book: {e}")).ok()?;
     let frame = gui.adopt(&screen, None, false);
+    frame.workspace();
     let book = AddressBook::new(gui, screen, frame.clone());
     gui.address_book.open.replace(Some(book.clone()));
     connect(gui, &book);

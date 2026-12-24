@@ -1,6 +1,6 @@
 import { Button } from "std-widgets.slint";
 import { DimLabel, Label, Theme } from "../common/widgets.slint";
-import { Check, Choice, ChoiceRow, Form, HelpRow, NumberRow, Page, Row, SecretRow, Section, TextRow, TextField, CheckRow } from "form.slint";
+import { ChoiceRow, Form, HelpRow, NumberRow, Page, PickRow, Row, SecretRow, Section, TextRow, TextField, CheckRow } from "form.slint";
 import { Account } from "account-data.slint";
 
 /// Connection of one S3 bucket. Used by its page and by Add Account.
@@ -29,13 +29,47 @@ export component StorageForm inherits VerticalLayout {
     SecretRow { key: "storage.secret"; label: "Secret key"; hint: "Secret access key"; peek: false; }
     TextRow { key: "storage.prefix"; label: "Folder prefix"; hint: "Optional, e.g. work/attachments"; }
     CheckRow { key: "storage.read_only"; text: "Read only · for retrieving older files"; }
+    CheckRow {
+        key: "storage.include_sha256";
+        text: "Include SHA-256 in shared-file messages";
+        tip: "Add the checksum below download links. Without it, recipients receive ordinary download links without Thurn’s checksum-verified download action.";
+    }
     DimLabel {
-        text: "Use a private bucket. Allow listing and reading thurn/files/ under the prefix. Sharing also needs write and delete access. Google requires an HMAC key.\n\nAnyone with a link can download until it expires. Links include the access key ID. Expiration leaves files in storage.";
+        text: "Use a private bucket. Allow listing and reading thurn/files/ under the prefix. Sharing also needs write and delete access. Google requires an HMAC key.";
         wrap: word-wrap;
     }
 }
 
 export component StoragePage inherits Page {
+    Section {
+        title: "Connection settings";
+        StorageForm { }
+    }
+}
+
+export component ApplicationStoragePage inherits Page {
+    Section {
+        title: "Application Storage";
+        CheckRow {
+            key: "storage.tasks_database";
+            text: "Tasks Database";
+            tip: "Task configuration and data that do not fit in CalDAV.";
+        }
+        Row {
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Send Backup…"; enabled: !Form.on(Form.rev, "storage.read_only"); clicked => { Account.settings-backup("send"); } }
+                Button { text: "Fetch / Delete Backups…"; clicked => { Account.settings-backup("fetch"); } }
+                Button { text: "Load Backup…"; clicked => { Account.settings-backup("load"); } }
+            }
+        }
+        HelpRow { text: "Send creates an encrypted local backup, then uploads it with a name and timestamp. Fetch / Delete lists stored backups. Fetch saves the selected backup locally without changing settings. Load replaces settings and restarts Thurn, keeping this device’s file-storage connections and keys."; }
+        HelpRow { text: "Tasks Database is a saved preference; task database sync is not available yet."; }
+        HelpRow { text: "Set up this storage account manually on each device before restoring mail settings."; }
+    }
+}
+
+export component SharedFilesPage inherits Page {
     HorizontalLayout {
         alignment: start;
         spacing: 10px;
@@ -43,70 +77,18 @@ export component StoragePage inherits Page {
         Label { text: Account.storage-access; }
     }
     Section {
-        title: "Used by";
-        for user in Account.storage-users: HorizontalLayout {
-            alignment: start;
-            spacing: 12px;
-            Button { text: user.label; clicked => { Account.open-account(user.account); } }
-            Label { text: user.detail; }
-        }
-        if Account.storage-unused != "": Label { text: Account.storage-unused; wrap: word-wrap; }
-    }
-    Section {
-        title: "Connection settings";
-        StorageForm { }
-    }
-}
-
-/// Which storage one mail account shares large files through.
-export component SharingSection inherits Section {
-    title: "File Sharing";
-    property <int> storage: Form.index(Form.rev, "share.storage");
-    property <int> mode: Form.index(Form.rev, "share.mode");
-    property <int> size: Form.index(Form.rev, "share.threshold");
-    property <int> days: Form.index(Form.rev, "share.days");
-    property <[string]> names: Form.choices(Form.rev, "share.storage");
-    property <string> name: names[storage];
-    if Account.sharing-error != "": Label { text: Account.sharing-error; wrap: word-wrap; }
-    if Account.sharing-error == "" && !Account.has-storage: HorizontalLayout {
-        alignment: start;
-        Button { text: "Add Storage Account…"; clicked => { Account.add-storage(); } }
-    }
-    if Account.sharing-error == "" && !Account.has-storage: DimLabel {
-        text: "Add writable storage to send large attachments as links.";
-        wrap: word-wrap;
-    }
-    if Account.has-storage: VerticalLayout {
-        spacing: 8px;
-        Row {
-            label: "Storage account";
-            HorizontalLayout {
-                spacing: Theme.gap;
-                Choice { key: "share.storage"; name: "Storage account"; }
-                Button { text: "Edit…"; enabled: root.storage != 0; clicked => { Account.edit-storage(); } }
-                Button { text: "Add Storage Account…"; clicked => { Account.add-storage(); } }
-            }
-        }
+        title: "File Sharing";
+        PickRow { key: "storage.accounts"; label: "Available to"; }
         ChoiceRow {
-            key: "share.mode";
-            label: "Sharing mode";
-            options: ["Disabled", "Ask before sharing", "Automatic", "Manual only"];
-            enabled: root.storage != 0;
+            key: "storage.mode"; label: "Large attachments";
+            options: ["Attach to email", "Ask before sharing", "Share automatically", "Share manually"];
         }
-        NumberRow { key: "share.threshold"; label: "Share from (MB)"; minimum: 1; maximum: 5000; enabled: root.mode == 1 || root.mode == 2; }
-        NumberRow { key: "share.days"; label: "New link lifetime (days)"; minimum: 1; maximum: 7; enabled: root.mode != 0; }
-        CheckRow {
-            key: "share.switch";
-            text: "Allow switching storage while composing";
-            tip: "Let this account use another writable storage account for an individual message.";
-            enabled: root.mode != 0;
-        }
-        HelpRow {
-            text: (root.mode == 1 ? "Ask before sharing files of \{root.size} MB or more via \{root.name}."
-                : root.mode == 2 ? "Automatically share files of \{root.size} MB or more via \{root.name} when sending."
-                : root.mode == 3 ? "Use Share File in the composer to share via \{root.name}. Attach keeps files in the email."
-                : "Files are attached directly. Sharing is off for this account.")
-                + (root.mode != 0 ? " New links last \{root.days} \{root.days == 1 ? "day" : "days"}. Reused links keep their original expiry." : "");
+        NumberRow { key: "storage.threshold"; label: "Share from (MB)"; minimum: 1; maximum: 5000; }
+        NumberRow { key: "storage.days"; label: "New link lifetime (days)"; minimum: 1; maximum: 7; }
+        if Form.on(Form.rev, "storage.policy_legacy"): HelpRow {
+            text: "Existing account policies remain in effect until these sharing controls are edited. Saving a change applies these parameters to all selected accounts.";
         }
     }
+    HelpRow { text: "Anyone with a link can download until it expires. Links include the access key ID. Expiration leaves files in storage."; }
+
 }

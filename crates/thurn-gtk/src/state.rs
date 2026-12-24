@@ -2,11 +2,7 @@ use super::*;
 pub(super) use thurn_app::ui_state::{OPTIONAL_COLUMNS, UiState};
 
 pub(super) fn load_state(path: &std::path::Path) -> UiState {
-    #[allow(unused_mut)]
-    let mut state = UiState::load(path);
-    #[cfg(target_os = "macos")]
-    if state.interface_points.is_none() { state.interface_points = state.legacy_text_percent.and_then(macos::legacy_points); }
-    state
+    UiState::load(path)
 }
 
 impl Gui {

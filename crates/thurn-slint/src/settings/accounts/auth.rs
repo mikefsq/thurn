@@ -135,3 +135,23 @@ pub fn change(gui: &Gui) {
         }
     });
 }
+
+pub fn clear_local_data(gui: &Gui) {
+    if super::super::dirty(gui) { return say(gui, "Save or revert changes before deleting local account data.", true); }
+    let Some(acct) = saved_account(gui) else { return };
+    let (cfg, removal) = match accounts::Removal::review(&gui.paths, &gui.store, &acct.name) {
+        Ok(review) => review,
+        Err(e) => return say(gui, &format!("Cannot review local data: {e:#}"), true),
+    };
+    let mut detail = format!("The account stays configured but will be disabled and signed out. This permanently deletes its local mail, drafts, outbox recovery copies, contacts, calendars, tasks and pending changes, plus saved sign-in tokens and passwords. Google data, other accounts, shared files and local archives are unchanged.\n\nScheduled sends to cancel: {}. Other outbox records to clear: {}.", removal.scheduled, removal.recovery);
+    if let Some(path) = &removal.path { detail.push_str(&format!("\n\nMaildir: {}", path.display())); }
+    detail.push_str("\n\nOAuth client registration is kept. To use this account again, enable it and sign in or enter its app password.");
+    let g = gui.rc();
+    gui.confirm_in(frame(gui).as_ref(), &format!("Sign out and delete local data for {}?", cfg.account_label(&acct.name)),
+        &detail, "Sign Out and Delete Local Data", move || {
+            if g.engine.applying.get() { return; }
+            super::clear_checks(&g);
+            g.settings.accounts.after_sign_out.take();
+            g.change_storage(move |paths| removal.clear_local_data(paths));
+        });
+}

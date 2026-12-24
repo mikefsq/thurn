@@ -67,10 +67,12 @@ export global Account {
 
     callback sign-in();
     callback sign-out();
+    callback clear-local-data();
     callback sign-in-again();
     callback change-auth();
     callback add-storage();
     callback edit-storage();
+    callback settings-backup(action: string);
     callback stored-files();
     callback open-account(account: string);
     callback add-identity();

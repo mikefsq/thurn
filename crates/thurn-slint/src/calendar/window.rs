@@ -38,6 +38,7 @@ pub fn show(g: &Gui) {
     state.window.replace(Some(window.clone_strong()));
     // Fill first, so the first picture is complete.
     let frame = g.adopt(&window, None, false);
+    frame.workspace();
     state.frame.replace(Some(frame.clone()));
     let weak = g.weak();
     *frame.may_close.borrow_mut() = Some(std::rc::Rc::new(move || {

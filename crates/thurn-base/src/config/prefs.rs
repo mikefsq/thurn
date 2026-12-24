@@ -108,9 +108,6 @@ pub struct ViewPrefs {
     /// HTML mail opens as: "clean" (default), "original" or "text".
     pub default: DefaultView,
     pub reading_width: ReadingWidth,
-    // Accept profiles saved while the experimental renderer selector existed.
-    #[serde(rename = "html_renderer")]
-    pub _legacy_renderer: Option<serde::de::IgnoredAny>,
     /// Seconds after the preview appears. Zero marks it read immediately.
     pub mark_read_seconds: u16,
     /// Animate wheel scrolling by default. Disable for immediate scrolling on remote
@@ -152,7 +149,7 @@ pub(super) fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, reading_width: ReadingWidth::default(), _legacy_renderer: None, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, vip_only: false, vip_verified: false, private_notifications: false, unread_badge: true,
+        ViewPrefs { default: DefaultView::Clean, reading_width: ReadingWidth::default(), mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, vip_only: false, vip_verified: false, private_notifications: false, unread_badge: true,
             background: cfg!(target_os = "macos"), start_at_login: false, start_hidden: false, tray_events: false, macos_menu_bar: false, gpu_rendering: false }
     }
 }
@@ -244,23 +241,11 @@ pub struct Filters {
     pub spam: FilterMode,
     #[serde(default)]
     pub virus: ClamMode,
-    /// Only an explicit boolean opts into scanning new downloads. Older
-    /// profiles used strings here for a discontinued scan schedule.
-    #[serde(default, deserialize_with = "autoscan_setting")]
+    /// Scan new downloads only when explicitly enabled.
+    #[serde(default)]
     pub autoscan: bool,
     /// Total messages per manual batch, including the selected message.
     pub batch_messages: Option<std::num::NonZeroU32>,
-    /// Keep old profiles readable and preserve their single-message opt-out.
-    #[serde(rename = "batch_mib")]
-    pub legacy_batch_mib: Option<u32>,
-}
-
-fn autoscan_setting<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    match toml::Value::deserialize(d)? {
-        toml::Value::Boolean(on) => Ok(on),
-        toml::Value::String(_) => Ok(false),
-        _ => Err(serde::de::Error::custom("autoscan must be true or false")),
-    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -276,7 +261,7 @@ pub enum ClamMode {
 impl Filters {
     pub fn batch_size(&self) -> usize {
         self.batch_messages.map(|n| n.get() as usize)
-            .unwrap_or(if self.legacy_batch_mib == Some(0) { 1 } else { 200 })
+            .unwrap_or(200)
     }
 
     pub fn scan_incoming(&self) -> bool {

@@ -44,6 +44,7 @@ pub fn load(gui: &Gui, cfg: &Config) {
 fn fill(gui: &Gui, cfg: &Config, values: &AccountSettings) {
     let mut form = gui.settings.form.borrow_mut();
     let state = gui.state.borrow();
+    form.extra("appearance.icons").at(state.icon_set as i32);
     form.extra("appearance.points").at(state.interface_points.unwrap_or(DEFAULT_POINTS));
     #[cfg(target_os = "macos")]
     form.extra("appearance.hide_menu_bar").starts_on(state.hide_menu_bar);
@@ -80,8 +81,7 @@ fn fill(gui: &Gui, cfg: &Config, values: &AccountSettings) {
     }
 
     form.field_or(values, "filters.virus", Kind::Choice(&["auto", "daemon", "console", "off"]), Some("off"));
-    let one = values.get(&["filters", "batch_mib"]).as_deref() == Some("0");
-    form.field_or(values, "filters.batch_messages", Kind::Int, one.then_some("1"));
+    form.field(values, "filters.batch_messages", Kind::Int);
     form.field(values, "filters.spam", Kind::Toggle("auto"));
     const LEVELS: &[&str] = &["info", "debug", "trace", "warn", "error"];
     form.field(values, "logging.level", Kind::Choice(LEVELS)).labels(LEVELS.iter().copied());
@@ -201,6 +201,18 @@ fn save_appearance(gui: &Gui) -> bool {
         let points = form.index("appearance.points");
         let size = (points != DEFAULT_POINTS).then_some(points);
         let same = std::mem::replace(&mut state.interface_points, size) == size;
+        let icons = match form.index("appearance.icons") {
+            1 => thurn_app::ui_state::IconSet::Breeze,
+            2 => thurn_app::ui_state::IconSet::Phosphor,
+            3 => thurn_app::ui_state::IconSet::Lucide,
+            4 => thurn_app::ui_state::IconSet::Tabler,
+            5 => thurn_app::ui_state::IconSet::Fluent,
+            6 => thurn_app::ui_state::IconSet::PhosphorDuotone,
+            7 => thurn_app::ui_state::IconSet::FluentColor,
+
+            _ => thurn_app::ui_state::IconSet::Adwaita,
+        };
+        let same = (std::mem::replace(&mut state.icon_set, icons) == icons) && same;
         #[cfg(target_os = "macos")]
         let same = {
             let hide = form.on("appearance.hide_menu_bar");
@@ -211,6 +223,8 @@ fn save_appearance(gui: &Gui) -> bool {
     drop(form);
     gui.save_state();
     gui.apply_view();
+    #[cfg(feature = "tasks")]
+    crate::tasks::icons_changed(gui);
     true
 }
 

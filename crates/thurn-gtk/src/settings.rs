@@ -581,8 +581,7 @@ impl Settings {
         let data = self.data.borrow();
         let original = data.values.get(p)
             .or_else(|| (p == ["display_name"]).then(|| account.to_owned()))
-            .or_else(|| (p == ["filters", "virus"]).then(|| "off".to_owned()))
-            .or_else(|| (p == ["filters", "batch_messages"] && data.values.get(&["filters", "batch_mib"]).as_deref() == Some("0")).then(|| "1".to_owned()));
+            .or_else(|| (p == ["filters", "virus"]).then(|| "off".to_owned()));
         let mut options = vec![];
         let mut sources = vec![];
         let widget: gtk::Widget = match kind {

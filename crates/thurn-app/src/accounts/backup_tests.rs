@@ -169,3 +169,32 @@ fn storage_backup_rebinds_only_opted_in_keys_and_preserves_rules() -> Result<()>
     assert_eq!(Accounts::load(&target)?.rule(&mail), rule);
     Ok(())
 }
+
+#[test]
+fn settings_restore_preserves_local_storage_and_its_credentials() -> Result<()> {
+    use crate::sharing::{Accounts, Settings};
+    let source = tmp("settings-source");
+    let target = tmp("settings-target");
+    let spec = Spec { name: "Restored".into(), email: "user@example.org".into(), imap_host: "mail.example.org".into(),
+        password_cmd: Some("example".into()), ..Default::default() };
+    add(&source.config_file, &spec)?;
+    std::fs::create_dir_all(&source.data_dir)?;
+    std::fs::create_dir_all(&target.data_dir)?;
+    let remote = Settings { name: "Files".into(), enabled: true, bucket: "source".into(), access_key: "example".into(), ..Default::default() };
+    Accounts::save(&source, remote.clone(), "source-key")?;
+    // Same ID as the backup, but destination and authentication belong to this device.
+    let local = Settings { bucket: "target".into(), ..remote.clone() };
+    Accounts::save(&target, local.clone(), "local-key")?;
+    let before = std::fs::read(Settings::file(&target))?;
+    let file = source.data_dir.join("settings.backup");
+    export_with_storage(&source, &file, "fixture-passphrase", true)?;
+    let snapshot = prepare_import(&file, "fixture-passphrase")?.preserving_file_storage();
+    assert!(snapshot.summary().contains("remain unchanged"));
+    let (restored, notes) = snapshot.install(&target, true)?;
+    assert_eq!(restored.accounts.len(), 1);
+    assert!(notes.is_empty());
+    assert_eq!(std::fs::read(Settings::file(&target))?, before);
+    assert_eq!(&**local.secret(&target)?, "local-key");
+    assert!(remote.secret(&target).is_err());
+    Ok(())
+}

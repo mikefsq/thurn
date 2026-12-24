@@ -188,6 +188,24 @@ pub fn rule_table(r: &Rule) -> toml_edit::Table {
     t
 }
 
+/// Retain connection and OAuth registration settings while stopping all sync.
+pub fn cleared_account_text(text: &str, name: &str) -> Result<String> {
+    let cfg = validate_text(text)?;
+    let account = cfg.account(name)?;
+    anyhow::ensure!(!account.mail_archived, "Cannot clear an archived account.");
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let table = find_account(&mut doc, name)?;
+    table.insert("enabled", toml_edit::value(false));
+    for section in ["auth", "dav", "cal"] {
+        if let Some(table) = table.get_mut(section).and_then(|v| v.as_table_like_mut()) {
+            table.remove("password");
+        }
+    }
+    let updated = doc.to_string();
+    validate_text(&updated)?;
+    Ok(updated)
+}
+
 pub fn without_account_text(text: &str, name: &str) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
     let list = ["account", "dav", "local"].into_iter().find(|key| doc.get(key).and_then(|a| a.as_array_of_tables())

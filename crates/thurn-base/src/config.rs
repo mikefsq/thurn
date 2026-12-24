@@ -426,9 +426,9 @@ mod tests {
             assert_eq!(cfg.scan_incoming(), matches!(mode, "auto" | "daemon"));
             assert_eq!(cfg.batch_size(), 4);
         }
-        let old: Filters = toml::from_str("virus='auto'\nautoscan='all'\nbatch_mib=0").unwrap();
-        assert!(!old.scan_incoming());
-        assert_eq!(old.batch_size(), 1);
+        assert!(toml::from_str::<Filters>("autoscan='all'").is_err());
+        assert!(toml::from_str::<Filters>("batch_mib=0").is_err());
+        assert!(toml::from_str::<ViewPrefs>("html_renderer='webkit'").is_err());
         assert!(toml::from_str::<Filters>("batch_messages=0").is_err());
     }
 

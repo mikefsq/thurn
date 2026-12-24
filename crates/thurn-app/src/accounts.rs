@@ -86,6 +86,23 @@ impl Removal {
         Ok((cfg, Self { name: name.into(), config_hash: crate::store::sha_hex(text.as_bytes()), path, scheduled, recovery }))
     }
 
+    /// Clear local data and credentials, preserving the account in a disabled state.
+    pub fn clear_local_data(self, paths: &Paths) -> Result<Option<&'static str>> {
+        let profile = crate::store::verify::profile_lock(paths)?;
+        profile.try_lock().context("Stop syncing before clearing local account data.")?;
+        let original = read_config_text(&paths.config_file)?;
+        let cfg = validate_text(&original)?;
+        anyhow::ensure!(!cfg.dav.iter().any(|d| d.oauth_account.as_deref() == Some(&self.name))
+            && !cfg.accounts.iter().filter(|a| a.name != self.name).any(|a| [&a.dav, &a.cal].into_iter().flatten()
+                .any(|d| d.oauth_account.as_deref() == Some(&self.name))),
+            "Another calendar or address book uses this sign-in. Change its sign-in before clearing this account.");
+        anyhow::ensure!(self.config_hash == crate::store::sha_hex(original.as_bytes())
+            && self.path == paths.mail_locations()?.0.remove(&self.name), "Settings changed. Review the account again.");
+        let updated = crate::config::edit::cleared_account_text(&original, &self.name)?;
+        drop(stage(&ConfigEdit::lock(&paths.config_file)?.path, updated.as_bytes())?);
+        crate::store::deletion::clear_local_data(paths, &self.name, &original, &updated, (self.scheduled, self.recovery))
+    }
+
     pub fn apply(self, paths: &Paths, purge: bool) -> Result<Option<&'static str>> {
         apply_removal(paths, &self.name, purge, Some(&self)).map(|(_, _, warning)| warning)
     }

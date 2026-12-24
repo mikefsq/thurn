@@ -62,6 +62,7 @@ impl TaskWindow {
             picks: RefCell::default(),
         });
         let frame = gui.adopt(&me.window, None, false);
+        frame.workspace();
         let weak = Rc::downgrade(&me);
         frame.may_close.replace(Some(Rc::new(move || weak.upgrade().is_none_or(|w| !w.prevent_quit()))));
         let weak = gui.weak();

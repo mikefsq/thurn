@@ -78,6 +78,8 @@ pub fn handle(gui: &Rc<Gui>, event: Event) {
         Event::TextSize(size) => if s.text_size.replace(size) != size { gui.frames.restyle(gui); },
         Event::Token(_token) => {
             #[cfg(all(unix, not(target_os = "macos")))]
+            s.activation_token.replace(Some(_token.clone()));
+            #[cfg(all(unix, not(target_os = "macos")))]
             slint::winit_030::winit::platform::startup_notify::set_activation_token_env(
                 slint::winit_030::winit::window::ActivationToken::from_raw(_token));
         }
@@ -96,6 +98,10 @@ pub struct State {
     /// This process owns the profile's desktop presence: dock, tray, alerts, startup at login.
     /// False for tests, screenshots and the render check.
     pub primary: Cell<bool>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub activation_token: RefCell<Option<String>>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    activation: RefCell<Option<linux::Activation>>,
     exit: exit::State,
     tray: tray::State,
     unlinked: Cell<bool>,
@@ -348,14 +354,25 @@ pub fn focus_window(window: &slint::Window) {
     });
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn activate_window(gui: &Gui, window: &slint::Window, token: String) {
+    window.with_winit_window(|w| {
+        if let Err(e) = linux::activate(&mut gui.system.activation.borrow_mut(), w, token) {
+            log::warn!("Could not activate selected window: {e:#}");
+        }
+    });
+}
+
 /// A window of this app came to the front. Slint has set its menu bar by now.
 pub fn window_focused(_main: bool) {
     #[cfg(target_os = "macos")]
     macos::keep_menu(_main);
 }
 
-/// Keep a dialog above its parent. None ends that. winit has no such call for Linux.
-pub fn set_parent(window: &slint::Window, parent: Option<&slint::Window>) {
+/// Give a modal dialog native ownership so it stays above its parent. None ends that.
+pub fn set_parent(window: &slint::Window, parent: Option<&slint::Window>) { set_owner(window, parent, true); }
+
+pub fn set_owner(window: &slint::Window, parent: Option<&slint::Window>, _modal: bool) {
     #[cfg(any(windows, target_os = "macos"))]
     {
         use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -370,8 +387,11 @@ pub fn set_parent(window: &slint::Window, parent: Option<&slint::Window>) {
             _ => {}
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (window, parent);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    window.with_winit_window(|w| {
+        if let Some(parent) = parent { parent.with_winit_window(|p| linux::set_parent(w, Some(p), _modal)); }
+        else { linux::set_parent(w, None, _modal); }
+    });
 }
 
 /// Use new settings in every window. The caller restarts the mail worker.

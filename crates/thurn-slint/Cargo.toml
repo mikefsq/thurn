@@ -32,6 +32,7 @@ anyrender_vello_cpu = "0.20"
 arboard = "3.7"
 async-channel = "2.3"
 emojis = "0.9"
+gethostname = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff.workspace = true
@@ -60,6 +61,9 @@ thurn-version.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 zbus = "5"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11rb = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

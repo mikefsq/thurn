@@ -4,6 +4,11 @@ use futures_util::{StreamExt, future::{Either, select}};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Mutex, OnceLock, atomic::{AtomicI64, Ordering}}, time::Duration};
 use zbus::{Connection, Proxy, fdo::{DBusProxy, RequestNameFlags}, zvariant::{OwnedValue, Value}};
 
+mod activation;
+pub use activation::{Activation, activate};
+mod window_parent;
+pub use window_parent::set_parent;
+
 const PATH: &str = "/dev/thurn/Mail";
 const APPLICATION: &str = "dev.thurn.Application1";
 const CALENDAR_PATH: &str = "/dev/thurn/Mail/Calendar";

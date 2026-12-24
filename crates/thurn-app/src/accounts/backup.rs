@@ -163,6 +163,13 @@ fn prepare(mut b: Bundle) -> Result<PreparedImport> {
 }
 
 impl PreparedImport {
+    /// Keep this device’s storage connections, policies and credentials untouched.
+    pub fn preserving_file_storage(mut self) -> Self {
+        self.bundle.sharing = None;
+        self.bundle.storage_keys.clear();
+        self
+    }
+
     /// Only count entries in this snapshot, excluding storage retained from a legacy restore.
     pub fn account_count(&self) -> usize {
         self.cfg.accounts.len() + self.cfg.dav.len() + self.cfg.local.len()
@@ -181,7 +188,7 @@ impl PreparedImport {
                 lines.push("Enter missing keys in File Storage unless already saved on this device.".into());
             }
         } else {
-            lines.push("This older backup leaves file storage and sharing rules unchanged.".into());
+            lines.push("File storage connections, credentials and sharing rules remain unchanged.".into());
         }
         for local in &cfg.local {
             if !local.path.is_dir() { lines.push(format!("Missing local archive: {}", local.path.display())); }

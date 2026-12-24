@@ -95,6 +95,7 @@ fn connect(gui: &Rc<Gui>, w: &Rc<Window>, ui: &MessageWindow) {
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
     let (g, weak) = (gui.weak(), Rc::downgrade(w));
     ui.window().on_winit_window_event(move |_, event| {
+        if let Some(w) = weak.upgrade() { w.frame.activation_event(event); }
         if let (WindowEvent::Focused(on), Some(g), Some(w)) = (event, g.upgrade(), weak.upgrade()) {
             if *on { w.raised(&g); w.frame.focus_gained(); } else if let Some(ui) = w.ui.upgrade() { shell::release(&ui.global::<Shell>()); }
         }

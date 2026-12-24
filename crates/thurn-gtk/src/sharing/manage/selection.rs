@@ -52,7 +52,7 @@ pub(super) fn share_controls(
     let cfg = gui.cfg();
     let senders: Vec<_> = cfg
         .mail_accounts()
-        .filter(|a| !a.mail_archived && accounts.rule(&a.name).permits(id))
+        .filter(|a| !a.mail_archived && accounts.sending(&a.name, Some(id)).is_ok_and(|s| s.is_some()))
         .map(|a| a.name.clone())
         .collect();
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);

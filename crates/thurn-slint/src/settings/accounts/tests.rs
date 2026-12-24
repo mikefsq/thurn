@@ -196,6 +196,9 @@ fn identities_are_added_edited_and_removed() -> anyhow::Result<()> {
     let a = || w.global::<area::Account>();
     let remove = || { a().invoke_remove_identity(); s.settle(); w.get_status() };
     set_tab(&s.gui, "Identities");
+    assert_eq!(a().get_open_identity(), -1);
+    assert_eq!(remove(), "open the identity to remove (click it)");
+    a().set_open_identity(0);
     assert_eq!(remove(), "an account needs at least one identity");
     a().invoke_add_identity();
     let d = s.window::<area::IdentityWindow>();
@@ -227,7 +230,9 @@ fn google_uses_an_app_password_for_mail_and_oauth_for_the_rest() -> anyhow::Resu
     let access = || GoogleAccess::of(disk(&s).account("google").unwrap());
     assert!(form().on("google.use_password") && form().enabled("auth.password") && ticked() == [false; 4]);
     assert!(!w.global::<area::Account>().get_google_ready());
+    assert!(crate::testing::ElementHandle::find_by_accessible_label(&w, "App password").next().is_some());
     check(&s, &w, "google.use_password", false);
+    assert!(crate::testing::ElementHandle::find_by_accessible_label(&w, "App password").next().is_none());
     assert!(!form().enabled("auth.password"));
     assert!(save(&s, &w).contains("Choose an app password or OAuth for mail"));
     check(&s, &w, "google.use_password", true);
@@ -237,12 +242,12 @@ fn google_uses_an_app_password_for_mail_and_oauth_for_the_rest() -> anyhow::Resu
     put(&s, &w, "auth.client_id", "client");
     assert!(save(&s, &w).contains("Enter the OAuth client secret"));
     put(&s, &w, "auth.client_secret", "client-secret");
-    assert_eq!(save(&s, &w), "Settings applied. Sign in on the Servers tab to finish.");
+    assert_eq!(save(&s, &w), "Settings applied. Sign in on the Account tab to finish.");
     assert_eq!(access(), GoogleAccess { app_password: true, calendar: true, tasks: true, ..Default::default() });
     let text = std::fs::read_to_string(&s.gui.paths.config_file)?;
     assert!(!text.contains("app-password") && !text.contains("client-secret"));
     assert!(ticked() == [false, true, false, true] && form().text("auth.client_secret").is_empty() && !dirty(&s.gui));
-    set_tab(&s.gui, "Servers");
+    set_tab(&s.gui, "Account");
     s.shot(&w, "google-both");
 
     // The mail choices exclude each other. A disabled field never replaces the saved password.
@@ -335,6 +340,33 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     assert_eq!((a().get_storage_access().as_str(), a().get_storage_users().row_count()), ("Read and write configured", 2));
     assert_eq!(a().get_storage_users().row_data(0).unwrap().detail, "Automatic · 1 MB · 2 days");
     let form = || s.gui.settings.form.borrow();
+    assert_eq!(w.global::<area::Form>().get_tabs().iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ["Account", "Shared Files", "Application Storage"]);
+    assert_eq!(w.global::<area::Form>().get_tab(), "Account");
+    s.click(&w, "Shared Files");
+    s.labelled(&w, "Stored Files…");
+    s.shot(&w, "storage-shared-files");
+    s.click(&w, "Application Storage");
+    assert!(form().get("storage.mail_settings").is_none());
+    assert!(!form().on("storage.tasks_database"));
+    check(&s, &w, "storage.tasks_database", true);
+    w.invoke_revert();
+    assert!(!form().on("storage.tasks_database"));
+    for tasks in [true, false] {
+        put(&s, &w, "storage.secret", "offline-test-key");
+        check(&s, &w, "storage.tasks_database", tasks);
+        assert_eq!(save(&s, &w), "Storage settings saved.");
+        let accounts = Accounts::load(&s.gui.paths)?;
+        assert_eq!(accounts.find(&id)?.tasks_database, tasks);
+        assert_eq!(accounts.rule("first").mode, Mode::Automatic);
+        if tasks { s.shot(&w, "storage-application"); }
+    }
+    s.click(&w, "Account");
+    assert!(form().on("storage.include_sha256"));
+    w.global::<area::Form>().invoke_set_on("storage.include_sha256".into(), false);
+    assert!(!storage::values(&form(), &id).include_sha256);
+    w.invoke_revert();
+    assert!(form().on("storage.include_sha256"));
     choose(&s, &w, "storage.provider", 1);
     assert_eq!((form().text("storage.region"), form().text("storage.endpoint")), ("us-west-004", "https://s3.us-west-004.backblazeb2.com"));
     assert_eq!(w.global::<area::Form>().invoke_hint(0, "storage.secret".into()), "Re-enter the secret key");
@@ -344,7 +376,8 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     s.settle();
     let d = s.window::<MessageDialog>();
     assert_eq!(d.get_heading(), "Change storage location?");
-    assert!(d.get_detail().contains("This clears the sharing settings for first, second."));
+    assert!(d.get_detail().contains("Accounts affected: first, second."));
+    assert!(d.get_detail().contains("This clears the previous sharing settings."));
     s.click(&d, "Cancel");
     assert_eq!(Accounts::load(&s.gui.paths)?.storage[0].bucket, "bucket");
     w.invoke_revert();
@@ -353,16 +386,17 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     s.settle();
     assert_eq!(w.get_account(), "first");
     s.shot(&w, "sharing");
-    choose(&s, &w, "share.storage", 0);
-    assert_eq!(form().index("share.mode"), 0);
-    choose(&s, &w, "share.storage", 1);
-    assert_eq!(form().index("share.mode"), 1);
-    choose(&s, &w, "share.mode", 3);
-    save(&s, &w);
+    assert!(s.gui.settings.form.borrow().get("share.storage").is_none());
+    storage::file_sharing(&s.gui, "first");
+    s.settle();
+    assert_eq!(w.global::<area::Form>().get_tab(), "Shared Files");
+    choose(&s, &w, "storage.mode", 3);
+    put(&s, &w, "storage.secret", "offline-test-key");
+    assert_eq!(save(&s, &w), "Storage settings saved.");
     let accounts = Accounts::load(&s.gui.paths)?;
-    assert_eq!((accounts.rule("first").mode, accounts.rule("second").mode), (Mode::Manual, Mode::Automatic));
+    assert_eq!((accounts.rule("first").mode, accounts.rule("second").mode), (Mode::Manual, Mode::Manual));
 
-    // A new account is chosen for the mail account that asked for it.
+    // A newly added service opens its common sharing controls.
     a().invoke_add_storage();
     let d = s.window::<area::SetupWindow>();
     assert!(!d.get_can_go_back());
@@ -371,8 +405,9 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     for (key, text) in [("name", "New"), ("bucket", "new-bucket"), ("access", "example"), ("secret", "key")] { f.invoke_set_text(format!("storage.{key}").into(), text.into()); }
     d.invoke_add();
     s.wait(|| s.gui.frames.find::<area::SetupWindow>().is_none());
-    assert_eq!(w.get_status(), "Storage added. Save to use it for this mail account.");
-    assert!(form().index("share.storage") == 2 && dirty(&s.gui));
+    assert_eq!(w.get_status(), "Storage added. Configure sharing for the selected accounts here.");
+    assert_eq!(w.global::<area::Form>().get_tab(), "Shared Files");
+    assert_eq!(form().chosen("storage.accounts"), ["*"]);
     w.invoke_revert();
 
     w.invoke_select(key.as_str().into());
@@ -707,5 +742,87 @@ fn a_running_check_can_be_stopped() -> anyhow::Result<()> {
     assert!(d.get_stop().is_empty());
     s.shot(&d, "setup-stopped");
     assert_eq!(disk(&s).accounts.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn service_account_picker_and_common_sharing_parameters() -> anyhow::Result<()> {
+    let s = Session::new(1)?;
+    let storage = thurn_mail::sharing::Settings { name: "Shared storage".into(), enabled: true,
+        bucket: "bucket".into(), access_key: "offline".into(), ..Default::default() };
+    Accounts::save(&s.gui.paths, storage.clone(), "offline")?;
+    let w = open(&s, &format!("{STORAGE_PREFIX}{}", storage.id));
+    s.click(&w, "Shared Files");
+    let f = w.global::<area::Form>();
+    assert_eq!(f.invoke_picks(0, "storage.accounts".into()).row_count(), 3);
+    assert!(f.invoke_picks(0, "storage.accounts".into()).row_data(0).unwrap().on);
+    f.invoke_pick("storage.accounts".into(), 1, true);
+    let picks = f.invoke_picks(0, "storage.accounts".into());
+    assert!(!picks.row_data(0).unwrap().on && picks.row_data(1).unwrap().on);
+    f.invoke_pick("storage.accounts".into(), 2, true);
+    assert!(!f.invoke_picks(0, "storage.accounts".into()).row_data(0).unwrap().on);
+    f.invoke_pick("storage.accounts".into(), 0, true);
+    let picks = f.invoke_picks(0, "storage.accounts".into());
+    assert!(picks.row_data(0).unwrap().on && !picks.row_data(1).unwrap().on && !picks.row_data(2).unwrap().on);
+    f.invoke_pick("storage.accounts".into(), 1, true);
+    choose(&s, &w, "storage.mode", 2);
+    choose(&s, &w, "storage.threshold", 42);
+    choose(&s, &w, "storage.days", 3);
+    put(&s, &w, "storage.secret", "offline");
+    assert_eq!(save(&s, &w), "Storage settings saved.");
+    let accounts = Accounts::load(&s.gui.paths)?;
+    let chosen = accounts.sending("first", None)?.unwrap();
+    assert_eq!((chosen.threshold_mb, chosen.days), (42, 3));
+    assert!(accounts.sending("second", None)?.is_none());
+    s.shot(&w, "storage-common-sharing");
+    s.click(&w, "Available to");
+    s.shot(&w, "storage-account-picker");
+    Ok(())
+}
+
+#[test]
+fn storage_backup_keeps_local_export_when_upload_fails_and_reviews_preserving_storage() -> anyhow::Result<()> {
+    let s = Session::new(1)?;
+    let storage = thurn_mail::sharing::Settings { name: "Backups".into(), enabled: true,
+        bucket: "offline".into(), access_key: "fixture".into(), ..Default::default() };
+    Accounts::save(&s.gui.paths, storage.clone(), "fixture")?;
+    let w = open(&s, &format!("{STORAGE_PREFIX}{}", storage.id));
+    set_tab(&s.gui, "Application Storage");
+    let file = s.dir.path().join("manual-settings.backup");
+    crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file.clone()]));
+    s.click(&w, "Send Backup…");
+    let name = s.window::<area::BackupWindow>();
+    name.set_name("../invalid".into());
+    name.invoke_action("send".into());
+    assert!(!name.get_error().is_empty());
+    name.set_name("test-setup".into());
+    name.invoke_action("send".into());
+    let d = s.window::<area::PassphraseWindow>();
+    // Test secrets are thread-local, so the transfer worker has no storage key.
+    d.invoke_accepted("fixture-passphrase".into(), "fixture-passphrase".into(), false);
+    s.wait(|| !w.get_busy() && w.get_status_error());
+    assert!(w.get_status().contains("Local backup saved") && w.get_status().contains("Upload failed"));
+    assert!(file.is_file());
+    assert!(!std::fs::read_to_string(&file).unwrap_or_default().contains("[[account]]"));
+    crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file]));
+    s.click(&w, "Load Backup…");
+    s.window::<area::PassphraseWindow>().invoke_accepted("fixture-passphrase".into(), "".into(), false);
+    let d = s.window::<MessageDialog>();
+    assert!(d.get_detail().contains("File storage connections, credentials and sharing rules remain unchanged."));
+    s.click(&d, "Cancel");
+    assert_eq!(Accounts::load(&s.gui.paths)?.find(&storage.id)?.bucket, "offline");
+    Ok(())
+}
+
+#[test]
+fn google_clear_local_data_requires_confirmation_and_keeps_account_when_cancelled() -> anyhow::Result<()> {
+    let s = Session::seeded(KINDS, |_, _| Ok(()))?;
+    let w = open(&s, "google");
+    s.click(&w, "Sign Out and Delete Local Data…");
+    let d = s.window::<MessageDialog>();
+    assert!(d.get_detail().contains("configured but will be disabled"));
+    assert!(d.get_detail().contains("Google data, other accounts, shared files and local archives are unchanged"));
+    s.click(&d, "Cancel");
+    assert!(disk(&s).account("google")?.enabled);
     Ok(())
 }

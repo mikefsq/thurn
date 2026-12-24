@@ -291,6 +291,37 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
         .parse(&built.message)
         .unwrap();
     let text = msg.body_text(0).unwrap();
+    let original_url = text.lines().find(|line| line.contains("X-Amz-Signature=")).unwrap();
+    let uploads = bucket.lock().unwrap().uploads;
+    s.include_sha256 = false;
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    assert!(!Accounts::load(&paths)?.find(&s.id)?.include_sha256);
+    for inline in [true, false] {
+        let mut draft = reopened.clone();
+        if !inline {
+            draft.shared[0].info.inline = false;
+            draft.body = draft.body.replace(&block, "");
+            draft.html = draft.html.map(|html| html.replace(&format!("<div>{}</div>", escape(&block)), ""));
+        }
+        let without = build(&paths, &draft).await?;
+        for raw in [&without.message, &without.sent_copy] {
+            let msg = mail_parser::MessageParser::default().parse(raw).unwrap();
+            let plain = msg.body_text(0).unwrap();
+            assert!(plain.lines().any(|line| line == original_url));
+            // Without an advertised digest, this is an ordinary download link;
+            // never expose an unchecked download as a verified shared file.
+            assert!(links(&plain, &paths, false).is_empty());
+            for body in [plain, msg.body_html(0).unwrap()] {
+                assert!(!body.contains("SHA-256:") && !body.contains(&sha_hex(BYTES)));
+                assert!(body.contains("Shared file:") && body.contains("Download until"));
+                assert!(body.contains("X-Amz-Signature="));
+                assert!(!body.contains("Link added on send") && !body.contains("<small"));
+            }
+        }
+    }
+    assert_eq!(bucket.lock().unwrap().uploads, uploads);
+    s.include_sha256 = true;
+    Accounts::save(&paths, s.clone(), "synthetic")?;
     let mut incoming = links(&text, &paths, false);
     assert_eq!(incoming.len(), 1);
     let dest = paths.data_dir.join("download");
@@ -788,5 +819,129 @@ fn inherited_descriptor_does_not_extend_sharing_lock() -> Result<()> {
     assert!(Accounts::lock(&paths).is_err());
     drop(lock);
     Accounts::lock(&paths)?;
+    Ok(())
+}
+
+#[test]
+fn checksum_display_defaults_on_for_existing_storage() -> Result<()> {
+    let old: Settings = serde_json::from_str(r#"{"read_only":false}"#)?;
+    assert!(old.include_sha256);
+    let without = Settings { include_sha256: false, ..old };
+    let saved: Settings = serde_json::from_str(&serde_json::to_string(&without)?)?;
+    assert!(!saved.include_sha256);
+    Ok(())
+}
+
+#[test]
+fn application_storage_preferences_default_off_and_round_trip() -> Result<()> {
+    let old: Settings = serde_json::from_str(r#"{"enabled":true}"#)?;
+    assert!(!old.tasks_database);
+    let chosen = Settings { tasks_database: true, ..old };
+    let saved: Settings = serde_json::from_str(&serde_json::to_string(&chosen)?)?;
+    assert!(saved.tasks_database);
+    Ok(())
+}
+
+#[test]
+fn service_policy_applies_to_all_or_selected_accounts_and_overrides_are_scoped() -> Result<()> {
+    let (_dir, paths, _, mut s, _) = fixture()?;
+    s.sharing = Some(StoragePolicy { mode: Mode::Automatic, ..Default::default() });
+    s.threshold_mb = 42;
+    s.days = 3;
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    let a = Accounts::load(&paths)?;
+    for mail in ["a", "new-account-added-later"] {
+        let selected = a.sending(mail, None)?.unwrap();
+        assert_eq!((selected.threshold_mb, selected.days), (42, 3));
+        assert_eq!(a.rule(mail).mode, Mode::Automatic);
+    }
+    s.sharing.as_mut().unwrap().all_accounts = false;
+    s.sharing.as_mut().unwrap().accounts = vec![crate::config::account_id("a").to_string()];
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    let mut second = Settings { name: "Other".into(), bucket: "other".into(),
+        sharing: Some(StoragePolicy { mode: Mode::Manual, all_accounts: false,
+            accounts: vec![crate::config::account_id("b").to_string()] }), ..s.clone() };
+    second.id = uuid::Uuid::new_v4().to_string();
+    Accounts::save(&paths, second.clone(), "synthetic")?;
+    let a = Accounts::load(&paths)?;
+    assert_eq!(a.sending("a", None)?.unwrap().id, s.id);
+    assert_eq!(a.sending("b", None)?.unwrap().id, second.id);
+    assert!(a.sending("a", Some(&second.id)).is_err());
+    assert!(a.sending("b", Some(&s.id)).is_err());
+    assert!(a.sending("unselected", None)?.is_none());
+    second.sharing.as_mut().unwrap().all_accounts = true;
+    Accounts::save(&paths, second.clone(), "synthetic")?;
+    let a = Accounts::load(&paths)?;
+    assert!(a.rule("a").allow_switch);
+    assert_eq!(a.sending("a", Some(&second.id))?.unwrap().id, second.id);
+    second.read_only = true;
+    Accounts::save(&paths, second.clone(), "synthetic")?;
+    assert!(Accounts::load(&paths)?.sending("a", Some(&second.id)).is_err());
+    s.sharing.as_mut().unwrap().accounts.clear();
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    assert!(Accounts::load(&paths)?.sending("a", None)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_backups_are_private_bounded_and_preserve_local_files_on_failure() -> Result<()> {
+    let (_dir, paths, _, mut s, _) = fixture()?;
+    s.prefix = "work".into();
+    let mut storage = Storage { s, remote: Fake::default() };
+    let input = paths.data_dir.join("sent.backup");
+    let output = paths.data_dir.join("fetched.backup");
+    fs::write(&input, b"encrypted-backup")?;
+    storage.send_settings_backup(&input, "test_20261224T120000000000000Z.backup").await?;
+    let key = "work/thurn/application/test_20261224T120000000000000Z.backup";
+    assert_eq!(storage.remote.read(key)?.1, b"encrypted-backup");
+    assert_eq!(storage.remote.data.lock().unwrap().len(), 1);
+    storage.s.read_only = true;
+    assert!(storage.send_settings_backup(&input, "test_20261224T120000000000000Z.backup").await.is_err());
+    storage.fetch_settings_backup(&output, "test_20261224T120000000000000Z.backup").await?;
+    assert_eq!(fs::read(&output)?, b"encrypted-backup");
+    storage.remote.fail = "get";
+    assert!(storage.fetch_settings_backup(&output, "test_20261224T120000000000000Z.backup").await.is_err());
+    assert_eq!(fs::read(&output)?, b"encrypted-backup");
+    storage.remote.fail = "";
+    storage.remote.store(key, Fields::new(), vec![0; 16 * 1024 * 1024 + 1]);
+    assert!(storage.fetch_settings_backup(&output, "test_20261224T120000000000000Z.backup").await.is_err());
+    assert_eq!(fs::read(&output)?, b"encrypted-backup");
+    storage.remote.store(key, Fields::new(), b"manual".to_vec());
+    storage.fetch_settings_backup(&output, "test_20261224T120000000000000Z.backup").await?;
+    assert_eq!(fs::read(&output)?, b"manual");
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_settings_backups_coexist_list_and_delete_only_the_selected_backup() -> Result<()> {
+    let (_dir, paths, _, s, _) = fixture()?;
+    let mut storage = Storage { s, remote: Fake::default() };
+    let input = paths.data_dir.join("local.backup");
+    fs::write(&input, b"encrypted")?;
+    let first = settings_backup_filename("home-pc", "2026-12-24T12:00:00Z".parse()?)?;
+    let second = settings_backup_filename("work", "2026-12-24T13:00:00Z".parse()?)?;
+    assert_eq!(first, "home-pc_20261224T120000000000000Z.backup");
+    storage.send_settings_backup(&input, &first).await?;
+    storage.send_settings_backup(&input, &second).await?;
+    assert!(storage.send_settings_backup(&input, &first).await.is_err());
+    storage.remote.store("thurn/application/settings.backup", Fields::new(), b"legacy".to_vec());
+    storage.remote.store("thurn/files/keep.backup", Fields::new(), b"shared".to_vec());
+    storage.remote.store("thurn/application/subdir/ignore.backup", Fields::new(), vec![]);
+    assert_eq!(storage.list_settings_backups().await?, vec![second.clone(), first.clone(), "settings.backup".into()]);
+    storage.delete_settings_backup(&first).await?;
+    assert_eq!(storage.list_settings_backups().await?, vec![second.clone(), "settings.backup".into()]);
+    assert!(storage.remote.read("thurn/files/keep.backup").is_ok());
+    let output = paths.data_dir.join("fetched.backup");
+    storage.fetch_settings_backup(&output, "settings.backup").await?;
+    assert_eq!(fs::read(&output)?, b"legacy");
+    storage.s.read_only = true;
+    assert!(storage.delete_settings_backup(&second).await.is_err());
+    storage.s.read_only = false;
+    for invalid in ["../settings.backup", "subdir/a.backup", "/a.backup", "wrong.txt"] {
+        assert!(storage.fetch_settings_backup(&output, invalid).await.is_err());
+        assert!(storage.delete_settings_backup(invalid).await.is_err());
+    }
+    assert!(settings_backup_filename("../outside", jiff::Timestamp::now()).is_err());
+    assert!(settings_backup_filename("", jiff::Timestamp::now()).is_err());
     Ok(())
 }

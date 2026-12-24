@@ -1,4 +1,4 @@
-import { Theme, Icons, Label, DimLabel, ToolButton, CmdButton, Line, Banner, Tone } from "../../common/widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel, ToolButton, CmdButton, Line, Banner, Tone } from "../../common/widgets.slint";
 import { Button, LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
 import { Reader } from "state.slint";
 import { SelectLine, Fold, Card } from "parts.slint";
@@ -31,8 +31,9 @@ export component Header inherits VerticalLayout {
             horizontal-stretch: 1;
             HorizontalLayout {
                 spacing: 8px;
+                if Reader.vip: Icon { source: Icons.non-starred; tint: #d89a16; accessible-role: image; accessible-label: "VIP sender"; }
                 SelectLine {
-                    text: (Reader.vip ? "☆ " : "") + Reader.sender;
+                    text: Reader.sender;
                     tip: Reader.sender;
                     name: "Sender";
                     ink: Reader.vip ? #d89a16 : Theme.foreground;

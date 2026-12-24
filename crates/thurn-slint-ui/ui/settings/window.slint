@@ -1,6 +1,6 @@
 import { Button, ListView } from "std-widgets.slint";
 import { ListKeys, PickRow, TipButton } from "widgets.slint";
-import { DimLabel, Icon, Icons, Label, Theme, Title } from "../common/widgets.slint";
+import { DimLabel, Frame, Icon, Icons, Label, Theme, Title } from "../common/widgets.slint";
 
 export enum RowIcon { none, dot, contacts, calendar }
 
@@ -137,5 +137,9 @@ export component SettingsFooter inherits HorizontalLayout {
     if root.save-visible: VerticalLayout {
         alignment: center;
         Button { text: "Save"; primary: true; enabled: !root.removal-pending; clicked => { root.save(); } }
+    }
+    VerticalLayout {
+        alignment: center;
+        Button { text: "Close"; clicked => { Frame.close(); } }
     }
 }

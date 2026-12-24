@@ -253,7 +253,7 @@ impl Compose {
         let found = self.gui.upgrade().and_then(|g| Accounts::load(&g.paths).ok())
             .and_then(|a| Some((self.storage(&a).ok().flatten()?, a)));
         let choices: Vec<&Settings> = match &found {
-            Some((_, a)) if a.rule(&self.account()).allow_switch => a.storage.iter().filter(|s| !s.read_only).collect(),
+            Some((_, a)) if a.rule(&self.account()).allow_switch => a.storage.iter().filter(|s| a.sending(&self.account(), Some(&s.id)).is_ok_and(|s| s.is_some())).collect(),
             _ => vec![],
         };
         self.ui.set_storage(found.as_ref().map_or("", |(s, _)| &s.name).into());

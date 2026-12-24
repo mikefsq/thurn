@@ -570,14 +570,10 @@ impl Setup {
 
     fn stored(&self, gui: &Gui, id: &str) {
         self.close();
-        let writable = thurn_mail::sharing::Accounts::load(&gui.paths).is_ok_and(|a| a.find(id).is_ok_and(|b| !b.read_only));
-        let mail = self.mail.as_deref().filter(|_| writable);
-        let key = mail.map_or_else(|| format!("{}{id}", storage::PREFIX), str::to_owned);
+        let key = format!("{}{id}", storage::PREFIX);
         if frame(gui).is_none() { super::super::show(gui, &key); }
         fill_list(gui, Some(&key));
-        if mail.is_none() { return say(gui, "Select this storage account under File Sharing for each mail account.", false); }
         storage::focus_sharing(gui);
-        storage::select(gui, id);
-        say(gui, "Storage added. Save to use it for this mail account.", false);
+        say(gui, "Storage added. Configure sharing for the selected accounts here.", false);
     }
 }

@@ -1,60 +1,482 @@
+import { Theme } from "theme.slint";
+
 export global Icons {
-    out property <image> alarm: @image-url("../icons/alarm.svg");
-    out property <image> avatar-default: @image-url("../icons/avatar-default.svg");
-    out property <image> bookmark-new: @image-url("../icons/bookmark-new.svg");
-    out property <image> changes-prevent: @image-url("../icons/changes-prevent.svg");
-    out property <image> checkbox-checked: @image-url("../icons/checkbox-checked.svg");
-    out property <image> dialog-warning: @image-url("../icons/dialog-warning.svg");
-    out property <image> document-edit: @image-url("../icons/document-edit.svg");
-    out property <image> document-new: @image-url("../icons/document-new.svg");
-    out property <image> document-open-recent: @image-url("../icons/document-open-recent.svg");
-    out property <image> document-open: @image-url("../icons/document-open.svg");
-    out property <image> document-properties: @image-url("../icons/document-properties.svg");
-    out property <image> document-save-as: @image-url("../icons/document-save-as.svg");
-    out property <image> edit-clear: @image-url("../icons/edit-clear.svg");
-    out property <image> edit-delete: @image-url("../icons/edit-delete.svg");
-    out property <image> folder-documents: @image-url("../icons/folder-documents.svg");
-    out property <image> folder-download: @image-url("../icons/folder-download.svg");
-    out property <image> folder-remote: @image-url("../icons/folder-remote.svg");
-    out property <image> folder-saved-search: @image-url("../icons/folder-saved-search.svg");
-    out property <image> folder: @image-url("../icons/folder.svg");
-    out property <image> go-down: @image-url("../icons/go-down.svg");
-    out property <image> go-next: @image-url("../icons/go-next.svg");
-    out property <image> go-previous: @image-url("../icons/go-previous.svg");
-    out property <image> go-up: @image-url("../icons/go-up.svg");
-    out property <image> list-add: @image-url("../icons/list-add.svg");
-    out property <image> list-remove: @image-url("../icons/list-remove.svg");
-    out property <image> mail-attachment: @image-url("../icons/mail-attachment.svg");
-    out property <image> mail-forward: @image-url("../icons/mail-forward.svg");
-    out property <image> mail-mark-junk: @image-url("../icons/mail-mark-junk.svg");
-    out property <image> mail-message-new: @image-url("../icons/mail-message-new.svg");
-    out property <image> mail-read: @image-url("../icons/mail-read.svg");
-    out property <image> mail-reply-all: @image-url("../icons/mail-reply-all.svg");
-    out property <image> mail-reply-sender: @image-url("../icons/mail-reply-sender.svg");
-    out property <image> mail-send-receive: @image-url("../icons/mail-send-receive.svg");
-    out property <image> mail-send: @image-url("../icons/mail-send.svg");
-    out property <image> mail-unread: @image-url("../icons/mail-unread.svg");
-    out property <image> media-playback-start: @image-url("../icons/media-playback-start.svg");
-    out property <image> media-playlist-repeat: @image-url("../icons/media-playlist-repeat.svg");
-    out property <image> non-starred: @image-url("../icons/non-starred.svg");
-    out property <image> object-select: @image-url("../icons/object-select.svg");
-    out property <image> pan-down: @image-url("../icons/pan-down.svg");
-    out property <image> pan-end: @image-url("../icons/pan-end.svg");
-    out property <image> sidebar-show: @image-url("../icons/sidebar-show.svg");
-    out property <image> starred: @image-url("../icons/starred.svg");
-    out property <image> system-search: @image-url("../icons/system-search.svg");
-    out property <image> system-users: @image-url("../icons/system-users.svg");
+    /// Only genuine multicolor assets bypass tinting; regular fallbacks follow the theme.
+    public pure function is-color(icon: image) -> bool {
+        return Theme.icon-set == 7 && (icon == alarm || icon == avatar-default || icon == bookmark-new || icon == changes-prevent || icon == dialog-warning || icon == document-edit || icon == document-new || icon == document-open-recent || icon == folder-remote || icon == mail-send || icon == mail-send-receive || icon == mail-unread || icon == starred || icon == system-users || icon == x-office-address-book || icon == x-office-calendar);
+    }
+
+    out property <image> swap:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/swap.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/swap.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/swap.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/swap.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/swap.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/swap.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/swap.svg") : @image-url("../icons/swap.svg");
+    out property <image> flag:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/flag.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/flag.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/flag.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/flag.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/flag.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/flag.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/flag.svg") : @image-url("../mail/list/flag.svg");
+    out property <image> alarm:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/alarm.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/alarm.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/alarm.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/alarm.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/alarm.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/alarm.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/alarm.svg") : @image-url("../icons/alarm.svg");
+    out property <image> avatar-default:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/avatar-default.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/avatar-default.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/avatar-default.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/avatar-default.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/avatar-default.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/avatar-default.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/avatar-default.svg") : @image-url("../icons/avatar-default.svg");
+    out property <image> bookmark-new:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/bookmark-new.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/bookmark-new.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/bookmark-new.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/bookmark-new.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/bookmark-new.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/bookmark-new.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/bookmark-new.svg") : @image-url("../icons/bookmark-new.svg");
+    out property <image> changes-prevent:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/changes-prevent.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/changes-prevent.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/changes-prevent.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/changes-prevent.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/changes-prevent.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/changes-prevent.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/changes-prevent.svg") : @image-url("../icons/changes-prevent.svg");
+    out property <image> checkbox-checked:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/checkbox-checked.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/checkbox-checked.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/checkbox-checked.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/checkbox-checked.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/checkbox-checked.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/checkbox-checked.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/checkbox-checked.svg") : @image-url("../icons/checkbox-checked.svg");
+    out property <image> dialog-warning:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/dialog-warning.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/dialog-warning.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/dialog-warning.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/dialog-warning.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/dialog-warning.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/dialog-warning.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/dialog-warning.svg") : @image-url("../icons/dialog-warning.svg");
+    out property <image> document-edit:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/document-edit.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/document-edit.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/document-edit.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/document-edit.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/document-edit.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/document-edit.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/document-edit.svg") : @image-url("../icons/document-edit.svg");
+    out property <image> document-new:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/document-new.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/document-new.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/document-new.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/document-new.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/document-new.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/document-new.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/document-new.svg") : @image-url("../icons/document-new.svg");
+    out property <image> document-open-recent:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/document-open-recent.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/document-open-recent.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/document-open-recent.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/document-open-recent.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/document-open-recent.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/document-open-recent.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/document-open-recent.svg") : @image-url("../icons/document-open-recent.svg");
+    out property <image> document-open:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/document-open.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/document-open.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/document-open.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/document-open.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/document-open.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/document-open.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/document-open.svg") : @image-url("../icons/document-open.svg");
+    out property <image> document-properties:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/document-properties.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/document-properties.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/document-properties.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/document-properties.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/document-properties.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/document-properties.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/document-properties.svg") : @image-url("../icons/document-properties.svg");
+    out property <image> document-save-as:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/document-save-as.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/document-save-as.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/document-save-as.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/document-save-as.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/document-save-as.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/document-save-as.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/document-save-as.svg") : @image-url("../icons/document-save-as.svg");
+    out property <image> edit-clear:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/edit-clear.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/edit-clear.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/edit-clear.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/edit-clear.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/edit-clear.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/edit-clear.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/edit-clear.svg") : @image-url("../icons/edit-clear.svg");
+    out property <image> edit-delete:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/edit-delete.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/edit-delete.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/edit-delete.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/edit-delete.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/edit-delete.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/edit-delete.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/edit-delete.svg") : @image-url("../icons/edit-delete.svg");
+    out property <image> folder-documents:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/folder-documents.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/folder-documents.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/folder-documents.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/folder-documents.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/folder-documents.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/folder-documents.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/folder-documents.svg") : @image-url("../icons/folder-documents.svg");
+    out property <image> folder-download:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/folder-download.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/folder-download.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/folder-download.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/folder-download.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/folder-download.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/folder-download.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/folder-download.svg") : @image-url("../icons/folder-download.svg");
+    out property <image> folder-remote:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/folder-remote.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/folder-remote.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/folder-remote.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/folder-remote.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/folder-remote.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/folder-remote.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/folder-remote.svg") : @image-url("../icons/folder-remote.svg");
+    out property <image> folder-saved-search:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/folder-saved-search.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/folder-saved-search.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/folder-saved-search.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/folder-saved-search.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/folder-saved-search.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/folder-saved-search.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/folder-saved-search.svg") : @image-url("../icons/folder-saved-search.svg");
+    out property <image> folder:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/folder.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/folder.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/folder.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/folder.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/folder.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/folder.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/folder.svg") : @image-url("../icons/folder.svg");
+    out property <image> go-down:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/go-down.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/go-down.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/go-down.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/go-down.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/go-down.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/go-down.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/go-down.svg") : @image-url("../icons/go-down.svg");
+    out property <image> go-next:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/go-next.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/go-next.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/go-next.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/go-next.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/go-next.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/go-next.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/go-next.svg") : @image-url("../icons/go-next.svg");
+    out property <image> go-previous:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/go-previous.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/go-previous.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/go-previous.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/go-previous.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/go-previous.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/go-previous.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/go-previous.svg") : @image-url("../icons/go-previous.svg");
+    out property <image> go-up:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/go-up.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/go-up.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/go-up.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/go-up.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/go-up.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/go-up.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/go-up.svg") : @image-url("../icons/go-up.svg");
+    out property <image> list-add:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/list-add.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/list-add.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/list-add.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/list-add.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/list-add.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/list-add.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/list-add.svg") : @image-url("../icons/list-add.svg");
+    out property <image> list-remove:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/list-remove.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/list-remove.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/list-remove.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/list-remove.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/list-remove.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/list-remove.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/list-remove.svg") : @image-url("../icons/list-remove.svg");
+    out property <image> mail-attachment:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-attachment.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-attachment.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-attachment.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-attachment.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-attachment.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-attachment.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-attachment.svg") : @image-url("../icons/mail-attachment.svg");
+    out property <image> mail-forward:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-forward.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-forward.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-forward.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-forward.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-forward.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-forward.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-forward.svg") : @image-url("../icons/mail-forward.svg");
+    out property <image> mail-mark-junk:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-mark-junk.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-mark-junk.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-mark-junk.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-mark-junk.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-mark-junk.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-mark-junk.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-mark-junk.svg") : @image-url("../icons/mail-mark-junk.svg");
+    out property <image> mail-message-new:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-message-new.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-message-new.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-message-new.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-message-new.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-message-new.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-message-new.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-message-new.svg") : @image-url("../icons/mail-message-new.svg");
+    out property <image> mail-read:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-read.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-read.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-read.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-read.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-read.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-read.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-read.svg") : @image-url("../icons/mail-read.svg");
+    out property <image> mail-reply-all:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-reply-all.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-reply-all.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-reply-all.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-reply-all.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-reply-all.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-reply-all.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-reply-all.svg") : @image-url("../icons/mail-reply-all.svg");
+    out property <image> mail-reply-sender:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-reply-sender.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-reply-sender.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-reply-sender.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-reply-sender.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-reply-sender.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-reply-sender.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-reply-sender.svg") : @image-url("../icons/mail-reply-sender.svg");
+    out property <image> mail-send-receive:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-send-receive.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-send-receive.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-send-receive.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-send-receive.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-send-receive.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-send-receive.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-send-receive.svg") : @image-url("../icons/mail-send-receive.svg");
+    out property <image> mail-send:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-send.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-send.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-send.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-send.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-send.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-send.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-send.svg") : @image-url("../icons/mail-send.svg");
+    out property <image> mail-unread:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/mail-unread.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/mail-unread.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/mail-unread.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/mail-unread.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/mail-unread.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/mail-unread.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/mail-unread.svg") : @image-url("../icons/mail-unread.svg");
+    out property <image> media-playback-start:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/media-playback-start.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/media-playback-start.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/media-playback-start.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/media-playback-start.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/media-playback-start.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/media-playback-start.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/media-playback-start.svg") : @image-url("../icons/media-playback-start.svg");
+    out property <image> media-playlist-repeat:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/media-playlist-repeat.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/media-playlist-repeat.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/media-playlist-repeat.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/media-playlist-repeat.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/media-playlist-repeat.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/media-playlist-repeat.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/media-playlist-repeat.svg") : @image-url("../icons/media-playlist-repeat.svg");
+    out property <image> non-starred:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/non-starred.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/non-starred.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/non-starred.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/non-starred.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/non-starred.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/non-starred.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/non-starred.svg") : @image-url("../icons/non-starred.svg");
+    out property <image> object-select:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/object-select.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/object-select.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/object-select.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/object-select.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/object-select.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/object-select.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/object-select.svg") : @image-url("../icons/object-select.svg");
+    out property <image> pan-down:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/pan-down.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/pan-down.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/pan-down.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/pan-down.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/pan-down.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/pan-down.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/pan-down.svg") : @image-url("../icons/pan-down.svg");
+    out property <image> pan-end:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/pan-end.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/pan-end.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/pan-end.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/pan-end.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/pan-end.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/pan-end.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/pan-end.svg") : @image-url("../icons/pan-end.svg");
+    out property <image> sidebar-show:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/sidebar-show.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/sidebar-show.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/sidebar-show.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/sidebar-show.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/sidebar-show.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/sidebar-show.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/sidebar-show.svg") : @image-url("../icons/sidebar-show.svg");
+    out property <image> starred:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/starred.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/starred.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/starred.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/starred.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/starred.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/starred.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/starred.svg") : @image-url("../icons/starred.svg");
+    out property <image> system-search:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/system-search.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/system-search.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/system-search.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/system-search.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/system-search.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/system-search.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/system-search.svg") : @image-url("../icons/system-search.svg");
+    out property <image> system-users:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/system-users.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/system-users.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/system-users.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/system-users.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/system-users.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/system-users.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/system-users.svg") : @image-url("../icons/system-users.svg");
     out property <image> thurn: @image-url("../icons/thurn.svg");
-    out property <image> user-trash: @image-url("../icons/user-trash.svg");
-    out property <image> view-conceal: @image-url("../icons/view-conceal.svg");
-    out property <image> view-list: @image-url("../icons/view-list.svg");
-    out property <image> view-more: @image-url("../icons/view-more.svg");
-    out property <image> view-refresh: @image-url("../icons/view-refresh.svg");
-    out property <image> view-reveal: @image-url("../icons/view-reveal.svg");
-    out property <image> weather-clear: @image-url("../icons/weather-clear.svg");
-    out property <image> weather-clear-night: @image-url("../icons/weather-clear-night.svg");
-    out property <image> window-close: @image-url("../icons/window-close.svg");
-    out property <image> window-new: @image-url("../icons/window-new.svg");
-    out property <image> x-office-address-book: @image-url("../icons/x-office-address-book.svg");
-    out property <image> x-office-calendar: @image-url("../icons/x-office-calendar.svg");
+    out property <image> user-trash:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/user-trash.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/user-trash.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/user-trash.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/user-trash.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/user-trash.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/user-trash.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/user-trash.svg") : @image-url("../icons/user-trash.svg");
+    out property <image> view-conceal:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/view-conceal.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/view-conceal.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/view-conceal.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/view-conceal.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/view-conceal.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/view-conceal.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/view-conceal.svg") : @image-url("../icons/view-conceal.svg");
+    out property <image> view-list:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/view-list.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/view-list.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/view-list.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/view-list.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/view-list.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/view-list.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/view-list.svg") : @image-url("../icons/view-list.svg");
+    out property <image> view-more:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/view-more.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/view-more.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/view-more.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/view-more.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/view-more.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/view-more.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/view-more.svg") : @image-url("../icons/view-more.svg");
+    out property <image> view-refresh:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/view-refresh.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/view-refresh.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/view-refresh.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/view-refresh.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/view-refresh.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/view-refresh.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/view-refresh.svg") : @image-url("../icons/view-refresh.svg");
+    out property <image> view-reveal:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/view-reveal.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/view-reveal.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/view-reveal.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/view-reveal.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/view-reveal.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/view-reveal.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/view-reveal.svg") : @image-url("../icons/view-reveal.svg");
+    out property <image> weather-clear:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/weather-clear.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/weather-clear.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/weather-clear.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/weather-clear.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/weather-clear.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/weather-clear.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/weather-clear.svg") : @image-url("../icons/weather-clear.svg");
+    out property <image> weather-clear-night:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/weather-clear-night.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/weather-clear-night.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/weather-clear-night.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/weather-clear-night.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/weather-clear-night.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/weather-clear-night.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/weather-clear-night.svg") : @image-url("../icons/weather-clear-night.svg");
+    out property <image> window-close:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/window-close.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/window-close.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/window-close.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/window-close.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/window-close.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/window-close.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/window-close.svg") : @image-url("../icons/window-close.svg");
+    out property <image> window-new:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/window-new.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/window-new.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/window-new.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/window-new.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/window-new.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/window-new.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/window-new.svg") : @image-url("../icons/window-new.svg");
+    out property <image> x-office-address-book:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/x-office-address-book.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/x-office-address-book.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/x-office-address-book.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/x-office-address-book.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/x-office-address-book.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/x-office-address-book.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/x-office-address-book.svg") : @image-url("../icons/x-office-address-book.svg");
+    out property <image> x-office-calendar:
+        Theme.icon-set == 6 ? @image-url("../icons/phosphor-duotone/x-office-calendar.svg") :
+        Theme.icon-set == 7 ? @image-url("../icons/fluent-color/x-office-calendar.svg") :
+        Theme.icon-set == 2 ? @image-url("../icons/phosphor/x-office-calendar.svg") :
+        Theme.icon-set == 3 ? @image-url("../icons/lucide/x-office-calendar.svg") :
+        Theme.icon-set == 4 ? @image-url("../icons/tabler/x-office-calendar.svg") :
+        Theme.icon-set == 5 ? @image-url("../icons/fluent/x-office-calendar.svg") :
+        Theme.breeze-icons ? @image-url("../icons/breeze/x-office-calendar.svg") : @image-url("../icons/x-office-calendar.svg");
 }

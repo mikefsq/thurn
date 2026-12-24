@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, RadioGroup } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, RadioGroup } from "std-widgets.slint";
 import { AppWindow, ButtonRow, DimLabel, Frame, Label, PeekButton, Theme, Title } from "../common/widgets.slint";
 import { SelectText } from "widgets.slint";
 import { Check, Choice, ChoiceRow, DirRow, Form, HelpRow, Page, PickRow, Row, SecretRow, TextField, TextRow } from "form.slint";
@@ -484,6 +484,34 @@ export component PassphraseWindow inherits AppWindow {
         ButtonRow {
             Button { text: "Cancel"; clicked => { Frame.close(); } }
             Button { text: root.exporting ? "Export" : "Review Backup"; primary: true; clicked => { root.submit(); } }
+        }
+    }
+}
+
+/// Name a new backup, or select a stored backup to fetch or delete.
+export component BackupWindow inherits AppWindow {
+    in property <bool> sending;
+    in property <bool> read-only;
+    in property <[string]> backups;
+    in-out property <int> selected: 0;
+    in-out property <string> name;
+    in property <string> error;
+    callback action(kind: string);
+    title: root.sending ? "Send Settings Backup" : "Settings Backups";
+    preferred-width: 620px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        if root.sending: Label { text: "Backup name (defaults to this computer’s hostname)"; }
+        if root.sending: LineEdit { text <=> root.name; accessible-label: "Backup name"; }
+        if root.sending: DimLabel { text: "A UTC timestamp is added: <name>_<timestamp>.backup"; wrap: word-wrap; }
+        if !root.sending: ComboBox { model: root.backups; current-index <=> root.selected; enabled: root.backups.length > 0; accessible-label: "Stored backup"; }
+        if !root.sending && root.backups.length == 0: Label { text: "No settings backups found."; }
+        if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            if !root.sending: Button { text: "Delete…"; enabled: !root.read-only && root.backups.length > 0; clicked => { root.action("delete"); } }
+            Button { text: root.sending ? "Continue…" : "Fetch…"; primary: true; enabled: root.sending || root.backups.length > 0; clicked => { root.action(root.sending ? "send" : "fetch"); } }
         }
     }
 }

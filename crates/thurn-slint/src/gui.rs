@@ -1,7 +1,7 @@
 //! State of the desktop front end. Mail state lives in App.
 use crate::{commands::Commands, windows::Frames};
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::{Rc, Weak}, time::Instant};
-use thurn_app::{App, ui_state::{MAX_PT, MIN_PT, Pane, UiState}};
+use thurn_app::{App, ui_state::{Pane, UiState}};
 
 pub struct Gui {
     weak: Weak<Gui>,
@@ -29,16 +29,9 @@ pub struct Gui {
     pub settings: crate::settings::State,
 }
 
-/// Before its first save, start with the look of the GTK app.
+/// Load this front end’s layout, with defaults for a new empty profile.
 fn first_state(app: &App, path: &std::path::Path) -> UiState {
-    let old = app.paths.data_dir.join("gui-state");
-    let path = if path.exists() { path } else { &old };
     let mut state = UiState::load(path);
-    if state.interface_points.is_none() {
-        // The older setting was a percentage of the 12 pt default.
-        state.interface_points = state.legacy_text_percent.filter(|p| cfg!(target_os = "macos") && (80..=200).contains(p))
-            .map(|percent| ((12 * percent + 50) / 100).clamp(MIN_PT, MAX_PT));
-    }
     if !path.exists() && app.cfg().accounts.is_empty() && app.cfg().dav.is_empty() && crate::system::screen_width() >= 1280 {
         state.layout.pane = Pane::Right;
         state.layout.multiline = true;

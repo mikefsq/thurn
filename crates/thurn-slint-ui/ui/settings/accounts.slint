@@ -4,7 +4,7 @@ import { ColorButton, Colors, TipButton } from "widgets.slint";
 import { Check, CheckRow, Choice, ChoiceRow, DirRow, Form, HelpRow, InfoRow, Page, PickRow, Row, SecretRow, Section, Tabs, TextField, TextRow } from "form.slint";
 import { Account, AccountPageKind, AccountType, OAuthProvider, ServiceKind, SignInKind } from "account-data.slint";
 import { GooglePrivacy, Link, Registration } from "registration.slint";
-import { SharingSection, StoragePage } from "storage.slint";
+import { StoragePage, SharedFilesPage, ApplicationStoragePage } from "storage.slint";
 import { IdentitiesPage } from "identity.slint";
 export { Account, StoragePage }
 
@@ -51,42 +51,8 @@ component ColorRow inherits Row {
     }
 }
 
-component GeneralPage inherits Page {
-    Section {
-        TextRow { key: "display_name"; label: "Display name"; }
-        InfoRow { label: "Type"; text: Account.type-label; }
-        ColorRow { }
-        if Account.archived: InfoRow { label: "Mail"; text: "Archived locally. Add a new account to sync mail again."; }
-        CheckRow { key: "enabled"; label: "Account"; text: "Enable account"; tip: "Use this account for its selected services. Disabled accounts are hidden from the folder list."; }
-        if Account.type == AccountType.google: HelpRow { text: "Choose how mail, calendars, contacts and tasks sign in on the Servers tab."; }
-        if Account.show-sign-in: Row {
-            HorizontalLayout {
-                alignment: start;
-                spacing: 8px;
-                Label { text: Account.signed-in ? "Signed in" : "Signed out"; }
-                Button {
-                    text: Account.signed-in ? "Sign Out…" : "Sign In…";
-                    clicked => { if (Account.signed-in) { Account.sign-out(); } else { Account.sign-in(); } }
-                }
-            }
-        }
-    }
-    if !Account.archived: SharingSection { }
-}
-
-component GraphServer inherits Row {
-    label: "Server";
-    TextField {
-        key: "graph.server";
-        name: "Server";
-        read-only: true;
-        tip: "Microsoft Graph: Microsoft 365's web service (no IMAP or SMTP server is needed for this)";
-    }
-}
-
 component GoogleSignIn inherits VerticalLayout {
     spacing: 8px;
-    SecretRow { key: "auth.password"; label: "App password"; hint: Account.has-command ? "(from a command)" : "Save securely on this device"; }
     Row {
         inset: 1px;
         HorizontalLayout {
@@ -95,8 +61,8 @@ component GoogleSignIn inherits VerticalLayout {
             Link { text: "Create an app password"; clicked => { Account.open-link("google-passwords"); } }
         }
     }
-    TextRow { key: "auth.client_id"; label: "OAuth client ID"; }
-    SecretRow { key: "auth.client_secret"; label: "OAuth client secret"; }
+    if Form.on(Form.rev, "google.use_password"): SecretRow { key: "auth.password"; label: "App password"; hint: Account.has-command ? "(from a command)" : "Save securely on this device"; }
+    if Form.on(Form.rev, "google.use_password"): HelpRow { text: "Mail authenticates with the app password each time it connects. No separate sign-in is needed for mail."; }
     Row {
         label: "Use OAuth for";
         inset: 1px;
@@ -108,14 +74,79 @@ component GoogleSignIn inherits VerticalLayout {
             Check { key: "google.tasks"; text: "Tasks"; }
         }
     }
+    TextRow { key: "auth.client_id"; label: "OAuth client ID"; }
+    SecretRow { key: "auth.client_secret"; label: "OAuth client secret"; }
     Row {
         HorizontalLayout {
             spacing: 8px;
             Label { text: Account.google-state; wrap: word-wrap; horizontal-stretch: 1; }
-            Button { text: Account.google-action; enabled: Account.google-ready; clicked => { Account.sign-in(); } }
+            Button { text: "Sign Out and Delete Local Data…"; clicked => { Account.clear-local-data(); } }
         }
     }
     Row { GooglePrivacy { open-link(url) => { Account.open-link(url); } } }
+}
+
+component GeneralPage inherits Page {
+    Section {
+        TextRow { key: "display_name"; label: "Display name"; }
+        InfoRow { label: "Type"; text: Account.type-label; }
+        ColorRow { }
+        if Account.archived: InfoRow { label: "Mail"; text: "Archived locally. Add a new account to sync mail again."; }
+        CheckRow { key: "enabled"; label: "Account"; text: "Enable account"; tip: "Use this account for its selected services. Disabled accounts are hidden from the folder list."; }
+        if Account.type == AccountType.google: HelpRow { text: "Google OAuth sign-in applies only to the services selected under Use OAuth for."; }
+        if Account.show-sign-in: Row {
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Label { text: (Account.type == AccountType.google ? "Google OAuth: " : "") + (Account.signed-in ? "Signed in" : "Signed out"); }
+                if Account.type == AccountType.google: Button {
+                    text: Account.google-action;
+                    enabled: Account.google-ready;
+                    clicked => { Account.sign-in(); }
+                }
+                if Account.type != AccountType.google || Account.signed-in: Button {
+                    text: Account.signed-in ? "Sign Out…" : "Sign In…";
+                    clicked => { if (Account.signed-in) { Account.sign-out(); } else { Account.sign-in(); } }
+                }
+            }
+        }
+    }
+    Section {
+        title: "Sign-in";
+        if Account.sign-in-kind == SignInKind.google: GoogleSignIn { }
+        if Account.sign-in-kind == SignInKind.oauth: Row {
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: "Signs in with the provider's page (OAuth)."; wrap: word-wrap; }
+                Button { text: Account.signed-in ? "Sign In Again…" : "Sign In…"; clicked => { Account.sign-in-again(); } }
+            }
+        }
+        if Account.sign-in-kind == SignInKind.oauth: Registration { provider: Account.provider; }
+        if Account.sign-in-kind == SignInKind.token: SecretRow { key: "auth.token"; label: "Token"; hint: "Save securely on this device"; }
+        if Account.sign-in-kind == SignInKind.token: TextRow { key: "auth.token_cmd"; label: "Or a command"; hint: "e.g. pass show mail/fastmail-token  (preferred)"; }
+        if Account.sign-in-kind == SignInKind.password: SecretRow {
+            key: "auth.password";
+            label: Account.type == AccountType.icloud ? "App-specific password" : "Password";
+            hint: "Save securely on this device";
+        }
+        if Account.sign-in-kind == SignInKind.password: TextRow { key: "auth.password_cmd"; label: "Or a command"; hint: "e.g. pass show mail/work  (preferred)"; }
+        if Account.sign-in-kind == SignInKind.password && Account.type == AccountType.icloud: Row {
+            HorizontalLayout { alignment: start; Link { text: "Manage app-specific passwords"; clicked => { Account.open-link("apple"); } } }
+        }
+        if Account.can-change-auth: Row {
+            HorizontalLayout { alignment: start; Button { text: "Change authentication…"; clicked => { Account.change-auth(); } } }
+        }
+    }
+}
+
+component GraphServer inherits Row {
+    label: "Server";
+    TextField {
+        key: "graph.server";
+        name: "Server";
+        read-only: true;
+        tip: "Microsoft Graph: Microsoft 365's web service (no IMAP or SMTP server is needed for this)";
+    }
 }
 
 component ServersPage inherits Page {
@@ -157,32 +188,6 @@ component ServersPage inherits Page {
         GraphServer { }
         HelpRow { text: "After switching to Graph, sign in again to grant permission to send mail. A configured SMTP server can send messages that exceed the Graph size limit."; }
     }
-    Section {
-        title: "Sign-in";
-        if Account.sign-in-kind == SignInKind.google: GoogleSignIn { }
-        if Account.sign-in-kind == SignInKind.oauth: Row {
-            HorizontalLayout {
-                spacing: 8px;
-                Label { text: "Signs in with the provider's page (OAuth)."; wrap: word-wrap; }
-                Button { text: Account.signed-in ? "Sign In Again…" : "Sign In…"; clicked => { Account.sign-in-again(); } }
-            }
-        }
-        if Account.sign-in-kind == SignInKind.oauth: Registration { provider: Account.provider; }
-        if Account.sign-in-kind == SignInKind.token: SecretRow { key: "auth.token"; label: "Token"; hint: "Save securely on this device"; }
-        if Account.sign-in-kind == SignInKind.token: TextRow { key: "auth.token_cmd"; label: "Or a command"; hint: "e.g. pass show mail/fastmail-token  (preferred)"; }
-        if Account.sign-in-kind == SignInKind.password: SecretRow {
-            key: "auth.password";
-            label: Account.type == AccountType.icloud ? "App-specific password" : "Password";
-            hint: "Save securely on this device";
-        }
-        if Account.sign-in-kind == SignInKind.password: TextRow { key: "auth.password_cmd"; label: "Or a command"; hint: "e.g. pass show mail/work  (preferred)"; }
-        if Account.sign-in-kind == SignInKind.password && Account.type == AccountType.icloud: Row {
-            HorizontalLayout { alignment: start; Link { text: "Manage app-specific passwords"; clicked => { Account.open-link("apple"); } } }
-        }
-        if Account.can-change-auth: Row {
-            HorizontalLayout { alignment: start; Button { text: "Change authentication…"; clicked => { Account.change-auth(); } } }
-        }
-    }
 }
 
 component FoldersPage inherits Page {
@@ -198,7 +203,7 @@ component FoldersPage inherits Page {
 component GoogleService inherits InfoRow {
     in property <bool> on;
     label: "Use";
-    text: on ? "On. Uses OAuth. Change this under Sign-in on the Servers tab." : "Off. To turn this on, tick it under Use OAuth for on the Servers tab.";
+    text: on ? "On. Uses OAuth. Change this under Sign-in on the Account tab." : "Off. To turn this on, tick it under Use OAuth for on the Account tab.";
 }
 
 /// Contacts or calendars of a mail account. `key` is "dav" or "cal".
@@ -210,7 +215,7 @@ component DavService inherits Section {
     if root.kind == ServiceKind.google || (root.kind == ServiceKind.dav && Account.type == AccountType.google): GoogleService { on: root.google-on; }
     if root.kind != ServiceKind.google && Account.type != AccountType.google: CheckRow { key: root.key + ".enabled"; label: "Use"; text: root.what; }
     if root.kind == ServiceKind.microsoft: GraphServer { }
-    if root.kind == ServiceKind.microsoft: HelpRow { text: "Then sign in again (Servers tab)."; }
+    if root.kind == ServiceKind.microsoft: HelpRow { text: "Then sign in again (Account tab)."; }
     if root.kind == ServiceKind.dav: TextRow {
         key: root.key + ".url";
         label: "Server";
@@ -387,7 +392,9 @@ component LocalPage inherits Page {
 export component AccountPage inherits VerticalLayout {
     property <bool> mail: Account.page == AccountPageKind.mail;
     Tabs { }
-    if Account.page == AccountPageKind.storage: StoragePage { }
+    if Account.page == AccountPageKind.storage && Form.tab == "Account": StoragePage { }
+    if Account.page == AccountPageKind.storage && Form.tab == "Shared Files": SharedFilesPage { }
+    if Account.page == AccountPageKind.storage && Form.tab == "Application Storage": ApplicationStoragePage { }
     if Account.page == AccountPageKind.local: LocalPage { }
     if Account.page == AccountPageKind.dav: DavPage { }
     if root.mail && Form.tab == "Account": GeneralPage { }

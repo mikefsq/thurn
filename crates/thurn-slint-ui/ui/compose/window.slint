@@ -226,7 +226,7 @@ export component ComposeWindow inherits AppWindow {
                         }
                     }
                 }
-                if root.toggle-text != "" && !root.compact: ToolButton { icon: @image-url("../icons/swap.svg"); text: root.toggle-text; clicked => { root.switch-audience(); } }
+                if root.toggle-text != "" && !root.compact: ToolButton { icon: Icons.swap; text: root.toggle-text; clicked => { root.switch-audience(); } }
                 more-button := ToolButton {
                     text: "More";
                     menu: true;
@@ -247,7 +247,7 @@ export component ComposeWindow inherits AppWindow {
                                 spacing: 2px;
                                 if root.compact: ToolButton { text: root.scheduled ? "Change Schedule…" : "Send Later…"; tip: "Save in Drafts until the scheduled send time"; clicked => { root.send-later(); more.close(); } }
                                 if root.compact: ToolButton { text: "Cancel"; clicked => { Frame.close(); more.close(); } }
-                                if root.compact && root.toggle-text != "": ToolButton { icon: @image-url("../icons/swap.svg"); text: root.toggle-text; clicked => { root.switch-audience(); more.close(); } }
+                                if root.compact && root.toggle-text != "": ToolButton { icon: Icons.swap; text: root.toggle-text; clicked => { root.switch-audience(); more.close(); } }
                                 ToolButton { text: "Save as Template"; tip: "Save in Templates for reuse"; clicked => { root.save-template(); more.close(); } }
                                 HeaderCheck { text: "Reply-To"; populated: root.reply-to != ""; shown <=> root.show-reply-to; toggled(on) => { root.header-toggled(self.text, on); } }
                                 HeaderCheck { text: "Priority"; populated: root.priority != 0; shown <=> root.show-priority; toggled(on) => { root.header-toggled(self.text, on); } }

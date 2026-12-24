@@ -107,6 +107,11 @@ pub fn synced(gui: &Gui, status: &str) {
     }
 }
 
+/// Rebind navigation images after the application icon set changes.
+pub fn icons_changed(gui: &Gui) {
+    if let Some(w) = open_window(gui) { w.navigation(); }
+}
+
 /// Lists, accounts or tasks changed outside this window.
 pub fn refresh(gui: &Gui) {
     if let Some(w) = open_window(gui) { w.refresh(); }

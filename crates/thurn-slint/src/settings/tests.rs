@@ -122,14 +122,10 @@ fn unsaved_edits_are_kept_saved_or_dropped() -> anyhow::Result<()> {
     s.settle();
     check(&s, &w, "calendar.auto_apply", true);
     w.global::<area::Form>().invoke_set_text("calendar.sync_minutes".into(), "bad".into());
-    frame(&s.gui).unwrap().ask_close();
-    s.settle();
-    answer("Save");
+    s.click(&w, "Close");
     assert!(frame(&s.gui).is_some() && w.get_status_error());
     w.global::<area::Form>().invoke_set_text("calendar.sync_minutes".into(), "20".into());
-    frame(&s.gui).unwrap().ask_close();
-    s.settle();
-    answer("Save");
+    s.click(&w, "Close");
     s.wait(|| frame(&s.gui).is_none());
     assert!(disk(&s).calendar.auto_apply && disk(&s).calendar.sync_minutes == Some(20));
     Ok(())
@@ -272,5 +268,67 @@ fn a_stale_reload_reads_the_file_again() -> anyhow::Result<()> {
     release.try_send(())?;
     assert!(loading.as_mut().poll(&mut cx).is_ready());
     assert_eq!((reads.get(), &g.cfg().searches), (2, &latest.searches));
+    Ok(())
+}
+
+#[test]
+fn icon_set_applies_to_open_and_new_windows_and_reverts() -> anyhow::Result<()> {
+    use thurn_app::ui_state::IconSet;
+    use crate::ui::tools::{AboutWindow, Theme as ToolsTheme};
+    let s = Session::new(0)?;
+    let w = open(&s, "");
+    s.run("about");
+    let about = s.window::<AboutWindow>();
+    crate::tasks::show(&s.gui);
+    let tasks = s.window::<crate::ui::tasks::TasksWindow>();
+    let nav_icon = || tasks.global::<crate::ui::tasks::TaskNav>().get_rows().row_data(0).unwrap().icon;
+    assert_eq!(s.gui.state.borrow().icon_set, IconSet::PhosphorDuotone);
+    assert_eq!(w.global::<area::Theme>().get_icon_set(), 6);
+    set(&s, &w, "appearance.icons", 1);
+    s.click(&w, "Save");
+    assert_eq!(s.gui.state.borrow().icon_set, IconSet::Breeze);
+    assert_eq!(thurn_app::ui_state::UiState::load(&s.gui.state_path).icon_set, IconSet::Breeze);
+    assert!(w.global::<area::Theme>().get_breeze_icons());
+    assert!(about.global::<ToolsTheme>().get_breeze_icons());
+    set(&s, &w, "appearance.icons", 0);
+    s.click(&w, "Revert");
+    assert_eq!(s.gui.settings.form.borrow().index("appearance.icons"), 1);
+    assert!(about.global::<ToolsTheme>().get_breeze_icons());
+    assert_eq!(nav_icon(), tasks.global::<crate::ui::tasks::Icons>().get_mail_unread());
+    s.shot(&w, "breeze-settings");
+    s.shot(&tasks, "breeze-tasks");
+    s.key(&about, slint::platform::Key::Escape, &[]);
+    s.run("about");
+    let about = s.window::<AboutWindow>();
+    assert!(about.global::<ToolsTheme>().get_breeze_icons());
+    for (index, icons, name) in [(2, IconSet::Phosphor, "phosphor"), (3, IconSet::Lucide, "lucide"),
+        (4, IconSet::Tabler, "tabler"), (5, IconSet::Fluent, "fluent"),
+        (6, IconSet::PhosphorDuotone, "phosphor-duotone"), (7, IconSet::FluentColor, "fluent-color")] {
+        set(&s, &w, "appearance.icons", index);
+        s.click(&w, "Save");
+        assert_eq!(s.gui.state.borrow().icon_set, icons);
+        assert_eq!(thurn_app::ui_state::UiState::load(&s.gui.state_path).icon_set, icons);
+        assert_eq!(w.global::<area::Theme>().get_icon_set(), index);
+        assert_eq!(about.global::<ToolsTheme>().get_icon_set(), index);
+        let catalog = tasks.global::<crate::ui::tasks::Icons>();
+        assert_eq!(nav_icon(), catalog.get_mail_unread());
+        assert_eq!(catalog.invoke_is_color(catalog.get_mail_unread()), icons == IconSet::FluentColor);
+        assert!(!catalog.invoke_is_color(catalog.get_flag()));
+        assert!(!catalog.invoke_is_color(catalog.get_folder()));
+        s.shot(&tasks, &format!("{name}-tasks"));
+        set(&s, &w, "appearance.icons", 0);
+        s.click(&w, "Revert");
+        assert_eq!(s.gui.settings.form.borrow().index("appearance.icons"), index);
+    }
+    s.key(&about, slint::platform::Key::Escape, &[]);
+    s.run("about");
+    let about = s.window::<AboutWindow>();
+    assert_eq!(about.global::<ToolsTheme>().get_icon_set(), 7);
+    set(&s, &w, "appearance.icons", 0);
+    s.click(&w, "Save");
+    assert_eq!(s.gui.state.borrow().icon_set, IconSet::Adwaita);
+    assert!(!about.global::<ToolsTheme>().get_breeze_icons());
+    assert_eq!(nav_icon(), tasks.global::<crate::ui::tasks::Icons>().get_mail_unread());
+    s.shot(&tasks, "adwaita-tasks");
     Ok(())
 }
