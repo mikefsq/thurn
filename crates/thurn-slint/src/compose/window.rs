@@ -7,7 +7,7 @@ use thurn_app::{jobs, profile, outgoing::{fmt_when, start_rich}, runtime};
 use thurn_mail::{compose::{Addr, Draft, OriginalMessage, Priority, ReplyKind, parse_addrs, sender_identities, signature_block}, crypto::{self, EncryptPolicy, Protocol}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SendState { Editing, Preparing, Confirming, Unlocking, Queued, Submitting }
+pub(super) enum SendState { Editing, Confirming, Unlocking, Queued, Submitting }
 
 pub struct Compose {
     pub(super) gui: Weak<Gui>,
@@ -156,7 +156,6 @@ impl Compose {
             on_use_storage(i) => Self::use_storage;
             on_share_file(i) => Self::share_file;
             on_unshare_file(i) => Self::unshare_file;
-            on_renew_file(i, on) => Self::renew_file;
             on_remove_file(i) => Self::remove_file;
         }
         let gui = self.gui.clone();
@@ -219,7 +218,7 @@ impl Compose {
         self.ui.set_busy(self.busy());
     }
 
-    pub fn busy(&self) -> bool { matches!(self.state.get(), SendState::Preparing | SendState::Unlocking | SendState::Submitting) }
+    pub fn busy(&self) -> bool { matches!(self.state.get(), SendState::Unlocking | SendState::Submitting) }
 
     pub(super) fn account(&self) -> String { self.draft.borrow().account.clone() }
 

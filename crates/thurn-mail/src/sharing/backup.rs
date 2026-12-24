@@ -60,7 +60,7 @@ impl<R: ObjectStore> Storage<R> {
         drop(data);
         let input = tokio::fs::File::from_std(snapshot.reopen()?);
         self.remote.put(&key, input, size, &hash,
-            std::collections::BTreeMap::from([("content-type", "application/octet-stream".into())])).await
+            std::collections::BTreeMap::from([("content-type", "application/octet-stream".into())]), None).await
     }
 
     /// Save only after the complete bounded response arrives. Existing local files survive failures.

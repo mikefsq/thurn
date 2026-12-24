@@ -220,3 +220,26 @@ fn dialogs_answer_and_block_their_parent() -> anyhow::Result<()> {
     assert!(!frame.is_open());
     Ok(())
 }
+
+#[cfg(any(feature = "compose", feature = "tools"))]
+type TestBucket = std::sync::Arc<std::sync::Mutex<thurn_mail::sharing::testing::Bucket>>;
+
+#[cfg(any(feature = "compose", feature = "tools"))]
+/// Storage server on this computer, with the account saved and "first" allowed to send from it.
+pub fn storage(s: &Session) -> anyhow::Result<(thurn_mail::sharing::Settings, TestBucket)> {
+    use std::sync::{Arc, Mutex};
+    use thurn_mail::sharing::{Accounts, Rule, Settings, testing::{Bucket, automatic, mock}};
+    let bucket = Arc::new(Mutex::new(Bucket::default()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let account = Settings {
+        enabled: true, name: "Storage".into(), bucket: "bucket".into(), access_key: "EXAMPLE".into(),
+        endpoint: format!("http://{}", listener.local_addr()?), ..Settings::default()
+    };
+    let served = bucket.clone();
+    std::thread::spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+        .block_on(async { mock(tokio::net::TcpListener::from_std(listener).unwrap(), served).await }));
+    Accounts::save(&s.gui.paths, account.clone(), "synthetic")?;
+    Accounts::set_rule(&s.gui.paths, "first", Rule { threshold_mb: 1, ..automatic(&account) })?;
+    Ok((account, bucket))
+}

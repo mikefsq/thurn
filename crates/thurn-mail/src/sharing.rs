@@ -1,12 +1,12 @@
-//! Linked attachments. A private local snapshot remains local through Undo Send.
-//! Only the actual submission signs links. No bearer URL or file path in drafts.
+//! Linked attachments. Signed links live in the private draft manifest until submission.
+//! Older drafts without a link still upload and sign at send time.
 mod accounts;
 mod backup;
 pub use backup::settings_backup_filename;
 pub use accounts::{Accounts, Mode, Rule, RuleChange, StoragePolicy};
 mod objects;
 use thurn_net::s3::{self, ObjectStore};
-pub use objects::{Object, State, Storage};
+pub use objects::{Object, State, Storage, Upload};
 
 use crate::{
     Paths,
@@ -209,7 +209,44 @@ struct Info {
     renew: bool,
     #[serde(default)]
     inline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card: Option<Card>,
 }
+
+/// Freeze the displayed date as well as the timestamp so a time zone change
+/// cannot invalidate the protected text in a saved draft.
+#[derive(Clone, Serialize, Deserialize)]
+struct Card {
+    url: String,
+    date: String,
+    include_sha256: bool,
+}
+
+impl std::fmt::Debug for Card {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Card").field("date", &self.date)
+            .field("include_sha256", &self.include_sha256).finish_non_exhaustive()
+    }
+}
+
+impl Card {
+    fn new(url: String, expires: i64, include_sha256: bool) -> Result<Self> {
+        let date = jiff::Timestamp::from_second(expires)?.to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%b %-d, %Y").to_string();
+        Ok(Self { url, date, include_sha256 })
+    }
+
+    fn lines(&self, p: &Pending, sending: bool) -> Vec<String> {
+        let mut lines = vec![
+            p.label(),
+            format!("Download available until: {}", self.date),
+            if sending { format!("Download File: {}", self.url) } else { "Download File".into() },
+        ];
+        if self.include_sha256 { lines.push(format!("SHA-256: {}", p.info.sha256)); }
+        lines
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Pending {
     info: Info,
@@ -242,6 +279,7 @@ impl Pending {
                 expires: obj.expires,
                 renew: false,
                 inline: false,
+                card: None,
             },
             file: PathBuf::new(),
             original: None,
@@ -296,29 +334,74 @@ impl Pending {
     pub fn same_file(&self, other: &Self) -> bool {
         self.info.destination == other.info.destination && self.info.sha256 == other.info.sha256
     }
-    /// Only the local manifest associates a draft line with a staged file.
-    /// Text copied from another email can never trigger a share on its own.
+    /// Finalize a previously inspected sent-message reference only after consent.
+    pub async fn include_forward(self, paths: &Paths, mail: &str) -> Result<Self> {
+        let s = Accounts::load(paths)?.sending(mail, Some(self.storage()))?
+            .context("File sharing is disabled for this sender")?;
+        ensure!(s.key(paths) == self.info.destination, "Storage destination changed");
+        let store = s.open(paths)?;
+        let obj = store.current(&self.info.id).await?;
+        ensure!(self.info.remote.as_ref() == Some(&obj.key) && self.info.sha256 == obj.sha256
+            && self.size() == obj.size && self.name() == obj.name, "Stored file changed");
+        Ok(store.include(paths, &obj, None).await?.1)
+    }
+    pub fn has_link(&self) -> bool { self.info.card.is_some() }
+    /// Resolve only the saved link, without uploading, signing or reading credentials.
+    pub fn download_url(&self, paths: &Paths, mail: &str) -> Result<&str> {
+        let s = self.sending_settings(&Accounts::load(paths)?, paths, mail)?;
+        self.checked_url(&s)
+    }
+
+    fn sending_settings(&self, accounts: &Accounts, paths: &Paths, mail: &str) -> Result<Settings> {
+        let s = accounts
+            .sending(mail, (!self.storage().is_empty()).then_some(self.storage()))?
+            .context("File sharing is disabled for this sender.")?;
+        ensure!(
+            s.key(paths) == self.info.destination && (self.has_link() || s.days == self.days()),
+            "File sharing settings changed. Reattach the shared files."
+        );
+        Ok(s)
+    }
+
+    fn checked_url(&self, s: &Settings) -> Result<&str> {
+        let card = self.info.card.as_ref().context("Missing shared file link")?;
+        ensure!(self.active(), "Link expired. Create a new link in Share File.");
+        let key = self.info.remote.as_deref().context("Missing stored file")?;
+        let url = Url::parse(&card.url)?;
+        ensure!(url.as_str() == card.url && url.fragment().is_none()
+            && card.url.split_once('?').is_some_and(|(path, _)| path == format!("{}/{}/{key}", s.origin(), s.bucket))
+            && key.starts_with(&format!("{}{}/", s.namespace(), self.info.id))
+            && !card.date.contains(['\r', '\n']), "Invalid shared file link");
+        Ok(&card.url)
+    }
+
+    fn label(&self) -> String {
+        format!("Shared file: {} ({:.1} MiB)", self.name(), self.size() as f64 / 1048576.)
+    }
+    fn draft_lines(&self) -> Vec<String> {
+        if let Some(card) = &self.info.card { return card.lines(self, false); }
+        // Keep the original one-line marker for drafts staged before Include.
+        vec![format!("Shared file: {} ({} bytes) · SHA-256 {}… · Link added on send",
+            self.name(), self.size(), &self.info.sha256[..12])]
+    }
     pub fn draft_block(&self) -> String {
-        format!(
-            "Shared file: {} ({} bytes) · SHA-256 {}… · Link added on send",
-            self.name(),
-            self.size(),
-            &self.info.sha256[..12]
-        )
+        self.draft_lines().join("\n")
+    }
+    /// Same lines as the rich editor writes them, one div each.
+    fn draft_html(&self) -> String {
+        html_lines(&self.draft_block())
     }
     pub fn place_inline(&mut self) -> bool {
         !std::mem::replace(&mut self.info.inline, true)
     }
     pub(crate) fn check_placement(&self, draft: &Draft) -> Result<()> {
         if self.info.inline {
-            let block = self.draft_block();
+            let lines = self.draft_lines();
             ensure!(
-                draft.body.matches(&block).count() == 1
-                    && draft.body.lines().any(|line| line == block)
+                draft.body.matches(&self.draft_block()).count() == 1
+                    && draft.body.lines().collect::<Vec<_>>().windows(lines.len()).any(|w| w == lines.as_slice())
                     && draft.html.as_ref().is_none_or(|html| {
-                        let escaped = escape(&block);
-                        html.matches(&escaped).count() == 1
-                            && html.contains(&format!("<div>{escaped}</div>"))
+                        html.matches(&self.draft_html()).count() == 1
                     }),
                 "Keep the shared file on its own line. Remove and reinsert “{}” if needed.",
                 self.name()
@@ -336,7 +419,8 @@ impl Pending {
         self.info.renew = renew && self.active()
     }
     pub fn link_label(&self) -> String {
-        let remaining = self.info.expires - jiff::Timestamp::now().as_second();
+        if self.has_link() && !self.active() { return "Link expired".into(); }
+        let remaining = self.info.expires.saturating_sub(jiff::Timestamp::now().as_second());
         if remaining > 0 && !self.renew() {
             let (amount, unit) = if remaining >= 86400 {
                 (remaining / 86400, "day")
@@ -393,6 +477,9 @@ impl Pending {
         &self.file
     }
     pub fn snapshot(paths: &Paths, s: &Settings, path: &Path) -> Result<Self> {
+        Self::snapshot_for_upload(paths, s, path, None)
+    }
+    fn snapshot_for_upload(paths: &Paths, s: &Settings, path: &Path, upload: Option<&Upload>) -> Result<Self> {
         ensure!(s.enabled, "File sharing is disabled");
         s.validate()?;
         let mut from = fs::File::open(path)?;
@@ -408,6 +495,7 @@ impl Pending {
         let mut buf = vec![0; 128 * 1024];
         let mut size = 0;
         loop {
+            ensure!(!upload.is_some_and(Upload::cancelled), "Upload cancelled");
             let n = from.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -436,6 +524,7 @@ impl Pending {
             expires: 0,
             renew: false,
             inline: false,
+            card: None,
         };
         Ok(Self {
             info,
@@ -545,13 +634,12 @@ pub(crate) async fn build(paths: &Paths, d: &Draft) -> Result<crate::compose::Bu
             seen.insert((&p.info.destination, &p.info.sha256)),
             "Remove duplicate shared files before sending"
         );
-        let s = accounts
-            .sending(&d.account, (!p.storage().is_empty()).then_some(p.storage()))?
-            .context("File sharing is disabled for this sender.")?;
-        ensure!(
-            s.key(paths) == p.info.destination && s.days == p.days(),
-            "File sharing settings changed. Reattach the shared files."
-        );
+        let s = p.sending_settings(&accounts, paths, &d.account)?;
+        if p.has_link() {
+            p.checked_url(&s)?;
+            jobs.push(None);
+            continue;
+        }
         let storage = s.open(paths)?;
         let existing = if p.is_remote() {
             storage.lookup(&p.info.id).await?
@@ -584,73 +672,104 @@ pub(crate) async fn build(paths: &Paths, d: &Draft) -> Result<crate::compose::Bu
                 "This file was revoked. Select it in Stored Files to confirm sharing again."
             );
         }
-        jobs.push((storage, existing));
+        jobs.push(Some((storage, existing)));
     }
     let mut outgoing = d.clone();
-    for (p, (mut storage, existing)) in std::mem::take(&mut outgoing.shared).into_iter().zip(jobs) {
-        let obj = if let Some(old) = existing {
-            if old.state() == State::Active && !p.renew() {
-                // Signing with the original creation time and duration reproduces
-                // the same URL. No copy, deletion or extension of the expiry.
-                old
+    // Even plain-text compositions with shared files have an HTML alternative.
+    // Start from the unsigned draft so the URL only appears in the button href.
+    let mut html = outgoing.html.take().unwrap_or_else(|| {
+        outgoing.inline.clear();
+        html_lines(&outgoing.body)
+    });
+    for (p, job) in std::mem::take(&mut outgoing.shared).into_iter().zip(jobs) {
+        let card = if let Some((mut storage, existing)) = job {
+            let obj = if let Some(old) = existing {
+                if old.state() == State::Active && !p.renew() {
+                    // Signing with the original creation time and duration reproduces
+                    // the same URL. No copy, deletion or extension of the expiry.
+                    old
+                } else {
+                    storage.rotate(&old, Some(p.days())).await?
+                }
             } else {
-                storage.rotate(&old, Some(p.days())).await?
-            }
+                let obj = Object::uploaded(&storage.s, &p, Some(p.days()))?;
+                storage
+                    .put(&p, &obj, None)
+                    .await
+                    .context("Upload failed. Message not sent")?;
+                obj
+            };
+            Card::new(storage.link(&obj)?, obj.expires, storage.s.include_sha256)?
         } else {
-            let obj = Object::uploaded(&storage.s, &p, Some(p.days()))?;
-            storage
-                .put(&p, &obj)
-                .await
-                .context("Upload failed. Message not sent")?;
-            obj
+            p.info.card.clone().context("Missing shared file link")?
         };
-        let url = storage.link(&obj)?;
-        let expires = jiff::Timestamp::from_second(obj.expires)?.strftime("%Y-%m-%d %H:%M:%S UTC");
-        let label = format!("Shared file: {} ({} bytes)", p.name(), p.size());
-        let hash = if storage.s.include_sha256 { format!("SHA-256: {}", p.info.sha256) } else { String::new() };
-        let mut text = format!("{label}\nDownload until {expires}\n{url}");
-        if !hash.is_empty() { text.push('\n'); text.push_str(&hash); }
+        let text = card.lines(&p, true).join("\n");
+        let hash = card.include_sha256.then_some(p.info.sha256.as_str());
+        let rich = share_html(&p.label(), &card.url, &card.date, hash);
         if p.info.inline {
             outgoing.body = outgoing.body.replacen(&p.draft_block(), &text, 1);
+            html = html.replacen(&p.draft_html(), &rich, 1);
         } else {
             outgoing.body.push_str(&format!("\n\n{text}\n"));
-        }
-        if let Some(html) = &mut outgoing.html {
-            let rich = share_html(&label, &url, &expires.to_string(), &hash);
-            if p.info.inline {
-                let block = format!("<div>{}</div>", escape(&p.draft_block()));
-                *html = html.replacen(&block, &rich, 1);
-            } else {
-                let at = html
-                    .to_ascii_lowercase()
-                    .rfind("</body>")
-                    .unwrap_or(html.len());
-                html.insert_str(at, &rich);
-            }
+            let at = html.to_ascii_lowercase().rfind("</body>").unwrap_or(html.len());
+            html.insert_str(at, &rich);
         }
     }
+    outgoing.html = Some(html);
     outgoing.build()
 }
-fn share_html(label: &str, url: &str, expires: &str, hash: &str) -> String {
-    let checksum = if hash.is_empty() { String::new() }
-        else { format!("<br><small style=\"overflow-wrap:anywhere\">{hash}</small>") };
+
+/// Match the rich editor's paragraph boundaries and treat user text as literal.
+fn html_lines(text: &str) -> String {
+    let mut html = String::new();
+    for line in text.lines() {
+        html.push_str("<div>");
+        if line.is_empty() {
+            html.push_str("<br>");
+        } else {
+            html.push_str(&escape(line));
+        }
+        html.push_str("</div>");
+    }
+    html
+}
+
+fn share_html(label: &str, url: &str, expires: &str, hash: Option<&str>) -> String {
+    let checksum = hash.map(|h| format!(
+        r#"
+  <div style="font-size:12px;color:#666;overflow-wrap:anywhere">SHA-256: {}</div>"#, escape(h)
+    )).unwrap_or_default();
     format!(
-        "<p><strong>{}</strong><br><a href=\"{}\">Download until {expires}</a>{checksum}</p>",
-        escape(label), escape(url)
+        r#"<div style="margin:12px 0;padding:12px 16px;max-width:480px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;font-family:sans-serif;font-size:14px;line-height:1.5;color:#222">
+  <div style="font-weight:600">{}</div>
+  <div style="color:#555">Download available until: {}</div>
+  <div style="margin:8px 0"><a href="{}" style="display:inline-block;padding:6px 14px;border-radius:4px;background:#2f6fde;color:#ffffff;text-decoration:none;font-weight:600">Download File</a></div>{checksum}
+</div>"#,
+        escape(label), escape(expires), escape(url)
     )
 }
 
 /// Preserve the surrounding formatting only if every old share can be removed
 /// exactly. A rewritten or unfamiliar block falls back to the split plain text.
 pub(crate) fn forward_html(mut html: String, links: &[Link]) -> Option<String> {
+    // MIME encoders may emit CRLF for the line breaks inside the card.
+    if html.contains("\r\n") { html = html.replace("\r\n", "\n"); }
     for link in links {
-        let label = format!("Shared file: {} ({} bytes)", link.name, link.size);
-        let hash = format!("SHA-256: {}", link.sha256);
-        let block = share_html(&label, link.url(), &link.expiry, &hash);
-        if !html.contains(&block) {
-            return None;
+        let label = format!("Shared file: {} ({})", link.name, link.size_label);
+        let block = if link.exact_size.is_some() {
+            format!("<p><strong>{}</strong><br><a href=\"{}\">Download until {}</a><br><small style=\"overflow-wrap:anywhere\">SHA-256: {}</small></p>",
+                escape(&label), escape(link.url()), escape(&link.expiry), link.sha256)
+        } else {
+            share_html(&label, link.url(), &link.expiry, Some(&link.sha256))
+        };
+        if html.contains(&block) {
+            html = html.replace(&block, "");
+        } else {
+            // Earlier cards had the same markup without indentation.
+            let compact = block.replace("\n  ", "").replace('\n', "");
+            if !html.contains(&compact) { return None; }
+            html = html.replace(&compact, "");
         }
-        html = html.replace(&block, "");
     }
     (!html.contains("/thurn/files/") && !html.contains("X-Amz-Signature=")).then_some(html)
 }
@@ -662,7 +781,8 @@ fn hex(s: &str, len: usize) -> bool {
 #[derive(Clone)]
 pub struct Link {
     pub name: String,
-    pub size: u64,
+    pub size_label: String,
+    exact_size: Option<u64>,
     pub sha256: String,
     url: Url,
     id: String,
@@ -677,21 +797,22 @@ impl Link {
         self.url.host_str().unwrap()
     }
     fn parse(lines: &[&str], local: Option<&Accounts>, sent: bool) -> Option<Self> {
-        let (name, size) = lines[0]
-            .strip_prefix("Shared file: ")?
-            .strip_suffix(" bytes)")?
-            .rsplit_once(" (")?;
-        let size = size.parse::<u64>().ok()?;
-        lines[1].strip_prefix("Download until ")?;
+        let (name, size_label) = lines[0].strip_prefix("Shared file: ")?.strip_suffix(')')?.rsplit_once(" (")?;
+        let (exact_size, expiry, target) = if let Some(date) = lines[1].strip_prefix("Download available until: ") {
+            // The rounded display size is not a byte count. The digest authenticates the content.
+            if size_label.len() > 32 || size_label.chars().any(char::is_control) { return None; }
+            (None, date, lines[2].strip_prefix("Download File: ")?)
+        } else {
+            let size = size_label.strip_suffix(" bytes")?.parse::<u64>().ok()?;
+            (Some(size), lines[1].strip_prefix("Download until ")?, lines[2])
+        };
         let hash = lines[3].strip_prefix("SHA-256: ")?;
-        if size > LIMIT
-            || !hex(hash, 64)
-            || lines[2].len() > 4096
+        if exact_size.is_some_and(|n| n > LIMIT) || !hex(hash, 64) || target.len() > 4096
             || crate::attachments::safe_name(name) != name
         {
             return None;
         }
-        let url = Url::parse(lines[2]).ok()?;
+        let url = Url::parse(target).ok()?;
         let host = url.host_str()?;
         let tail = url.path().rsplit_once("/thurn/files/")?.1;
         let (id, share) = tail
@@ -703,7 +824,7 @@ impl Link {
         }
         let id = id.to_owned();
         if !hex(&id, 32)
-            || url.as_str() != lines[2]
+            || url.as_str() != target
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
@@ -734,7 +855,8 @@ impl Link {
         }
         Some(Self {
             name: name.into(),
-            size,
+            size_label: size_label.into(),
+            exact_size,
             sha256: hash.to_ascii_lowercase(),
             url,
             id,
@@ -742,11 +864,7 @@ impl Link {
             sent,
             downloadable,
             legacy,
-            expiry: lines[1]
-                .strip_prefix("Download until ")?
-                .chars()
-                .take(32)
-                .collect(),
+            expiry: expiry.chars().take(32).collect(),
         })
     }
 
@@ -778,7 +896,7 @@ impl Link {
         );
         let obj = storage.current(&self.id).await?;
         ensure!(
-            obj.sha256 == self.sha256 && obj.name == self.name && obj.size == self.size,
+            obj.sha256 == self.sha256 && obj.name == self.name && self.exact_size.is_none_or(|n| obj.size == n),
             "Stored file does not match the email"
         );
         Ok((storage, obj))
@@ -832,20 +950,20 @@ impl Link {
                 .map_err(|e| e.without_url())?,
         )?;
         let (length, body) = s3::body(r);
-        save_response(length, body, self.size, &self.sha256, paths, cfg, dest).await
+        save_response(length, body, self.exact_size, &self.sha256, paths, cfg, dest).await
     }
 }
 async fn save_response(
     length: Option<u64>,
     body: impl futures::Stream<Item = Result<bytes::Bytes>>,
-    size: u64,
+    size: Option<u64>,
     sha256: &str,
     paths: &Paths,
     cfg: &crate::config::Config,
     dest: &Path,
 ) -> Result<Option<&'static str>> {
     ensure!(
-        length.is_none_or(|n| n == size),
+        length.is_none_or(|n| n <= LIMIT && size.is_none_or(|s| s == n)),
         "Shared file size does not match the email"
     );
     let tmp = filesystem::stage(dest, &[])?;
@@ -857,12 +975,12 @@ async fn save_response(
     let mut body = std::pin::pin!(body);
     while let Some(chunk) = body.try_next().await? {
         len += chunk.len() as u64;
-        ensure!(len <= size, "Shared file exceeds the expected size");
+        ensure!(len <= size.unwrap_or(LIMIT), "Shared file exceeds the expected size");
         digest.update(&chunk);
         out.write_all(&chunk).await?;
     }
     ensure!(
-        len == size && hash_string(&digest.finalize()) == sha256,
+        size.is_none_or(|s| len == s) && hash_string(&digest.finalize()) == sha256,
         "Shared file failed SHA-256 verification. The file was not saved."
     );
     out.flush().await?;
@@ -875,7 +993,7 @@ async fn save_response(
 }
 
 /// Called by the desktop and terminal clients before requesting consent.
-/// Listing and metadata checks only. Rotation waits until submission.
+/// Listing and metadata checks only. Rotation requires consent.
 pub async fn prepare_forward(
     paths: &Paths,
     mail: &str,

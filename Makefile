@@ -9,8 +9,12 @@ help: ## List targets and test groups
 	@awk -F ': ## ' '/^[a-z]+: ## / { printf "  %-12s %s\n", $$1, $$2 }' Makefile
 	@bash scripts/make-tests.sh help
 
-release: ## Build optimized Slint app and CLI
+release: ## Build optimized Slint app and CLI, signing on macOS when configured
+ifeq ($(shell uname -s),Darwin)
+	python3 scripts/install-local.py --release-only
+else
 	cargo build --locked --release --bin thurn --bin thurn-cli
+endif
 
 clean: ## Remove Cargo build artifacts
 	cargo clean
@@ -63,18 +67,17 @@ test: ## Run workspace and native tests, or select groups with TESTS=
 e2e: ## Run integration tests with disposable services, or select groups with TESTS=
 	@bash scripts/make-tests.sh e2e
 
-# Local settings stay outside version control. Only pass each target its signer.
+# Use one signing identity for standalone binaries and packaged copies.
 -include config/Local.mk
-MAC_DEV_SIGN_ID ?= $(THURN_CODESIGN_IDENTITY)
 MAC_SIGN_ID ?= $(THURN_CODESIGN_IDENTITY)
 MAC_NOTARY_PROFILE ?= $(THURN_NOTARY_PROFILE)
 
-app: export THURN_CODESIGN_IDENTITY := $(MAC_DEV_SIGN_ID)
-dmg notarize: export THURN_CODESIGN_IDENTITY := $(MAC_SIGN_ID)
+release app dmg notarize: export THURN_CODESIGN_IDENTITY := $(MAC_SIGN_ID)
 notarize: export THURN_NOTARY_PROFILE := $(MAC_NOTARY_PROFILE)
 
 .PHONY: require-macos
 app dmg notarize: require-macos
+dmg: release
 require-macos:
 	@test "$$(uname -s)" = Darwin || { echo "This target requires macOS" >&2; exit 1; }
 

@@ -3,7 +3,7 @@ use crate::{Gui, shared_files::{Panel, Source, confirm, work}, ui::tools::{Store
 use slint::{ComponentHandle, Model};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 use thurn_app::{sidebar::size_text, stored_files::{Op, change_all, count_text, matches_filter, state_name, upload}};
-use thurn_mail::{compose::Draft, send::block_on, sharing::{Accounts, Object, Pending, State, Storage}};
+use thurn_mail::{compose::Draft, send::block_on, sharing::{Accounts, Object, State, Storage}};
 
 struct Files {
     gui: Weak<Gui>,
@@ -221,18 +221,29 @@ impl Files {
         thurn_app::runtime::spawn(async move {
             let (Some(g), Some(frame)) = (this.gui.upgrade(), this.frame.upgrade()) else { return };
             if selected.iter().any(|o| o.state() == State::Revoked) && g.choose(Some(&frame), "Share revoked files again?",
-                "Sending will create new links. Previously revoked URLs will stay invalid.", &["Cancel", "Include Files"], None).await != 1 { return; }
-            match this.attach(&g, &mail, &selected) {
+                "Including these files will create new links. Previously revoked URLs will stay invalid.", &["Cancel", "Include Files"], None).await != 1 { return; }
+            this.set_busy(true);
+            this.say("Preparing shared links…", false);
+            let result = this.attach(&g, &mail, selected).await;
+            this.set_busy(false);
+            match result {
                 Ok(()) => frame.close(),
                 Err(e) => this.say(&format!("{e:#}"), true),
             }
         });
     }
 
-    fn attach(&self, g: &Gui, mail: &str, selected: &[Object]) -> anyhow::Result<()> {
+    async fn attach(&self, g: &Gui, mail: &str, selected: Vec<Object>) -> anyhow::Result<()> {
         let s = Accounts::load(&g.paths)?.sending(mail, Some(&self.id))?
             .ok_or_else(|| anyhow::anyhow!("Sharing disabled for this sender"))?;
-        let files = selected.iter().map(|o| Pending::stored(&g.paths, &s, o)).collect::<anyhow::Result<Vec<_>>>()?;
+        let paths = g.paths.clone();
+        let files = work(move || block_on(async move {
+            let store = s.open(&paths)?;
+            let mut files = vec![];
+            for obj in selected { files.push(store.include(&paths, &obj, None).await?.1); }
+            anyhow::Ok(files)
+        })).await?;
+        if !self.frame.upgrade().is_some_and(|f| f.is_open()) { return Ok(()); }
         let mut draft = Draft::new(&g.cfg(), mail)?;
         draft.shared = files;
         g.compose_draft(draft);

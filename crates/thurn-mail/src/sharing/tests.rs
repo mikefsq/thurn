@@ -175,7 +175,9 @@ async fn private_upload_reuse_and_explicit_renewal() -> Result<()> {
     assert_eq!(link.url(), second.url());
     assert_eq!(link.expiry, second.expiry);
     let (mut fwd, references) = Draft::forward_sent(&cfg, "a", &first.sent_copy, &paths)?;
-    fwd.shared = prepare_forward(&paths, "a", references).await?.0;
+    let mut forwarded = prepare_forward(&paths, "a", references).await?.0;
+    fwd.shared = vec![forwarded.remove(0).include_forward(&paths, "a").await?];
+    assert!(fwd.shared[0].has_link());
     fwd.to = parse_addrs("third@example.org");
     assert_eq!(
         link.url(),
@@ -201,7 +203,8 @@ async fn private_upload_reuse_and_explicit_renewal() -> Result<()> {
     assert!(next.url().contains("X-Amz-Expires=172800"));
     assert_eq!(reqwest::get(link.url()).await?.status(), 404);
     assert_eq!(reqwest::get(next.url()).await?.status(), 200);
-    assert!(build(&paths, &fwd).await.is_err());
+    // A separately rotated URL cannot be detected without contacting storage.
+    assert_eq!(sent_link(&paths, &build(&paths, &fwd).await?.message).url(), link.url());
     assert_eq!(bucket.lock().unwrap().copies, 2);
     storage
         .rotate(&storage.current(&link.id).await?, None)
@@ -216,7 +219,138 @@ async fn private_upload_reuse_and_explicit_renewal() -> Result<()> {
 }
 
 #[tokio::test]
-async fn scheduled_upload_and_verified_save() -> Result<()> {
+async fn include_freezes_the_card_and_send_needs_no_storage_connection() -> Result<()> {
+    for checksum in [true, false] {
+        let (_dir, paths, cfg, mut s, mut d) = fixture()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        s.endpoint = format!("http://{}", listener.local_addr()?);
+        s.include_sha256 = checksum;
+        Accounts::save(&paths, s.clone(), "synthetic")?;
+        Accounts::set_rule(&paths, "a", automatic(&s))?;
+        let bucket = Arc::new(std::sync::Mutex::new(Bucket::default()));
+        let server = tokio::spawn(mock(listener, bucket.clone()));
+        let file = paths.data_dir.join("Résumé & budget.xlsx");
+        let data = vec![42; 6_025_728];
+        fs::write(&file, &data)?;
+        let mut storage = Storage::connect(&paths, &s.id)?;
+        let progress = Upload::default();
+        let (private, _) = storage.upload_private_with_progress(&paths, &file, &progress).await?;
+        assert_eq!(progress.bytes_sent(), data.len() as u64);
+        let (active, mut p) = storage.include(&paths, &private, Some(file.clone())).await?;
+        let url = storage.copy_link(&active).await?;
+        let (_, same) = storage.include(&paths, &active, None).await?;
+        assert_eq!(same.info.card.as_ref().unwrap().url, url);
+        assert_eq!(bucket.lock().unwrap().copies, 1);
+        assert!(p.place_inline());
+        let block = p.draft_block();
+        assert!(block.starts_with("Shared file: Résumé & budget.xlsx (5.7 MiB)\nDownload available until: "));
+        assert_eq!(block.lines().nth(2), Some("Download File"));
+        assert_eq!(block.lines().count(), if checksum { 4 } else { 3 });
+        assert!(!format!("{p:?}").contains("X-Amz-"));
+        d.body = format!("Before\n{block}\nAfter");
+        d.html = Some(format!("<div>Before</div>{}<div>After</div>", p.draft_html()));
+        d.shared = vec![p];
+        d.send_at = Some(100);
+        let raw = d.build_unchecked()?.sent_copy;
+        assert!(!String::from_utf8_lossy(&raw).contains("X-Amz-"));
+        preserve(&d, &raw)?;
+        let mut reopened = Draft::reopen_scheduled(&cfg, "a", &raw)?;
+        restore(&paths, &mut reopened, &saved_source("a", &raw))?;
+        assert_eq!(reopened.shared[0].draft_block(), block);
+        server.abort();
+        let _ = server.await;
+        fs::remove_file(file)?;
+        s.include_sha256 = !checksum;
+        Accounts::save(&paths, s.clone(), "synthetic")?;
+        assert!(reopened.shared[0].download_url(&paths, "a")? == url);
+        let sent = build(&paths, &reopened).await?;
+        let msg = mail_parser::MessageParser::default().parse(&sent.message).unwrap();
+        let plain = msg.body_text(0).unwrap().replace("\r\n", "\n");
+        let html = msg.body_html(0).unwrap();
+        assert!(plain.contains(&block.replace("Download File", &format!("Download File: {url}"))));
+        assert!(html.contains("Résumé &amp; budget.xlsx (5.7 MiB)") && html.contains(">Download File</a>"));
+        assert!(html.contains(&escape(&url)) && html.contains("background:#2f6fde"));
+        for body in [&plain[..], &html[..], &block[..]] {
+            assert_eq!(body.contains("SHA-256: "), checksum);
+            assert_eq!(body.contains(&sha_hex(&data)), checksum);
+        }
+        reopened.shared[0].info.expires = 1;
+        assert!(reopened.shared[0].download_url(&paths, "a").is_err());
+        let error = build(&paths, &reopened).await.err().unwrap();
+        assert_eq!(error.to_string(), "Link expired. Create a new link in Share File.");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sent_share_has_both_mime_parts_in_plain_and_rich_mode() -> Result<()> {
+    let (_dir, paths, _, s, mut d) = fixture()?;
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    Accounts::set_rule(&paths, "a", automatic(&s))?;
+    let file = paths.data_dir.join("qhyccd.dll");
+    fs::File::create(&file)?.set_len(6_025_728)?;
+    let snapshot = Pending::snapshot(&paths, &s, &file)?;
+    let object = Object::uploaded(&s, &snapshot, Some(s.days))?;
+    let url = s.open(&paths)?.link(&object)?;
+    let mut pending = Pending::stored(&paths, &s, &object)?;
+    let hash = pending.info.sha256.clone();
+    pending.info.card = Some(Card {
+        url: url.clone(),
+        date: "Dec 31, 2026".into(),
+        include_sha256: true,
+    });
+    pending.place_inline();
+    d.body = format!("A < B & C\n\n{}\nAfter", pending.draft_block());
+    let rich = format!("<div>A &lt; B &amp; C</div><div><br></div>{}<div><b>After</b></div>", pending.draft_html());
+    d.shared.push(pending);
+    let expected_text = format!("Shared file: qhyccd.dll (5.7 MiB)\nDownload available until: Dec 31, 2026\nDownload File: {url}\nSHA-256: {hash}");
+    let expected_html = format!(r#"<div style="margin:12px 0;padding:12px 16px;max-width:480px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;font-family:sans-serif;font-size:14px;line-height:1.5;color:#222">
+  <div style="font-weight:600">Shared file: qhyccd.dll (5.7 MiB)</div>
+  <div style="color:#555">Download available until: Dec 31, 2026</div>
+  <div style="margin:8px 0"><a href="{}" style="display:inline-block;padding:6px 14px;border-radius:4px;background:#2f6fde;color:#ffffff;text-decoration:none;font-weight:600">Download File</a></div>
+  <div style="font-size:12px;color:#666;overflow-wrap:anywhere">SHA-256: {hash}</div>
+</div>"#, escape(&url));
+    for html in [None, Some(rich)] {
+        d.html = html;
+        let after = if d.html.is_some() { "<b>After</b>" } else { "After" };
+        let built = build(&paths, &d).await?;
+        for raw in [&built.message, &built.sent_copy] {
+            // Inspect actual MIME parts, without synthesizing one from the other.
+            let bodies = thurn_render::bodies(raw);
+            let plain = bodies.text.unwrap().replace("\r\n", "\n");
+            let html = bodies.html.unwrap().replace("\r\n", "\n");
+            assert_eq!(plain.trim_end(), format!("A < B & C\n\n{expected_text}\nAfter"));
+            assert_eq!(html.trim_end(), format!("<div>A &lt; B &amp; C</div><div><br></div>{expected_html}<div>{after}</div>"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_a_stalled_storage_request() -> Result<()> {
+    let (_dir, paths, _, mut s, _) = fixture()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    s.endpoint = format!("http://{}", listener.local_addr()?);
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    let file = paths.data_dir.join("upload.txt");
+    fs::write(&file, BYTES)?;
+    let mut storage = Storage::connect(&paths, &s.id)?;
+    let upload = Upload::default();
+    let cancel = async {
+        let (_stalled, _) = listener.accept().await.unwrap();
+        upload.cancel();
+    };
+    let run = storage.upload_private_with_progress(&paths, &file, &upload);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run, cancel)
+    }).await?;
+    assert_eq!(result.unwrap_err().to_string(), "Upload cancelled");
+    assert_eq!(upload.bytes_sent(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_scheduled_upload_and_verified_save() -> Result<()> {
     let (_dir, paths, cfg, mut s, mut d) = fixture()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     s.endpoint = format!("http://{}", listener.local_addr()?);
@@ -230,8 +364,8 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
     let block = d.shared[0].draft_block();
     d.body = format!("Please review.\n{block}\nThanks!\n");
     d.html = Some(format!(
-        "<html><body><div>Please review.</div><div>{}</div><div><b>Thanks!</b></div></body></html>",
-        escape(&block)
+        "<html><body><div>Please review.</div>{}<div><b>Thanks!</b></div></body></html>",
+        d.shared[0].draft_html()
     ));
     d.check()?;
     let mut broken = d.clone();
@@ -257,7 +391,7 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
     restore(&paths, &mut reopened, &source)?;
     assert_eq!(reopened.shared.len(), 1);
     assert!(reopened.body.contains(&block) && !reopened.body.contains("X-Amz-"));
-    assert!(reopened.html.as_ref().unwrap().contains(&escape(&block)));
+    assert!(reopened.html.as_ref().unwrap().contains(&reopened.shared[0].draft_html()));
     reopened.check()?;
     let bucket = std::sync::Arc::new(std::sync::Mutex::new(Bucket {
         fail_upload: true,
@@ -278,7 +412,7 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
             assert!(
                 body.find("Please review.").unwrap() < url && url < body.find("Thanks!").unwrap()
             );
-            assert!(!body.contains("Link added on send"));
+            assert!(!body.contains("Download Link"));
             assert_eq!(body.matches("Shared file:").count(), 1);
             assert!(
                 body.contains(&sha_hex(BYTES))
@@ -301,7 +435,8 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
         if !inline {
             draft.shared[0].info.inline = false;
             draft.body = draft.body.replace(&block, "");
-            draft.html = draft.html.map(|html| html.replace(&format!("<div>{}</div>", escape(&block)), ""));
+            let placed = draft.shared[0].draft_html();
+            draft.html = draft.html.map(|html| html.replace(&placed, ""));
         }
         let without = build(&paths, &draft).await?;
         for raw in [&without.message, &without.sent_copy] {
@@ -313,16 +448,18 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
             assert!(links(&plain, &paths, false).is_empty());
             for body in [plain, msg.body_html(0).unwrap()] {
                 assert!(!body.contains("SHA-256:") && !body.contains(&sha_hex(BYTES)));
-                assert!(body.contains("Shared file:") && body.contains("Download until"));
+                assert!(body.contains("Shared file:") && body.contains("Download available until:"));
                 assert!(body.contains("X-Amz-Signature="));
-                assert!(!body.contains("Link added on send") && !body.contains("<small"));
+                assert!(!body.contains("Download Link") && !body.contains("<small"));
             }
         }
     }
     assert_eq!(bucket.lock().unwrap().uploads, uploads);
     s.include_sha256 = true;
     Accounts::save(&paths, s.clone(), "synthetic")?;
-    let mut incoming = links(&text, &paths, false);
+    // A rounded display size is informational. Verify the response directly,
+    // without relying on an inventory match or parsing the displayed units.
+    let mut incoming = links(&text.replace("0.0 MiB", "15 bytes"), &paths, false);
     assert_eq!(incoming.len(), 1);
     let dest = paths.data_dir.join("download");
     incoming.remove(0).save(&paths, &cfg, &dest).await?;
@@ -380,7 +517,7 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
     assert!(rich.contains("<b>Thanks!</b>") && !rich.contains("X-Amz-"));
     assert!(
         forward_html(
-            msg.body_html(0).unwrap().replace("<strong>", "<b>"),
+            msg.body_html(0).unwrap().replace("font-weight:600", "font-weight:700"),
             &references
         )
         .is_none()
@@ -682,6 +819,7 @@ impl ObjectStore for Fake {
         _size: u64,
         _sha256: &str,
         fields: std::collections::BTreeMap<&'static str, String>,
+        _sent: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> Result<()> {
         self.call("put", key)?;
         let mut bytes = Vec::new();

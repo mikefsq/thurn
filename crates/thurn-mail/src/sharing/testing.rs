@@ -92,7 +92,10 @@ impl Bucket {
             return ("200 OK", String::new(), xml.into_bytes());
         }
         if method == "PUT" {
-            assert!(headers.contains("filename*=UTF-8''R%C3%A9sum%C3%A9%20%26%20budget.xlsx"));
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let name = URL_SAFE_NO_PAD.decode(header("x-amz-meta-thurn-name: ").unwrap()).unwrap();
+            let name = std::str::from_utf8(&name).unwrap();
+            assert!(headers.contains(&format!("filename*=UTF-8''{}", s3::encode(name))));
             let meta = headers
                 .lines()
                 .filter(|l| l.starts_with("x-amz-meta-"))
@@ -113,7 +116,7 @@ impl Bucket {
                 return ("403 Forbidden", String::new(), b"secret error".to_vec());
             }
             assert!(headers.contains(&format!("x-amz-content-sha256: {}", sha_hex(&bytes))));
-            assert_eq!(bytes, BYTES);
+            assert!(headers.contains(&format!("x-amz-meta-thurn-sha256: {}", sha_hex(&bytes))));
             self.uploads += 1;
             self.data.insert(path, (meta, bytes));
             if std::mem::take(&mut self.lose_ack) {

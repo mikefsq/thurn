@@ -405,6 +405,35 @@ fn input_methods_compose_in_place() -> anyhow::Result<()> {
 }
 
 #[test]
+fn narrow_card_wraps_and_scrolls_with_its_button() -> anyhow::Result<()> {
+    let _session = Session::new(0)?;
+    let block = format!("Shared file: driver.dll (5.7 MiB)\nDownload available until: Dec 31, 2026\nDownload File\nSHA-256: {}", "a".repeat(64));
+    let mut doc = Doc { rich: true, ..Doc::default() };
+    let mut view = View::default();
+    view.set_look(Look { width: 260., height: 100., scale: 2., font: 14., ..Look::default() }, &doc);
+    let mut card = fragment(&block, &Style::of(SHARED));
+    card.last_mut().unwrap().end = Style::default();
+    card.push(Para::default());
+    let (_, after) = doc.splice(Pos::default(), Pos::default(), card);
+    view.splice(&doc, 0, 1, doc.paras.len());
+    let caret = view.caret(&doc, after, Affinity::Downstream);
+    assert!(caret.y0 > 2. * 159.); // taller than the unwrapped card
+    view.reveal(caret);
+    view.paint(&doc, None, &mut vec![]);
+    assert!(view.scroll > 0. && caret.y1 as f32 <= view.scroll + view.page());
+    let label = view.caret(&doc, Pos { line: 2, byte: 0 }, Affinity::Downstream);
+    view.scroll = label.y0 as f32 - 40.;
+    let mut buttons = Vec::new();
+    view.paint(&doc, None, &mut buttons);
+    let (rect, text) = &buttons[0];
+    assert_eq!(text, &block);
+    assert!(rect.x1 <= 250. && rect.y0 < 20. && rect.y1 > 20.);
+    let (at, _) = view.hit(&doc, rect.center().x as f32 * 2., rect.center().y as f32 * 2. + view.scroll);
+    assert_eq!(at.line, 2);
+    Ok(())
+}
+
+#[test]
 fn shared_lines_are_protected() -> anyhow::Result<()> {
     let b = Bench::new()?;
     let file = b.s.dir.path().join("Résumé & budget.xlsx");
@@ -425,7 +454,8 @@ fn shared_lines_are_protected() -> anyhow::Result<()> {
     b.e.change_format(true, 0, None, &mut shared);
     b.e.act("select-all", "");
     b.e.act("bold", "on");
-    assert!(b.e.to_html().contains(&format!("<div>{}</div>", block.replace('&', "&amp;"))), "{}", b.e.to_html());
+    let divs: String = block.split('\n').map(|l| format!("<div>{}</div>", l.replace('&', "&amp;"))).collect();
+    assert!(b.e.to_html().contains(&divs), "{}", b.e.to_html());
     b.e.act("delete", "");
     assert_eq!(b.e.to_plain(), block);
     b.e.act("undo", "");

@@ -3,7 +3,7 @@ use super::{Response, quote, window::Compose};
 use crate::{Gui, ui::compose as area};
 use slint::{ModelRc, VecModel};
 use std::rc::Rc;
-use thurn_app::{jobs, profile, runtime};
+use thurn_app::{profile, runtime};
 use thurn_mail::{compose::{Draft, DraftSchedule, OriginalMessage, ReplyKind}, sharing::Link, sync::Cmd};
 use thurn_store::store::Row;
 
@@ -131,19 +131,31 @@ fn forward_links(gui: &Rc<Gui>, mut draft: Draft, original: OriginalMessage, lin
     let (g, paths, mail) = (gui.clone(), gui.paths.clone(), draft.account.clone());
     gui.status("Checking shared files…", false);
     runtime::spawn(async move {
-        let result = jobs::work("storage", move || thurn_mail::send::block_on(thurn_mail::sharing::prepare_forward(&paths, &mail, links)))
-            .await.unwrap_or_else(|_| Err(anyhow::anyhow!("Storage operation interrupted")));
+        let result = crate::shared_files::work(move || thurn_mail::send::block_on(thurn_mail::sharing::prepare_forward(&paths, &mail, links))).await;
         g.status("", false);
         let (question, detail, buttons): (_, _, &[&str]) = match &result {
             Ok((_, summary)) => ("Include shared files?",
-                format!("{summary}\n\nActive links keep their expiration. Sending creates new links for expired or revoked files."),
+                format!("{summary}\n\nActive links keep their expiration. Include creates new links for expired or revoked files."),
                 &["Cancel", "Forward Without Files", "Include Files"]),
             Err(e) => ("Cannot include shared files",
                 format!("{e:#}\n\nYou can forward the message without its shared files."),
                 &["Cancel", "Forward Without Files"]),
         };
         match (g.choose(g.main_frame().as_ref(), question, &detail, buttons, None).await, result) {
-            (2, Ok((files, _))) => draft.shared = files,
+            (2, Ok((files, _))) => {
+                let (paths, mail) = (g.paths.clone(), draft.account.clone());
+                g.status("Preparing shared links…", false);
+                let included = crate::shared_files::work(move || thurn_mail::send::block_on(async move {
+                    let mut attached = vec![];
+                    for file in files { attached.push(file.include_forward(&paths, &mail).await?); }
+                    anyhow::Ok(attached)
+                })).await;
+                g.status("", false);
+                match included {
+                    Ok(files) => draft.shared = files,
+                    Err(e) => return g.status(&format!("{e:#}"), true),
+                }
+            }
             (1, _) => {}
             _ => return,
         }

@@ -366,7 +366,12 @@ impl Gui {
 
     /// Button index, or 0 after Escape. The first button must be the safe one.
     pub async fn choose(&self, parent: Option<&Rc<Frame>>, title: &str, detail: &str, buttons: &[&str], primary: Option<usize>) -> usize {
-        let Ok(dialog) = ui::dialogs::MessageDialog::new() else { return 0 };
+        self.choose_optional(parent, title, detail, buttons, primary).await.unwrap_or(0)
+    }
+
+    /// A dismissal is distinct from a button when every choice changes the draft.
+    pub async fn choose_optional(&self, parent: Option<&Rc<Frame>>, title: &str, detail: &str, buttons: &[&str], primary: Option<usize>) -> Option<usize> {
+        let dialog = ui::dialogs::MessageDialog::new().ok()?;
         dialog.set_heading(title.into());
         dialog.set_detail(detail.into());
         dialog.set_buttons(ModelRc::new(VecModel::from_iter(buttons.iter().map(|b| SharedString::from(*b)))));
@@ -374,12 +379,14 @@ impl Gui {
         let (tx, rx) = async_channel::bounded(1);
         let frame = self.open_modal(&dialog, parent);
         let f = Rc::downgrade(&frame);
+        let closed = tx.clone();
+        frame.on_closed(move || { closed.close(); });
         dialog.on_answered(move |i| {
             let _ = tx.try_send(i as usize);
             if let Some(f) = f.upgrade() { f.close(); }
         });
         drop((dialog, frame));
-        rx.recv().await.unwrap_or(0)
+        rx.recv().await.ok()
     }
 
     pub fn alert_in(&self, parent: Option<&Rc<Frame>>, title: &str, detail: &str) {

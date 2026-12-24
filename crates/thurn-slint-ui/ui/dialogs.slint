@@ -100,6 +100,8 @@ export component VaultDialog inherits AppWindow {
             first := LineEdit {
                 text <=> root.password;
                 input-type: peek.shown ? InputType.text : InputType.password;
+                // Slint mask glyph is big U+25CF. Smaller font gives bullet size.
+                font-size: !peek.shown && self.text != "" ? Theme.font * 0.6 : Theme.font;
                 enabled: !root.busy;
                 accessible-label: "Master password";
                 accepted => { if (root.create) { second.focus(); } else { root.submit(); } }
@@ -116,6 +118,7 @@ export component VaultDialog inherits AppWindow {
                 second := LineEdit {
                     text <=> root.again;
                     input-type: peek-again.shown ? InputType.text : InputType.password;
+                    font-size: !peek-again.shown && self.text != "" ? Theme.font * 0.6 : Theme.font;
                     enabled: !root.busy && root.create;
                     accessible-label: "Repeat master password";
                     accepted => { root.submit(); }

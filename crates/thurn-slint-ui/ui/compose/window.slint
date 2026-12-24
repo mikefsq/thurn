@@ -12,9 +12,6 @@ export struct Attachment {
     link: string,
     /// Has its original file, so clearing the link attaches that.
     can-unshare: bool,
-    can-renew: bool,
-    renew: bool,
-    renew-tip: string,
 }
 
 export struct StorageChoice { name: string, current: bool }
@@ -50,7 +47,6 @@ component Tile inherits Rectangle {
     in property <Attachment> file;
     callback share;
     callback unshare;
-    callback renew(on: bool);
     callback remove;
     border-radius: Theme.radius;
     border-width: 1px;
@@ -89,12 +85,7 @@ component Tile inherits Rectangle {
                 max-width: Theme.font * 21;
                 Tooltip { text: @markdown("\{file.link}\nAnyone with the link can download the file."); }
             }
-            if file.can-renew: Rectangle {
-                HorizontalLayout {
-                    CheckBox { text: "Renew on Send"; checked: file.renew; toggled => { root.renew(self.checked); } }
-                }
-                Tooltip { text: @markdown("\{file.renew-tip}"); }
-            }
+
         }
         VerticalLayout {
             alignment: center;
@@ -165,7 +156,6 @@ export component ComposeWindow inherits AppWindow {
     callback use-storage(index: int);
     callback share-file(index: int);
     callback unshare-file(index: int);
-    callback renew-file(index: int, on: bool);
     callback remove-file(index: int);
 
     public function focus-to() { to-field.grab(); }
@@ -353,7 +343,6 @@ export component ComposeWindow inherits AppWindow {
                     file: file;
                     share => { root.share-file(i); }
                     unshare => { root.unshare-file(i); }
-                    renew(on) => { root.renew-file(i, on); }
                     remove => { root.remove-file(i); }
                 }
             }

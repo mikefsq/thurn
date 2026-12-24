@@ -3,7 +3,32 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::{StreamExt, TryStreamExt};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::{AtomicU64, Ordering}};
+
+/// One transfer per handle. Dropping the in-flight request stops streaming;
+/// snapshotting also checks cancellation between reads.
+#[derive(Clone)]
+pub struct Upload {
+    sent: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Self { sent: Arc::default(), total: Arc::default(), cancel: tokio::sync::watch::channel(false).0 }
+    }
+}
+
+impl Upload {
+    pub fn bytes_sent(&self) -> u64 { self.sent.load(Ordering::Relaxed) }
+    pub fn progress(&self) -> f32 {
+        let total = self.total.load(Ordering::Relaxed).max(1);
+        (self.bytes_sent() as f32 / total as f32).min(1.)
+    }
+    pub fn cancel(&self) { self.cancel.send_replace(true); }
+    pub fn cancelled(&self) -> bool { *self.cancel.borrow() }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -29,6 +54,11 @@ fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 impl Object {
+    /// Link rotation changes the object key, but not the underlying file.
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.id == other.id && self.destination == other.destination && self.sha256 == other.sha256
+            && self.name == other.name && self.size == other.size
+    }
     pub fn state(&self) -> State {
         if self.key.ends_with("/stored") {
             State::Private
@@ -258,8 +288,20 @@ impl<R: ObjectStore> Storage<R> {
 
     /// Uploading privately never rotates an existing share or extends its life.
     pub async fn upload_private(&mut self, paths: &Paths, file: &Path) -> Result<(Object, bool)> {
+        self.upload_private_with_progress(paths, file, &Upload::default()).await
+    }
+    pub async fn upload_private_with_progress(&mut self, paths: &Paths, file: &Path, upload: &Upload) -> Result<(Object, bool)> {
+        upload.sent.store(0, Ordering::Relaxed);
+        let mut cancel = upload.cancel.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => anyhow::bail!("Upload cancelled"),
+            result = self.upload_file(paths, file, upload) => result,
+        }
+    }
+    async fn upload_file(&mut self, paths: &Paths, file: &Path, upload: &Upload) -> Result<(Object, bool)> {
         ensure!(!self.s.read_only, "Storage account is read-only");
-        let p = Pending::snapshot(paths, &self.s, file)?;
+        let p = Pending::snapshot_for_upload(paths, &self.s, file, Some(upload))?;
         if let Some(found) = self.matching(&p).await? {
             ensure!(
                 self.current(&found.id).await? == found,
@@ -268,7 +310,8 @@ impl<R: ObjectStore> Storage<R> {
             return Ok((found, false));
         }
         let obj = Object::uploaded(&self.s, &p, None)?;
-        self.put(&p, &obj).await?;
+        upload.total.store(p.size(), Ordering::Relaxed);
+        self.put(&p, &obj, Some(upload.sent.clone())).await?;
         let checked = self.current(&obj.id).await?;
         ensure!(
             checked.state() == State::Private
@@ -279,7 +322,7 @@ impl<R: ObjectStore> Storage<R> {
         );
         Ok((checked, true))
     }
-    pub(super) async fn put(&mut self, p: &Pending, obj: &Object) -> Result<()> {
+    pub(super) async fn put(&mut self, p: &Pending, obj: &Object, sent: Option<Arc<AtomicU64>>) -> Result<()> {
         ensure!(!self.s.read_only, "Storage is read-only");
         let file = tokio::fs::File::open(p.path())
             .await
@@ -290,7 +333,7 @@ impl<R: ObjectStore> Storage<R> {
             "Shared file changed. Attach it again."
         );
         self.remote
-            .put(&obj.key, file, meta.len(), &obj.sha256, obj.metadata())
+            .put(&obj.key, file, meta.len(), &obj.sha256, obj.metadata(), sent)
             .await
     }
     pub async fn inventory(&self) -> Result<Vec<Object>> {
@@ -373,6 +416,22 @@ impl<R: ObjectStore> Storage<R> {
         );
         Ok(copied)
     }
+    /// Validate the selected version before reusing its URL or creating a link.
+    pub async fn include(&self, paths: &Paths, obj: &Object, original: Option<PathBuf>) -> Result<(Object, Pending)> {
+        ensure!(self.s.target() == obj.destination, "Storage location changed");
+        let (active, url) = if obj.state() == State::Active {
+            (obj.clone(), self.copy_link(obj).await?)
+        } else {
+            let active = self.rotate(obj, Some(self.s.days)).await?;
+            let url = self.link(&active)?;
+            (active, url)
+        };
+        let mut pending = Pending::stored(paths, &self.s, &active)?;
+        pending.original = original;
+        pending.info.card = Some(Card::new(url, active.expires, self.s.include_sha256)?);
+        Ok((active, pending))
+    }
+
     pub async fn renew(&self, obj: &Object, days: u32) -> Result<String> {
         self.link(&self.rotate(obj, Some(days)).await?)
     }
@@ -395,6 +454,6 @@ impl<R: ObjectStore> Storage<R> {
             "File changed. Refresh first."
         );
         let (length, body) = self.remote.get(&obj.key).await?;
-        save_response(length, body, obj.size, &obj.sha256, paths, cfg, dest).await
+        save_response(length, body, Some(obj.size), &obj.sha256, paths, cfg, dest).await
     }
 }

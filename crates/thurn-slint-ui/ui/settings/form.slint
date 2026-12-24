@@ -105,7 +105,8 @@ export component TextField inherits Tip {
         edit := LineEdit {
             init => { self.text = root.value; if (root.wanted > 0) { self.focus(); } }
             accessible-label: root.name;
-            font-size: Theme.font;
+            // Slint mask glyph is big U+25CF, no property to change it. Smaller font gives bullet size.
+            font-size: root.secret && !root.shown && self.text != "" ? Theme.font * 0.6 : Theme.font;
             placeholder-text: root.own-hint != "" ? root.own-hint : root.hint;
             input-type: root.secret && !root.shown ? InputType.password : InputType.text;
             enabled: root.enabled && Form.enabled(Form.rev, root.key);

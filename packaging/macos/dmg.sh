@@ -63,8 +63,7 @@ if [[ $mode == source || $mode == local ]]; then
         echo "Missing $THURN_INSTALL_NAME_TOOL. Run brew install llvm" >&2
         exit 1
     fi
-    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-headerpad_max_install_names"
-    THURN_CODESIGN_IDENTITY=- python3 scripts/install-local.py --prefix "$input"
+    THURN_CODESIGN_IDENTITY="$identity" python3 scripts/install-local.py --prefix "$input"
     mkdir -p target
 fi
 

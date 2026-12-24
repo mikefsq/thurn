@@ -38,7 +38,7 @@ pub(super) fn show_links(gui: &Rc<Gui>, container: &gtk::Box, links: Vec<Link>) 
             .label(format!(
                 "{} · {} · {}",
                 link.name,
-                crate::preview::size_text(link.size as usize),
+                link.size_label,
                 link.host()
             ))
             .hexpand(true)

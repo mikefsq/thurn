@@ -1,9 +1,9 @@
 use super::*;
 use crate::{files::ANSWERS, testing::{ElementHandle, ElementRoot, Session}, ui::{dialogs::{LinkDialog, MessageDialog, TextDialog}, tools::StoredFile}};
 use slint::Model;
-use std::{sync::{Arc, Mutex}, time::Duration};
+use std::time::Duration;
 use thurn_app::activity::Service;
-use thurn_mail::{crypto::{KeyInfo, Protocol}, sharing::{Accounts, Settings, testing::{BYTES, Bucket, automatic, mock}}, sync::MailUpdate};
+use thurn_mail::{crypto::{KeyInfo, Protocol}, sharing::{Accounts, Settings, testing::BYTES}, sync::MailUpdate};
 
 fn has(window: &impl ElementRoot, label: &str) -> bool { ElementHandle::find_by_accessible_label(window, label).next().is_some() }
 
@@ -206,27 +206,10 @@ fn keys_offer_only_what_fits_the_selection() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Storage server on this computer, with the account saved and "first" allowed to send from it.
-fn storage(s: &Session) -> anyhow::Result<(Settings, Arc<Mutex<Bucket>>)> {
-    let bucket = Arc::new(Mutex::new(Bucket::default()));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let account = Settings {
-        enabled: true, name: "Storage".into(), bucket: "bucket".into(), access_key: "EXAMPLE".into(),
-        endpoint: format!("http://{}", listener.local_addr()?), ..Settings::default()
-    };
-    let served = bucket.clone();
-    std::thread::spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
-        .block_on(async { mock(tokio::net::TcpListener::from_std(listener).unwrap(), served).await }));
-    Accounts::save(&s.gui.paths, account.clone(), "synthetic")?;
-    Accounts::set_rule(&s.gui.paths, "first", automatic(&account))?;
-    Ok((account, bucket))
-}
-
 #[test]
 fn stored_files_upload_share_revoke_and_delete() -> anyhow::Result<()> {
     let s = Session::new(0)?;
-    let (account, bucket) = storage(&s)?;
+    let (account, bucket) = crate::testing::storage(&s)?;
     s.run("stored-files");
     let w = s.window::<crate::ui::tools::StoredFilesWindow>();
     s.wait(|| !w.get_loading());

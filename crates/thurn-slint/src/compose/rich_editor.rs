@@ -17,6 +17,7 @@ pub enum Pasted {
 #[derive(Default)]
 pub struct Shown {
     pub picture: slint::Image,
+    pub downloads: Vec<(kurbo::Rect, String)>,
     pub picture_size: (f32, f32),
     pub content_height: f32,
     pub scroll: f32,
@@ -47,7 +48,7 @@ pub trait Host: 'static {
 }
 
 /// `rich_host!(crate::ui::compose => ComposeWindow);` for a window with a RichTextEditor inside.
-/// The area's .slint file must export RichText and RichState.
+/// The area's .slint file must export RichText, RichState and RichDownload.
 #[macro_export]
 macro_rules! rich_host {
     ($area:path => $window:ident) => {
@@ -67,8 +68,17 @@ macro_rules! rich_host {
                     use $crate::rich_doc::*;
                     let Some(w) = self.upgrade() else { return };
                     let t = w.global::<area::RichText>();
-                    let rev = t.get_state().rev.wrapping_add(1);
+                    use slint::Model as _;
+                    let old = t.get_state();
+                    let rev = old.rev.wrapping_add(1);
+                    let downloads: Vec<_> = s.downloads.into_iter().map(|(r, block)| area::RichDownload {
+                        x: r.x0 as f32, y: r.y0 as f32, width: r.width() as f32, height: r.height() as f32, block: block.into(),
+                    }).collect();
+                    // A refresh between pointer down and up must keep the pressed button alive.
+                    let downloads = if old.downloads.iter().eq(downloads.iter().cloned()) { old.downloads }
+                        else { slint::ModelRc::new(slint::VecModel::from(downloads)) };
                     t.set_state(area::RichState {
+                        downloads,
                         picture: s.picture, picture_width: s.picture_size.0, picture_height: s.picture_size.1, content_height: s.content_height,
                         caret_x: s.caret.0, caret_y: s.caret.1, caret_height: s.caret.2, caret_width: s.caret_width, moving: s.moving, selected: s.selected, rich: s.rich,
                         bold: s.bits & BOLD != 0, italic: s.bits & ITALIC != 0, underline: s.bits & UNDERLINE != 0, strike: s.bits & STRIKE != 0,
@@ -407,7 +417,8 @@ impl State {
                 let (x, y) = (r.start.max(from), r.end.min(to));
                 if x < y && !s.has(SHARED) { add(Pos { line, byte: x }, Pos { line, byte: y }); }
             }
-            if line < b.line { add(self.doc.line_end(line), Pos { line: line + 1, byte: 0 }); }
+            // Line ends inside a shared block stay.
+            if line < b.line && !p.end.has(SHARED) { add(self.doc.line_end(line), Pos { line: line + 1, byte: 0 }); }
         }
         for (x, y) in parts.into_iter().rev() { self.change(x, y, fragment("", &Style::default()), kind); }
         self.anchor = self.caret;
@@ -618,10 +629,18 @@ impl State {
                 self.step(|s| {
                     let mut at = s.caret;
                     // Not into another shared line.
-                    if !s.doc.editable(at) { at = s.doc.line_end(at.line); }
+                    if !s.doc.editable(at) {
+                        at = s.doc.line_end(at.line);
+                        // Shared block spans lines. Go past its last line.
+                        while !s.doc.editable(at) && at.line + 1 < s.doc.paras.len() { at = s.doc.line_end(at.line + 1); }
+                    }
                     let plain = Style::default();
                     let mut new = if at.byte > 0 || at.line == 0 { fragment("\n", &plain) } else { vec![Para::default()] };
-                    *new.last_mut().unwrap() = Para { end: plain.clone(), ..fragment(&line, &Style::of(SHARED)).remove(0) };
+                    // Block spans lines. Inner line ends stay protected, the last one is plain.
+                    let mut block = fragment(&line, &Style::of(SHARED));
+                    block.last_mut().unwrap().end = plain.clone();
+                    new.pop();
+                    new.extend(block);
                     new.push(Para::default());
                     s.caret = s.change(at, at, new, Kind::Other);
                     s.anchor = s.caret;
@@ -629,7 +648,8 @@ impl State {
             } else if let Some((a, b)) = self.doc.find(&line) {
                 // A switch or a reopened draft made the text new.
                 self.doc.restyle(a, b, &|s| *s = Style::of(SHARED));
-                self.view.touch(a.line);
+                for l in a.line..=b.line { self.view.touch(l); }
+                self.view.measure_cards(&self.doc, a.line..b.line + 1);
             }
         }
     }
@@ -862,7 +882,7 @@ impl RichEditor {
     pub fn place_shares(&self, shared: &mut [Pending]) {
         if shared.is_empty() { return; }
         self.state.borrow_mut().place_shares(shared);
-        self.edited(false);
+        self.edited(true);
     }
 
     pub fn remove_share(&self, file: &Pending) {
@@ -1090,7 +1110,8 @@ impl RichEditor {
                 s.view.reveal(r);
             }
             let selection = s.selection();
-            let picture = s.view.paint(&s.doc, selection);
+            let mut downloads = Vec::new();
+            let picture = s.view.paint(&s.doc, selection, &mut downloads);
             let r = s.view.caret(&s.doc, caret, s.affinity);
             let k = s.view.look.scale.max(0.01);
             let next = s.view.neighbour(&s.doc, caret, true);
@@ -1099,7 +1120,7 @@ impl RichEditor {
             let scroll = s.view.scroll;
             Shown {
                 picture_size: (picture.size().width as f32 / k, picture.size().height as f32 / k),
-                picture,
+                picture, downloads,
                 content_height: s.view.content_height() / k,
                 scroll: scroll / k,
                 caret: ((r.x0 as f32).round() / k, (r.y0 as f32 - scroll).round() / k, r.height() as f32 / k),

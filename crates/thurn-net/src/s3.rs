@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures::{Stream, TryStreamExt};
 use reqwest::{Client, Response};
 use ring::hmac;
-use std::time::Duration;
+use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tokio_util::io::ReaderStream;
 
 pub fn encode(s: &str) -> String {
@@ -129,6 +129,7 @@ pub trait ObjectStore: Send + Sync {
         size: u64,
         sha256: &str,
         fields: BTreeMap<&'static str, String>,
+        sent: Option<Arc<AtomicU64>>,
     ) -> impl Future<Output = Result<()>> + Send;
     /// Copy only while source still has `etag`.
     fn copy(
@@ -295,13 +296,18 @@ impl ObjectStore for S3 {
         size: u64,
         sha256: &str,
         fields: BTreeMap<&'static str, String>,
+        sent: Option<Arc<AtomicU64>>,
     ) -> Result<()> {
         use crate::transfer::{self, RESPONSE_WAIT, UPLOAD_STALL};
         // Long uploads have separate stall and response timers.
         let reader = std::mem::replace(&mut self.client, client(true)?);
         let request = self.request(Method::PUT, key, "", sha256, fields);
         self.client = reader;
-        let stream = ReaderStream::with_capacity(file, 128 * 1024);
+        let stream = ReaderStream::with_capacity(file, 128 * 1024).inspect_ok(move |chunk| {
+            if let Some(sent) = &sent {
+                sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+        });
         checked(transfer::send_stream(request, stream, size, UPLOAD_STALL, RESPONSE_WAIT).await?)?;
         Ok(())
     }

@@ -2,7 +2,7 @@
 use crate::rich_doc::{BIG, BOLD, Doc, ITALIC, Pos, QUOTE, SHARED, SMALL, STRIKE, Style, UNDERLINE};
 use anyrender::{AntiAliasing, Glyph, GlyphPixelSnap, ImageRenderer, PaintScene};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use kurbo::{Affine, BezPath, Rect, Stroke, Vec2};
+use kurbo::{Affine, BezPath, Rect, RoundedRectRadii, Stroke, Vec2};
 use parley::{Affinity, Cursor, FontContext, FontFamily, FontStyle, FontWeight, Layout, LayoutContext, LineHeight, OverflowWrap,
     PositionedLayoutItem, Selection, StyleProperty, VerticalAlign};
 use peniko::{Color, Fill, ImageBrush};
@@ -50,6 +50,33 @@ const KEEP: usize = 300;
 
 fn color([r, g, b, a]: [u8; 4]) -> Color { Color::from_rgba8(r, g, b, a) }
 
+/// Only a protected multi-line share has a card. Typed text and old single-line
+/// draft markers keep their normal layout. No URL is part of the document.
+#[derive(Clone, Copy, PartialEq)]
+enum CardLine { Title, Expiry, Download, Checksum }
+
+impl CardLine {
+    fn at(doc: &Doc, line: usize) -> Option<Self> {
+        let p = &doc.paras[line];
+        if !doc.rich || !p.spans.first()?.1.has(SHARED) { return None; }
+        let index = doc.paras[..line].iter().rev().take_while(|p| p.end.has(SHARED)).count();
+        match index {
+            0 if p.end.has(SHARED) => Some(Self::Title),
+            1 => Some(Self::Expiry),
+            2 if !p.end.has(SHARED) || line + 1 < doc.paras.len() => Some(Self::Download),
+            3 => Some(Self::Checksum),
+            _ => None,
+        }
+    }
+
+    // Same logical dimensions as share_html. Includes the border and outer margin.
+    fn inset(self) -> f32 { if self == Self::Download { 31. } else { 17. } }
+    fn above(self) -> f32 { match self { Self::Title => 25., Self::Download => 14., _ => 0. } }
+    fn below(self, last: bool) -> f32 {
+        (if self == Self::Download { 14. } else { 0. }) + if last { 25. } else { 0. }
+    }
+}
+
 impl View {
     pub fn set_look(&mut self, look: Look, doc: &Doc) {
         if self.look == look { return; }
@@ -65,6 +92,7 @@ impl View {
     pub fn reset(&mut self, doc: &Doc) {
         self.preedit = None;
         self.rows = doc.paras.iter().map(|p| Row { height: self.guess(p.text.len()), layout: None }).collect();
+        self.measure_cards(doc, 0..doc.paras.len());
     }
 
     fn guess(&self, bytes: usize) -> f32 {
@@ -81,7 +109,17 @@ impl View {
         if let Some((at, _)) = self.preedit.take() { self.touch(at.line); }
         let rows: Vec<_> = doc.paras[line..line + new].iter().map(|p| Row { height: self.guess(p.text.len()), layout: None }).collect();
         self.rows.splice(line..line + old, rows);
+        self.measure_cards(doc, line..line + new);
         self.touch(line + new);
+    }
+
+    /// The caret after a newly inserted card must scroll by its full height
+    /// before the first paint, including padding and any wrapped lines.
+    pub fn measure_cards(&mut self, doc: &Doc, lines: Range<usize>) {
+        if !doc.rich || self.look.scale <= 0. { return; }
+        for line in lines {
+            if CardLine::at(doc, line).is_some() { self.row(doc, line); }
+        }
     }
 
     /// Layout is stale. The quote state of a line also depends on the line before.
@@ -110,14 +148,24 @@ impl View {
         self.scroll = self.scroll.min(self.content_height() - self.page()).max(0.).round();
     }
 
+    fn card_width(&self) -> f32 { self.inner_width().min(514. * self.look.scale) }
+
+    fn above(&self, doc: &Doc, line: usize) -> f32 {
+        CardLine::at(doc, line).map_or(0., |part| part.above() * self.look.scale)
+    }
+
     fn indent(&self, doc: &Doc, line: usize) -> f32 {
+        if let Some(part) = CardLine::at(doc, line) { return (SIDE + part.inset()) * self.look.scale; }
         (if doc.line_is_quote(line) { INDENT } else { SIDE }) * self.look.scale
     }
 
     fn row(&mut self, doc: &Doc, line: usize) -> &Layout<Ink> {
         if self.rows[line].layout.is_none() {
             let layout = self.build(doc, line);
-            self.rows[line] = Row { height: layout.height().ceil(), layout: Some(layout) };
+            let padding = CardLine::at(doc, line).map_or(0., |part| {
+                (part.above() + part.below(!doc.paras[line].end.has(SHARED))) * self.look.scale
+            });
+            self.rows[line] = Row { height: layout.height().ceil() + padding, layout: Some(layout) };
         }
         self.rows[line].layout.as_ref().unwrap()
     }
@@ -134,7 +182,8 @@ impl View {
             }
             runs.push((at.byte..at.byte + preedit.len(), Style::of(UNDERLINE)));
         }
-        let layout = self.shape(doc, &text, &runs, &[]);
+        let part = CardLine::at(doc, line);
+        let layout = self.shape(doc, part, &text, &runs, &[]);
         if !text.contains('\t') { return layout; }
         // Tab stops need the widths before each tab. Shape again with them.
         let stop = self.look.font * if doc.rich { 0.28 } else { 0.6 } * 8.;
@@ -146,14 +195,24 @@ impl View {
             shift += gap;
             (i, if to >= from { gap } else { 0. })
         }).collect();
-        self.shape(doc, &text, &runs, &gaps)
+        self.shape(doc, part, &text, &runs, &gaps)
     }
 
-    fn shape(&self, doc: &Doc, text: &str, runs: &[(Range<usize>, Style)], tabs: &[(usize, f32)]) -> Layout<Ink> {
+    fn shape(&self, doc: &Doc, part: Option<CardLine>, text: &str, runs: &[(Range<usize>, Style)], tabs: &[(usize, f32)]) -> Layout<Ink> {
         FONTS.with_borrow_mut(|(fonts, context)| {
             let Look { scale, font, ink, .. } = self.look;
             let mut b = context.ranged_builder(fonts, text, scale, true);
-            b.push_default(StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(if doc.rich { "system-ui, sans-serif" } else { "Menlo, Consolas, monospace" }))));
+            let family = if part.is_some() { "Arial, Helvetica, sans-serif" }
+                else if doc.rich { "system-ui, sans-serif" } else { "Menlo, Consolas, monospace" };
+            b.push_default(StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(family))));
+            let (font, ink) = match part {
+                Some(CardLine::Title) => (14., [34, 34, 34, 255]),
+                Some(CardLine::Expiry) => (14., [85, 85, 85, 255]),
+                Some(CardLine::Download) => (14., [255; 4]),
+                Some(CardLine::Checksum) => (12., [102, 102, 102, 255]),
+                None => (font, ink),
+            };
+            if part.is_some() { b.push_default(StyleProperty::LineHeight(LineHeight::Absolute(font * 1.5))); }
             b.push_default(StyleProperty::FontSize(font));
             b.push_default(StyleProperty::Brush(Ink::Color(ink)));
             b.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
@@ -162,7 +221,7 @@ impl View {
                 let mut push = |property| b.push(property, r.clone());
                 if s.has(QUOTE) { push(StyleProperty::Brush(Ink::Color(QUOTED))); quoted |= r.start == 0; }
                 if s.has(BOLD) { push(StyleProperty::FontWeight(FontWeight::BOLD)); }
-                if s.has(SHARED) { push(StyleProperty::FontWeight(FontWeight::SEMI_BOLD)); }
+                if s.has(SHARED) && !matches!(part, Some(CardLine::Expiry | CardLine::Checksum)) { push(StyleProperty::FontWeight(FontWeight::SEMI_BOLD)); }
                 if s.has(ITALIC) { push(StyleProperty::FontStyle(FontStyle::Italic)); }
                 if s.has(UNDERLINE) || s.link.is_some() { push(StyleProperty::Underline(true)); }
                 if s.has(STRIKE) { push(StyleProperty::Strikethrough(true)); }
@@ -187,7 +246,9 @@ impl View {
             }
             let mut layout = b.build(text);
             let indent = if quoted { INDENT } else { SIDE };
-            layout.break_all_lines(Some(self.inner_width() - (indent - SIDE) * scale));
+            let width = part.map_or_else(|| self.inner_width() - (indent - SIDE) * scale,
+                |part| self.card_width() - 2. * part.inset() * scale);
+            layout.break_all_lines(Some(width.max(1.)));
             layout
         })
     }
@@ -214,7 +275,8 @@ impl View {
             line += 1;
         }
         let x = x - self.indent(doc, line);
-        let c = Cursor::from_point(self.row(doc, line), x, y - top);
+        let y = y - top - self.above(doc, line);
+        let c = Cursor::from_point(self.row(doc, line), x, y);
         (doc.clamp(Pos { line, byte: c.index() }), c.affinity())
     }
 
@@ -228,7 +290,7 @@ impl View {
         let mut r = c.geometry(self.row(doc, at.line), 0.);
         // Next to a picture the caret stays as tall as the line, elsewhere it follows the text.
         if r.y1 <= r.y0 { r.y1 = r.y0 + f64::from(self.look.font * self.look.scale * 1.2); }
-        Rect::new(r.x0, r.y0, r.x1, r.y1) + Vec2::new(self.indent(doc, at.line).into(), self.top(at.line).into())
+        Rect::new(r.x0, r.y0, r.x1, r.y1) + Vec2::new(self.indent(doc, at.line).into(), (self.top(at.line) + self.above(doc, at.line)).into())
     }
 
     /// Next position to the left or right.
@@ -275,7 +337,7 @@ impl View {
     }
 
     /// Paint the viewport.
-    pub fn paint(&mut self, doc: &Doc, selected: Option<(Pos, Pos)>) -> slint::Image {
+    pub fn paint(&mut self, doc: &Doc, selected: Option<(Pos, Pos)>, downloads: &mut Vec<(Rect, String)>) -> slint::Image {
         let (w, h) = ((self.look.width * self.look.scale).ceil() as u32, self.page().ceil() as u32);
         // The painter counts in u16.
         if w == 0 || h == 0 || w > 16000 || h > 16000 { return slint::Image::default(); }
@@ -301,12 +363,45 @@ impl View {
         painter.2.render(|scene| {
             let mut y = self.top(first) - self.scroll;
             for line in first..last {
-                self.paint_line(scene, doc, line, y, selected);
+                if let Some(part) = CardLine::at(doc, line) {
+                    self.paint_card(scene, doc, line, part, y, downloads);
+                }
+                self.paint_line(scene, doc, line, y + self.above(doc, line), selected);
                 y += self.rows[line].height;
             }
         }, pixels.make_mut_bytes());
         self.painter = Some(painter);
         slint::Image::from_rgba8_premultiplied(pixels)
+    }
+
+    /// Paint only the visible rows, including when the top of a tall card has scrolled away.
+    fn paint_card(&self, scene: &mut impl PaintScene, doc: &Doc, line: usize, part: CardLine, y: f32, downloads: &mut Vec<(Rect, String)>) {
+        let k = f64::from(self.look.scale);
+        let first = part == CardLine::Title;
+        let last = !doc.paras[line].end.has(SHARED);
+        let left = f64::from(SIDE) * k;
+        let top = f64::from(y).round() + if first { 12. * k } else { 0. };
+        let bottom = f64::from(y + self.rows[line].height).round() - if last { 12. * k } else { 0. };
+        let mut fill = |rect: Rect, radii: RoundedRectRadii, ink| {
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color(ink), None, &rect.to_rounded_rect(radii), AntiAliasing::Enabled);
+        };
+        for (inset, ink) in [(0., [208, 215, 222, 255]), (k, [246, 248, 250, 255])] {
+            let radius = 6. * k - inset;
+            let a = if first { radius } else { 0. };
+            let b = if last { radius } else { 0. };
+            let rect = Rect::new(left + inset, top + if first { inset } else { 0. },
+                left + f64::from(self.card_width()) - inset, bottom - if last { inset } else { 0. });
+            fill(rect, RoundedRectRadii::new(a, a, b, b), ink);
+        }
+        if part == CardLine::Download {
+            let layout = self.rows[line].layout.as_ref().unwrap();
+            let x = left + 17. * k;
+            let y = f64::from(y) + 8. * k;
+            let rect = Rect::new(x, y, x + f64::from(layout.width()) + 28. * k, y + f64::from(layout.height().ceil()) + 12. * k);
+            fill(rect, RoundedRectRadii::from(4. * k), [47, 111, 222, 255]);
+            let block = doc.paras[line - 2..=line + usize::from(!last)].iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
+            downloads.push((Affine::scale(1. / k).transform_rect_bbox(rect), block));
+        }
     }
 
     fn paint_line(&self, scene: &mut impl PaintScene, doc: &Doc, line: usize, y: f32, selected: Option<(Pos, Pos)>) {
@@ -363,6 +458,7 @@ impl View {
                 }
             }
         }
+        if CardLine::at(doc, line).is_some() { return; }
         for bad in &doc.paras[line].bad {
             let step = 2. * f64::from(self.look.scale);
             for (r, _) in boxes(bad.start, bad.end) {

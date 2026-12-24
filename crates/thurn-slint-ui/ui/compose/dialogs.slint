@@ -1,4 +1,4 @@
-import { Button, ComboBox, Date, DatePickerPopup, ListView, ScrollView, SpinBox, CheckBox } from "std-widgets.slint";
+import { Button, ComboBox, ProgressIndicator, Date, DatePickerPopup, ListView, ScrollView, SpinBox, CheckBox } from "std-widgets.slint";
 import { AppWindow, ButtonRow, DimLabel, FieldButton, Frame, Label, Line, SearchField, Theme, Title } from "../common/widgets.slint";
 
 export component SendLaterDialog inherits AppWindow {
@@ -117,7 +117,7 @@ export struct StoredRow {
     name: string,
     tip: string,
     size: string,
-    uploaded: string,
+    active: bool,
     status: string,
     expires: string,
     checked: bool,
@@ -141,7 +141,12 @@ export component StoredPicker inherits AppWindow {
     callback refresh;
     callback filtered;
     callback check(index: int, on: bool);
+    in property <int> selected-count;
     callback include;
+    callback action(index: int, op: string);
+    callback cancel-upload;
+    in property <bool> uploading;
+    in property <float> progress;
     title: heading;
     preferred-width: 960px;
     preferred-height: 510px;
@@ -159,7 +164,7 @@ export component StoredPicker inherits AppWindow {
         }
         HorizontalLayout {
             spacing: 8px;
-            SearchField { placeholder: "Search file names"; text <=> root.query; horizontal-stretch: 1; edited => { root.filtered(); } }
+            SearchField { enabled: root.ready; placeholder: "Search file names"; text <=> root.query; horizontal-stretch: 1; edited => { root.filtered(); } }
             ComboBox {
                 accessible-label: "Status";
                 model: ["All files", "Active", "Expired", "Revoked", "Unshared"];
@@ -176,9 +181,9 @@ export component StoredPicker inherits AppWindow {
             Rectangle { width: Theme.font * 2.2; }
             Title { text: "File name"; horizontal-stretch: 1; }
             Title { text: "Size"; width: root.size-width; horizontal-alignment: right; }
-            Title { text: "Uploaded"; width: root.date-width; }
             Title { text: "Status"; width: root.state-width; }
             Title { text: "Expires"; width: root.date-width; }
+            Rectangle { width: Theme.font * 3; }
         }
         ListView {
             vertical-stretch: 1;
@@ -197,15 +202,41 @@ export component StoredPicker inherits AppWindow {
                     }
                     Label { text: row.name; horizontal-stretch: 1; Tooltip { text: @markdown("\{row.tip}"); } }
                     Cell { text: row.size; width: root.size-width; horizontal-alignment: right; }
-                    Cell { text: row.uploaded; width: root.date-width; }
                     Cell { text: row.status; width: root.state-width; }
                     Cell { text: row.expires; width: root.date-width; }
+                    actions := ContextMenuArea {
+                        enabled: false;
+                        Menu {
+                            MenuItem { title: "New Link"; activated => { root.action(i, "renew"); } }
+                            MenuItem { title: "Copy Link"; enabled: row.active; activated => { root.action(i, "copy"); } }
+                            MenuItem { title: "Expire Link"; enabled: row.active; activated => { root.action(i, "revoke"); } }
+                            MenuSeparator { }
+                            MenuItem { title: "Delete File"; activated => { root.action(i, "delete"); } }
+                        }
+                    }
+                    more := Button {
+                        text: "⋯";
+                        accessible-label: "Actions for " + row.name;
+                        width: Theme.font * 3;
+                        enabled: root.ready;
+                        clicked => { actions.show({ x: 0px, y: more.height }); }
+                    }
                 }
             }
         }
-        HorizontalLayout {
+        if root.uploading: HorizontalLayout {
+            spacing: 10px;
+            ProgressIndicator { progress: root.progress; horizontal-stretch: 1; }
+            Button { text: "Cancel"; clicked => { root.cancel-upload(); } }
+        }
+        if !root.uploading: HorizontalLayout {
             alignment: start;
-            Button { text: "Include Selected Files"; primary: true; enabled: root.ready; clicked => { root.include(); } }
+            Button {
+                text: root.selected-count > 1 ? "Insert Links" : "Insert Link";
+                primary: true;
+                enabled: root.ready && root.selected-count > 0;
+                clicked => { root.include(); }
+            }
         }
         if root.status != "": Label { text: root.status; wrap: word-wrap; color: root.status-error ? Theme.error : Theme.foreground; accessible-role: AccessibleRole.text; }
     }

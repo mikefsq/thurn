@@ -2,7 +2,7 @@
 //! Messages show them with `SharedLinks` from ui/common/shared-links.slint.
 use crate::{Gui, clipboard::copy_text, ui::dialogs::LinkDialog, windows::Frame};
 use std::rc::{Rc, Weak};
-use thurn_app::{jobs, sidebar::size_text, stored_files::{Op, change}};
+use thurn_app::{jobs, stored_files::{Op, change}};
 use thurn_mail::{send::block_on, sharing::{Accounts, Link, Object, State, Storage}};
 
 crate::screen!(crate::ui::dialogs => LinkDialog);
@@ -22,7 +22,7 @@ pub fn rows(gui: &Gui, links: &[Link]) -> Vec<LinkRow> {
     if links.is_empty() { return vec![]; }
     let accounts = Accounts::load(&gui.paths).ok();
     links.iter().map(|link| LinkRow {
-        label: format!("{} · {} · {}", link.name, size_text(link.size as usize), link.host()),
+        label: format!("{} · {} · {}", link.name, link.size_label, link.host()),
         tip: format!("{}\n{}\nSHA-256: {}", link.name, link.host(), link.sha256),
         downloadable: link.downloadable(),
         sent: link.sent,

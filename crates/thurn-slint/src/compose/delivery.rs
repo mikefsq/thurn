@@ -110,7 +110,7 @@ impl Compose {
         }
         self.set_state(SendState::Submitting);
         let destination = self.account_label();
-        self.say(if !sending { "Saving to Drafts…" } else if !draft.shared.is_empty() { "Uploading shared files…" } else { "Sending…" }, false);
+        self.say(if !sending { "Saving to Drafts…" } else if draft.shared.iter().any(|p| !p.has_link()) { "Uploading shared files…" } else { "Sending…" }, false);
         #[cfg(test)]
         let result = match SUBMIT.take() {
             Some(rx) => { SUBMITTED.with_borrow_mut(|sent| sent.extend(draft.recipients())); rx }

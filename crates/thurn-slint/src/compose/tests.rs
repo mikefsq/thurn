@@ -251,27 +251,116 @@ fn a_narrow_window_keeps_every_action_under_more() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn uploaded(s: &Session) -> area::StoredPicker {
+    let picker = s.window::<area::StoredPicker>();
+    s.wait(|| !picker.get_loading());
+    assert!(picker.get_ready(), "{}", picker.get_status());
+    assert!(picker.get_rows().iter().any(|r| r.checked), "{}", picker.get_status());
+    picker
+}
+
+fn include(s: &Session, picker: &area::StoredPicker) {
+    s.click(picker, "Insert Link");
+    s.wait(|| !picker.get_loading());
+    assert!(s.gui.frames.find::<area::StoredPicker>().is_none(), "{}", picker.get_status());
+}
+
+#[test]
+fn share_file_picker_uploads_manages_and_reuses_links() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    let (_, bucket) = crate::testing::storage(&s)?;
+    let file = s.dir.path().join("Résumé & budget.xlsx");
+    std::fs::write(&file, thurn_mail::sharing::testing::BYTES)?;
+    let c = mailto(&s, "mailto:test@example.org?subject=Files");
+    crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file]));
+    c.share_local();
+    let picker = uploaded(&s);
+    let row = || picker.get_rows().row_data(0).unwrap();
+    assert!(row().checked && !row().active);
+    s.shot(&picker, "share-picker");
+    s.click(&picker, "Actions for Résumé & budget.xlsx");
+    s.shot(&picker, "share-picker-menu");
+    s.click(&picker, "New Link");
+    s.click(&s.window::<crate::ui::dialogs::LinkDialog>(), "Create & Copy Link");
+    s.wait(|| picker.get_ready());
+    assert!(row().checked && row().active);
+    let url = crate::clipboard::text();
+    assert!(url.contains("X-Amz-Signature="));
+    s.click(&picker, "Actions for Résumé & budget.xlsx");
+    s.click(&picker, "Copy Link");
+    s.wait(|| picker.get_ready());
+    assert_eq!(crate::clipboard::text(), url);
+    include(&s, &picker);
+    assert_eq!(bucket.lock().unwrap().copies, 1);
+    assert_eq!(c.collect().shared.len(), 1);
+    c.share_stored();
+    let stored = s.window::<area::StoredPicker>();
+    s.wait(|| stored.get_ready());
+    assert!(!stored.get_rows().row_data(0).unwrap().checked);
+    s.click(&stored, "Actions for Résumé & budget.xlsx");
+    s.click(&stored, "Expire Link");
+    answer(&s, "Revoke");
+    s.wait(|| stored.get_ready());
+    assert_eq!(stored.get_rows().row_data(0).unwrap().status, "Revoked");
+    s.click(&stored, "Actions for Résumé & budget.xlsx");
+    s.click(&stored, "Delete File");
+    answer(&s, "Delete");
+    s.wait(|| stored.get_ready());
+    assert_eq!(stored.get_rows().row_count(), 0);
+    assert!(bucket.lock().unwrap().data.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cancelling_share_leaves_the_original_attachment() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    let (storage, bucket) = crate::testing::storage(&s)?;
+    Accounts::set_rule(&s.gui.paths, "first", Rule { storage: storage.id, mode: Mode::Manual, ..Rule::off() })?;
+    let c = mailto(&s, "mailto:test@example.org?subject=Files");
+    let file = s.dir.path().join("original.pdf");
+    std::fs::write(&file, "original")?;
+    c.add_files(vec![file.clone()]);
+    c.share_file(0);
+    let picker = s.gui.frames.find::<area::StoredPicker>().unwrap();
+    assert!(picker.get_uploading());
+    picker.invoke_cancel_upload();
+    s.wait(|| !picker.get_loading());
+    assert_eq!(picker.get_status(), "Upload cancelled.");
+    assert_eq!(bucket.lock().unwrap().uploads, 0);
+    assert_eq!(c.collect().attachments, [file]);
+    assert!(c.collect().shared.is_empty());
+    Ok(())
+}
+
 #[test]
 fn large_attachments_become_links() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let root = &s.gui.paths.data_dir;
-    std::fs::write(root.join("file-sharing.json"), STORAGE)?;
+    let (_, bucket) = crate::testing::storage(&s)?;
     let (small, big) = (root.join("small.txt"), root.join("large.pdf"));
     std::fs::write(&small, "Text")?;
     std::fs::File::create(&big)?.set_len(1_000_000)?;
     let c = mailto(&s, "mailto:test@example.org?subject=Links");
     c.share_stored();
     let picker = s.window::<area::StoredPicker>();
-    assert_eq!(picker.get_heading(), "Share Stored File — bucket");
+    assert_eq!(picker.get_heading(), "Share File — Storage");
     picker.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
     s.settle();
     c.add_files(vec![small.clone(), big.clone(), root.join("gone")]);
-    s.wait(|| !c.busy());
+    let picker = uploaded(&s);
+    assert_eq!(picker.get_rows().row_data(0).unwrap().status, "Unshared");
+    assert_eq!(bucket.lock().unwrap().uploads, 1);
+    assert!(c.collect().shared.is_empty());
+    include(&s, &picker);
+    assert_eq!(bucket.lock().unwrap().copies, 1);
+    assert!(c.collect().shared[0].has_link());
     assert_eq!(c.collect().attachments, [small]);
     assert_eq!(c.collect().shared[0].name(), "large.pdf");
     s.shot(&c.ui, "links");
     s.click(&c.ui, "Share as Link");
-    s.wait(|| !c.busy());
+    let picker = uploaded(&s);
+    assert_eq!(picker.get_rows().iter().filter(|r| r.checked).count(), 1);
+    include(&s, &picker);
     assert_eq!(c.collect().shared.len(), 2);
     std::fs::remove_file(big)?;
     c.send();
@@ -286,8 +375,7 @@ fn large_attachments_become_links() -> anyhow::Result<()> {
 fn a_new_sender_does_not_redirect_shared_files() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let paths = &s.gui.paths;
-    std::fs::write(paths.data_dir.join("file-sharing.json"), STORAGE)?;
-    Accounts::migrate(paths)?;
+    crate::testing::storage(&s)?;
     let rule = Rule { mode: Mode::Manual, allow_switch: true, ..Accounts::load(paths)?.rule("first") };
     Accounts::set_rule(paths, "first", rule)?;
     Accounts::set_rule(paths, "second", Rule::off())?;
@@ -297,7 +385,9 @@ fn a_new_sender_does_not_redirect_shared_files() -> anyhow::Result<()> {
     c.add_files(vec![big]);
     assert!(!c.busy() && c.collect().shared.is_empty());
     c.share_file(0);
-    s.wait(|| !c.busy());
+    let picker = uploaded(&s);
+    assert_eq!(c.collect().attachments.len(), 1);
+    include(&s, &picker);
     assert_eq!(c.collect().shared.len(), 1);
     let other = c.identities.iter().position(|(name, _)| name == "second").unwrap() as i32;
     let pick = |i| { c.ui.set_sender(i); c.ui.invoke_sender_picked(); s.settle(); };
@@ -312,6 +402,21 @@ fn a_new_sender_does_not_redirect_shared_files() -> anyhow::Result<()> {
     pick(c.identities.len() as i32);
     c.ui.set_from_other("Desk <desk@example.net>".into());
     assert_eq!(c.collect().from.email, "desk@example.net");
+    Ok(())
+}
+
+#[test]
+fn storage_added_while_composing_shows_in_share_menu() -> anyhow::Result<()> {
+    let s = Session::new(1)?;
+    let paths = &s.gui.paths;
+    let c = Compose::open(&s.gui, Draft::new(&s.gui.cfg(), "first")?, None, None).unwrap();
+    assert!(c.ui.get_storage().is_empty());
+    std::fs::write(paths.data_dir.join("file-sharing.json"), STORAGE)?;
+    Accounts::migrate(paths)?;
+    let rule = Rule { mode: Mode::Ask, ..Accounts::load(paths)?.rule("first") };
+    Accounts::set_rule(paths, "first", rule)?;
+    c.show_files();
+    assert!(!c.ui.get_storage().is_empty());
     Ok(())
 }
 
@@ -335,11 +440,157 @@ fn damaged_storage_settings_allow_a_normal_attachment() -> anyhow::Result<()> {
 }
 
 #[test]
+fn dropped_files_ask_before_upload_in_rich_text() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    let (mut account, bucket) = crate::testing::storage(&s)?;
+    // The default service shares automatically. The one chosen here must ask.
+    account.id = "9340b7cf-3763-4108-80a8-c9527bd0adcb".into();
+    account.name = "Ask storage".into();
+    account.prefix = "ask".into();
+    account.threshold_mb = 1;
+    account.sharing = Some(thurn_mail::sharing::StoragePolicy { mode: Mode::Ask, ..Default::default() });
+    Accounts::save(&s.gui.paths, account.clone(), "synthetic")?;
+    let c = mailto(&s, "mailto:test@example.org?subject=Drop");
+    assert_eq!(Accounts::load(&s.gui.paths)?.rule("first").mode, Mode::Automatic);
+    let index = c.storages.borrow().iter().position(|id| id == &account.id).unwrap();
+    c.use_storage(index as i32);
+    pick_format(&s, &c, 1);
+    let small = s.dir.path().join("small.txt");
+    let large = s.dir.path().join("large.pdf");
+    std::fs::write(&small, "text")?;
+    std::fs::File::create(&large)?.set_len(1_000_000)?;
+    c.drop_files(vec![large.clone()]);
+    let question = s.window::<MessageDialog>();
+    assert!(question.get_detail().contains("Ask storage"));
+    question.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    state(&s, &c, SendState::Editing);
+    assert!(c.collect().attachments.is_empty());
+    c.drop_files(vec![small.clone(), large.clone()]);
+    answer(&s, "No");
+    state(&s, &c, SendState::Editing);
+    assert_eq!(c.collect().attachments, [small, large]);
+    assert!(c.collect().shared.is_empty());
+    assert!(s.gui.frames.find::<area::StoredPicker>().is_none());
+    assert_eq!(bucket.lock().unwrap().uploads, 0);
+    Ok(())
+}
+
+#[test]
+fn mixed_drop_shares_only_the_large_files() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    let (mut account, bucket) = crate::testing::storage(&s)?;
+    account.include_sha256 = false;
+    Accounts::save(&s.gui.paths, account, "synthetic")?;
+    let paths = &s.gui.paths;
+    Accounts::set_rule(paths, "first", Rule { mode: Mode::Ask, ..Accounts::load(paths)?.rule("first") })?;
+    let c = mailto(&s, "mailto:test@example.org?subject=Files");
+    let small = s.dir.path().join("small.txt");
+    let first = s.dir.path().join("large.pdf");
+    let second = s.dir.path().join("archive.zip");
+    std::fs::write(&small, "text")?;
+    std::fs::File::create(&first)?.set_len(1_000_000)?;
+    std::fs::File::create(&second)?.set_len(1_000_001)?;
+    c.drop_files(vec![first, small.clone(), second]);
+    let question = s.window::<MessageDialog>();
+    assert_eq!(question.get_heading(), "Send links instead?");
+    assert_eq!(bucket.lock().unwrap().uploads, 0);
+    s.click(&question, "Yes");
+    let picker = uploaded(&s);
+    assert_eq!(picker.get_selected_count(), 2);
+    assert_eq!(bucket.lock().unwrap().uploads, 2);
+    assert_eq!(bucket.lock().unwrap().copies, 0);
+    assert_eq!(c.collect().attachments, [small]);
+    assert!(c.collect().shared.is_empty());
+    s.click(&picker, "Insert Links");
+    s.wait(|| !picker.get_loading());
+    assert_eq!(c.collect().shared.len(), 2);
+    assert_eq!(c.collect().body.matches("Download File").count(), 2);
+    pick_format(&s, &c, 1);
+    let buttons = c.ui.global::<area::RichText>().get_state().downloads;
+    assert_eq!(buttons.row_count(), 2);
+    assert!(buttons.iter().all(|b| b.block.lines().count() == 3 && b.block.ends_with("Download File")));
+    c.collect().check()?;
+    Ok(())
+}
+
+#[test]
+fn file_dialog_returns_to_an_editable_message() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    crate::testing::storage(&s)?;
+    let file = s.dir.path().join("sample.txt");
+    std::fs::write(&file, "sample")?;
+    for rich in [false, true] {
+        for share in [true, false] {
+            let c = mailto(&s, "mailto:test@example.org?subject=Files");
+            pick_format(&s, &c, i32::from(rich));
+            // A new message starts in To. Inserting from the toolbar must hand
+            // typing to the body even if it has never had focus.
+            c.ui.invoke_focus_to();
+            s.settle();
+            crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file.clone()]));
+            if share {
+                c.ui.invoke_share_local();
+                include(&s, &uploaded(&s));
+            } else {
+                s.click(&c.ui, "Attach…");
+                s.wait(|| !c.collect().attachments.is_empty());
+            }
+            assert!(!c.frame.blocked() && !c.busy());
+            let body = c.collect().body;
+            s.key(&c.ui, "B", &[]);
+            assert_ne!(c.collect().body, body, "no typing after insert, rich={rich}, share={share}");
+            assert!(c.collect().body.contains('B'));
+            s.click(&c.ui, "Message text");
+            s.key(&c.ui, "z", &[]);
+            assert!(c.collect().body.contains('z'), "no click/typing after insert, rich={rich}, share={share}");
+            c.collect().check()?;
+            c.done();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rich_shared_file_button_opens_only_the_included_link() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    crate::testing::storage(&s)?;
+    let c = mailto(&s, "mailto:test@example.org?subject=Driver");
+    pick_format(&s, &c, 1);
+    write(&s, &c, "Please review the attached driver.\nThanks!");
+    c.editor.place_cursor(1);
+    let path = s.dir.path().join("qhyccd.dll");
+    std::fs::File::create(&path)?.set_len(6_025_728)?;
+    c.drop_files(vec![path]);
+    include(&s, &uploaded(&s));
+    s.shot(&c.ui, "shared-card");
+    let d = c.collect();
+    let block = d.shared[0].draft_block();
+    assert!(d.body.contains(&format!("Please review the attached driver.\n{block}\nThanks!")));
+    let buttons = || c.ui.global::<area::RichText>().get_state().downloads;
+    assert_eq!(buttons().row_count(), 1);
+    let button = buttons().row_data(0).unwrap();
+    assert_eq!(button.block, block.as_str());
+    assert!(button.width > 90. && button.height >= 33.);
+    assert!(!d.html.as_ref().unwrap().contains("X-Amz-"));
+    // The test browser always fails. The real button must reach the web opener.
+    s.click(&c.ui, "Download File");
+    s.wait(|| s.gui.frames.find::<MessageDialog>().is_some_and(|d| d.get_heading() == "Could not open link"));
+    answer(&s, "Close");
+    pick_format(&s, &c, 0);
+    assert_eq!(buttons().row_count(), 0);
+    assert_eq!(c.collect().body, d.body);
+    c.unshare_file(0);
+    pick_format(&s, &c, 1);
+    write(&s, &c, &block);
+    assert_eq!(buttons().row_count(), 0);
+    Ok(())
+}
+
+#[test]
 fn shared_files_keep_their_line_in_the_text() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let paths = &s.gui.paths;
-    std::fs::write(paths.data_dir.join("file-sharing.json"), STORAGE)?;
-    Accounts::migrate(paths)?;
+    crate::testing::storage(&s)?;
     let rule = Rule { mode: Mode::Ask, ..Accounts::load(paths)?.rule("first") };
     Accounts::set_rule(paths, "first", rule)?;
     let path = paths.data_dir.join("Résumé & budget.xlsx");
@@ -348,12 +599,19 @@ fn shared_files_keep_their_line_in_the_text() -> anyhow::Result<()> {
     draft.to = thurn_mail::compose::parse_addrs("friend@example.org");
     draft.body = "Above\nBelow".into();
     let c = Compose::open(&s.gui, draft, None, None).unwrap();
-    c.add_files(vec![path]);
+    c.drop_files(vec![path]);
+    let question = s.window::<MessageDialog>();
+    assert_eq!(question.get_heading(), "Send a link instead?");
+    assert!(question.get_detail().contains("Résumé & budget.xlsx"));
     assert_eq!(c.state.get(), SendState::Confirming);
-    answer(&s, "Share as Link");
+    s.shot(&question, "share-question");
+    s.click(&question, "Yes");
     state(&s, &c, SendState::Editing);
-    s.wait(|| !c.collect().shared.is_empty());
+    include(&s, &uploaded(&s));
     let block = c.collect().shared[0].draft_block();
+    assert!(block.starts_with("Shared file: Résumé & budget.xlsx (1.0 MiB)\nDownload available until: "));
+    assert!(block.contains("\nDownload File\nSHA-256: "));
+    assert!(!block.contains("X-Amz-"));
     assert_eq!(c.collect().body.matches(&block).count(), 1);
     for format in [1, 0, 1] {
         pick_format(&s, &c, format);
@@ -365,6 +623,7 @@ fn shared_files_keep_their_line_in_the_text() -> anyhow::Result<()> {
             let again = Compose::open(&s.gui, d, None, None).unwrap();
             again.collect().check()?;
             assert_eq!(again.collect().body.matches(&block).count(), 1);
+            assert_eq!(again.ui.global::<area::RichText>().get_state().downloads.row_count(), 1);
             again.done();
         }
     }

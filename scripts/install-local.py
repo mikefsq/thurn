@@ -41,6 +41,12 @@ def build():
             raise RuntimeError('Build failed; no files installed.')
     if set(binaries) != {'thurn', 'thurn-cli'}:
         raise RuntimeError('Cargo did not produce both Thurn binaries.')
+    # Even a fresh Cargo build can restore linker-signed executables from
+    # its cache. Apply the configured identity after every release build.
+    if sys.platform == 'darwin':
+        identity = os.environ.get('THURN_CODESIGN_IDENTITY', '').strip()
+        if identity and identity != '-':
+            mac_sign_release(binaries, identity)
     return binaries
 
 
@@ -89,6 +95,18 @@ def mac_sign(path, identity, identifier):
     subprocess.run(['codesign', '--force', '--sign', identity, '--identifier', identifier,
                     '--timestamp=none', path], check=True)
     subprocess.run(['codesign', '--verify', '--strict', path], check=True)
+
+
+def mac_sign_release(binaries, identity):
+    # Cargo can hard-link these executables to its build cache. Sign separate
+    # copies and verify both before replacing either published executable.
+    with tempfile.TemporaryDirectory(dir=binaries['thurn'].parent) as temporary:
+        stage = Path(temporary)
+        for name, identifier in [('thurn', 'dev.thurn.Mail'), ('thurn-cli', 'dev.thurn.Mail.cli')]:
+            shutil.copy(binaries[name], stage / name)
+            mac_sign(stage / name, identity, identifier)
+        for name, path in binaries.items():
+            os.replace(stage / name, path)
 
 
 def mac_app(stage, binary, destination, identity, bundled_cli=None):
@@ -214,14 +232,19 @@ def install(prefix, binaries, app_dir=None, *, app_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     location = parser.add_mutually_exclusive_group()
+    location.add_argument('--release-only', action='store_true',
+                          help='Build the macOS release binaries and sign them when configured')
     location.add_argument('--app-only', type=Path, metavar='DIR',
                           help='Build a local Thurn.app with its CLI in DIR on macOS')
     location.add_argument('--prefix', type=Path,
                           help='Installation prefix (macOS defaults to ~/Applications/Thurn.app '
                                'with the CLI inside the app, Linux to ~/.local)')
     args = parser.parse_args()
-    if args.app_only and sys.platform != 'darwin':
-        parser.error('--app-only requires macOS')
+    if (args.app_only or args.release_only) and sys.platform != 'darwin':
+        parser.error('--app-only and --release-only require macOS')
+    if args.release_only:
+        build()
+        return
     prefix = (args.app_only or args.prefix or Path.home() / '.local').expanduser().absolute()
     if any(c in str(prefix) for c in '\n\r\t'):
         parser.error('Installation path must not contain newlines or tabs.')

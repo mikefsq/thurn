@@ -1,6 +1,7 @@
 //! Message text: quote, signature, shared-file lines, format, and files that land in it.
 use super::window::{Compose, SendState};
 use crate::{Gui, rich_editor::Pasted};
+use slint::ComponentHandle;
 use std::{path::PathBuf, rc::Rc};
 use thurn_app::{outgoing::start_rich, runtime};
 use thurn_mail::compose::{Draft, RichQuote};
@@ -15,6 +16,17 @@ impl Compose {
             self.editor.load_draft(&d, source, self.kind.get().is_some(), start_rich(&cfg.compose, &d));
         }
         self.editor.check_spelling(&g.paths.data_dir, cfg.compose.spell.as_deref());
+        let weak = Rc::downgrade(self);
+        self.ui.global::<crate::ui::compose::RichText>().on_download(move |block| {
+            let Some(c) = weak.upgrade() else { return };
+            let Some(g) = c.gui.upgrade() else { return };
+            let d = c.draft.borrow();
+            let Some(file) = d.shared.iter().find(|p| p.draft_block() == block.as_str()) else { return };
+            match file.download_url(&g.paths, &d.account) {
+                Ok(url) => g.open_link_in(Some(&c.frame), url),
+                Err(e) => c.say(&e.to_string(), true),
+            }
+        });
         let weak = Rc::downgrade(self);
         self.editor.on_attach(move |pasted| {
             let Some(c) = weak.upgrade() else { return };

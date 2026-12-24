@@ -3,7 +3,7 @@ use super::window::{Compose, SendState};
 use crate::ui::compose as area;
 use slint::{ModelRc, VecModel};
 use std::{path::{Path, PathBuf}, rc::Rc};
-use thurn_app::{jobs, outgoing::{Added, sort_files}, runtime, sidebar::size_text};
+use thurn_app::{outgoing::{Added, sort_files}, runtime, sidebar::size_text};
 use thurn_mail::{compose::Carried, sharing::{Accounts, Mode, Pending, Settings}};
 
 /// What the tile at an index stands for. Tiles come in this order.
@@ -40,13 +40,9 @@ impl Compose {
         });
         let shared = d.shared.iter().map(|f| {
             let place = settings.as_ref().filter(|s| s.id == f.storage()).map_or("Check storage", |s| &s.name);
-            let expiry = f.expiry_date();
             area::Attachment {
                 link: format!("{} · {place}", f.link_label()).into(),
                 can_unshare: f.original().is_some(),
-                can_renew: expiry.is_some(),
-                renew: f.renew(),
-                renew_tip: expiry.map(|date| format!("Current link expires {date}. Renewing disables it in every previous email.")).unwrap_or_default().into(),
                 ..tile(f.name().into(), Some(f.size()))
             }
         });
@@ -103,7 +99,12 @@ impl Compose {
         if self.state.get() != SendState::Editing || paths.is_empty() { return; }
         let Some(g) = self.gui.upgrade() else { return };
         let c = self.clone();
-        let rules = Accounts::load(&g.paths).and_then(|a| Ok((a.rule(&self.account()).mode, self.storage(&a)?)));
+        let rules = Accounts::load(&g.paths).and_then(|a| {
+            let settings = self.storage(&a)?;
+            let mode = settings.as_ref().and_then(|s| s.sharing.as_ref())
+                .map_or_else(|| a.rule(&self.account()).mode, |policy| policy.mode);
+            Ok((mode, settings))
+        });
         let (mode, settings) = match rules {
             Ok(rules) => rules,
             Err(e) => {
@@ -122,15 +123,21 @@ impl Compose {
         let Added { attach: mut normal, share: mut shared, missing } = sort_files(paths, mode, settings.as_ref());
         for path in missing { self.say(&format!("Not a file: {}", path.display()), true); }
         let Some(s) = settings.as_ref().filter(|_| mode == Mode::Ask && !shared.is_empty()) else { return self.finish_files(normal, shared, settings) };
-        let detail = format!("{} file(s) meet the {} MB threshold and may exceed mail delivery limits. Share via {} instead? Anyone with the link can download until it expires. Active links keep their expiration. New links last {} day(s).",
-            shared.len(), s.threshold_mb, s.name, s.days);
+        let (title, subject) = if let [path] = shared.as_slice() {
+            ("Send a link instead?", format!("“{}” may be too large for email.", file_name(path)))
+        } else {
+            ("Send links instead?", format!("{} files may be too large for email.", shared.len()))
+        };
+        let detail = format!("{subject} Your sharing threshold is {} MB.\n\nChoose Yes to upload privately to {} and review before inserting. Choose No to attach normally.",
+            s.threshold_mb, s.name);
         self.set_state(SendState::Confirming);
         runtime::spawn(async move {
-            let answer = g.choose(Some(&c.frame), "Share large attachments as links?", &detail, &["Cancel", "Attach Normally", "Share as Link"], None).await;
+            let answer = g.choose_optional(Some(&c.frame), title, &detail, &["No", "Yes"], Some(1)).await;
+            if !c.frame.is_open() { return; }
             c.edit_again();
             match answer {
-                1 => normal.append(&mut shared),
-                2 => {}
+                Some(0) => normal.append(&mut shared),
+                Some(1) => {}
                 _ => return,
             }
             c.finish_files(normal, shared, settings);
@@ -138,6 +145,7 @@ impl Compose {
     }
 
     fn finish_files(self: &Rc<Self>, normal: Vec<PathBuf>, shared: Vec<PathBuf>, settings: Option<Settings>) {
+        let attached = !normal.is_empty();
         {
             let mut d = self.draft.borrow_mut();
             d.unresolved.retain(|p| !normal.contains(p));
@@ -145,59 +153,37 @@ impl Compose {
         }
         self.files_changed();
         if !shared.is_empty() && let Some(s) = settings { self.prepare_links(shared, s, None); }
+        else if attached { self.editor.focus(); }
     }
 
-    /// Copy files for upload. `replace` is the attachment that becomes a link.
     fn prepare_links(self: &Rc<Self>, files: Vec<PathBuf>, settings: Settings, replace: Option<usize>) {
-        let Some(g) = self.gui.upgrade() else { return };
-        if self.state.get() != SendState::Editing { return; }
-        self.set_state(SendState::Preparing);
-        self.say("Preparing a private copy for sharing…", false);
-        let c = self.clone();
-        runtime::spawn(async move {
-            let (paths, work) = (g.paths.clone(), files.clone());
-            let result = jobs::work("share-files", move || thurn_mail::send::block_on(Pending::prepare(&paths, &settings, &work))).await;
-            c.edit_again();
-            match result.unwrap_or_else(|_| Err(anyhow::anyhow!("File preparation stopped"))) {
-                Ok((links, notices)) => {
-                    if !notices.is_empty() {
-                        c.set_state(SendState::Confirming);
-                        let answer = g.choose(Some(&c.frame), "Use the stored files?", &notices.join("\n"), &["Cancel", "Use Stored Files"], None).await;
-                        c.edit_again();
-                        if answer != 1 { return c.say("Sharing cancelled.", false); }
-                    }
-                    {
-                        let mut d = c.draft.borrow_mut();
-                        if let Some(i) = replace { d.attachments.remove(i); }
-                        d.unresolved.retain(|u| !files.contains(u));
-                    }
-                    if let Err(e) = c.include_stored(&c.account(), links) { c.say(&e.to_string(), true); }
-                }
-                Err(e) => {
-                    if replace.is_none() { c.draft.borrow_mut().unresolved.extend(files); }
-                    c.say(&format!("Could not prepare shared files: {e:#}"), true);
-                    c.files_changed();
-                }
-            }
-        });
+        if self.state.get() == SendState::Editing && let Some(g) = self.gui.upgrade() {
+            super::stored::pick(&g, self, &settings, files, replace);
+        }
     }
 
-    pub(super) fn include_stored(&self, account: &str, files: Vec<Pending>) -> anyhow::Result<()> {
+    pub(super) fn include_stored(&self, account: &str, files: Vec<Pending>, replace: Option<usize>) -> anyhow::Result<()> {
         anyhow::ensure!(self.state.get() == SendState::Editing && self.account() == account, "Sender changed. Select the files again.");
-        let added = {
-            let shared = &mut self.draft.borrow_mut().shared;
-            let before = shared.len();
-            for file in files {
-                if !shared.iter().any(|old| old.same_file(&file)) { shared.push(file); }
+        // Re-including a file after New Link must replace its previous protected card.
+        for file in files {
+            let old = self.draft.borrow().shared.iter().position(|p| p.same_file(&file));
+            if let Some(i) = old {
+                let previous = self.draft.borrow_mut().shared.remove(i);
+                self.editor.remove_share(&previous);
             }
-            shared.len() - before
-        };
-        if added > 0 {
-            self.editor.place_shares(&mut self.draft.borrow_mut().shared);
-            self.editor.focus();
+            let mut d = self.draft.borrow_mut();
+            if let Some(path) = file.original() {
+                if let Some(i) = replace && d.attachments.get(i).is_some_and(|p| p == path) {
+                    d.attachments.remove(i);
+                }
+                d.unresolved.retain(|p| p != path);
+            }
+            d.shared.push(file);
         }
         self.files_changed();
-        self.say(if added == 0 { "Already included." } else { "Active links keep their expiration. New links are created when sent." }, false);
+        self.say("Shared files included.", false);
+        self.editor.place_shares(&mut self.draft.borrow_mut().shared);
+        self.editor.focus();
         Ok(())
     }
 
@@ -215,13 +201,6 @@ impl Compose {
         let file = self.draft.borrow_mut().shared.remove(i);
         self.editor.remove_share(&file);
         self.draft.borrow_mut().attachments.push(path);
-        self.files_changed();
-    }
-
-    pub(super) fn renew_file(self: &Rc<Self>, index: i32, on: bool) {
-        let Some(Source::Shared(i)) = self.source(index) else { return };
-        self.draft.borrow_mut().shared[i].set_renew(on);
-        self.say(if on { "Sending will invalidate the old link in every previous email." } else { "The existing link will keep its expiration." }, false);
         self.files_changed();
     }
 
@@ -309,7 +288,7 @@ impl Compose {
     pub(super) fn share_stored(self: &Rc<Self>) {
         if self.state.get() != SendState::Editing { return; }
         match (self.gui.upgrade(), self.show_storage()) {
-            (Some(g), Some(s)) => super::stored::pick(&g, self, &s),
+            (Some(g), Some(s)) => super::stored::pick(&g, self, &s, vec![], None),
             _ => self.say("Check File Sharing settings for this sender.", true),
         }
     }
