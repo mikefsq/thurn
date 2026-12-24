@@ -1,0 +1,60 @@
+Usage: thurn-cli [COMMAND] [OPTIONS]
+
+Run without a command to open the terminal mail reader.
+
+READ AND SEARCH MAIL
+  search          Search local mail, optionally including server results
+  show            Read a message, its HTML, or its indexed record
+  attachments     List, save, or open attachments
+  complete        Fetch omitted attachments
+
+WRITE MAIL
+  compose         Write a new message
+  reply           Reply to the sender or all recipients
+  forward         Forward a message, optionally as an attachment
+  redirect        Redirect a message to other recipients
+  edit            Resume a draft or edit a message as new
+
+ORGANIZE MAIL
+  delete          Move to Trash; delete permanently when already in Trash
+  archive         Move to Archive or a local Maildir
+  move            Move a message to another folder
+  tag             Add or remove message tags
+  folder          List, create, manage, and subscribe to folders
+  rules           List, preview, or apply inbox rules
+
+CALENDARS, TASKS AND CONTACTS
+  calendar        Manage calendars, events, tasks, sharing, and scheduling
+  dav             List calendars on a DAV server
+  invites         List invitations received by email
+  invite          View, respond to, or apply an invitation
+  contacts        Manage address books, contacts, and collected recipients
+
+ACCOUNTS AND SECURITY
+  account         Add, test, sign out, or remove accounts; manage credentials
+  auth            Sign in to an OAuth account
+  key             Fetch, list, import, export, or delete encryption keys
+  export          Create an encrypted settings and sign-in backup
+  import          Restore an encrypted backup
+
+SYNC, SETTINGS AND DIAGNOSTICS
+  sync            Sync continuously, or use --once for a single run
+  check           Run message checks and attachment scans
+  config          Validate or edit settings
+  db              Check, clean, repair permissions, or compact local storage
+  doctor          Test configured service connections
+  paths           Show configuration, data, and log paths
+  version         Show version and build information (also --version or -V)
+
+HELP
+  help COMMAND    Detailed syntax and options for one command
+  help all        Full command reference
+  --help, -h      Show this overview
+
+EXAMPLES
+  thurn-cli help account
+  thurn-cli help calendar
+  thurn-cli search 'from:alice is:unread'
+  thurn-cli sync --once
+
+Use --option=--value when a value begins with --.

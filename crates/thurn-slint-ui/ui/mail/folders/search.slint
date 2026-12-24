@@ -109,6 +109,21 @@ export component SearchRow inherits Rectangle {
     height: Theme.font * 2 + 9px;
     accessible-role: search;
 
+    // Window coordinates let the native pointer observer dismiss without eating
+    // the click or taking keyboard focus away from the query editor.
+    public function dismiss-outside(x: length, y: length) {
+        let left = edit.absolute-position.x;
+        let top = edit.absolute-position.y;
+        let bottom = top + edit.height;
+        if (x >= left && x < left + edit.width && y >= top && y < bottom) {
+            if (!root.open && edit.has-focus) { root.suggest(); }
+            return;
+        }
+        if (!root.open) { return; }
+        if (x >= left && x < left + 360px && y >= bottom + 2px
+            && y < bottom + 2px + min(310px, Folders.hints.length * root.hint-line + 6px)) { return; }
+        root.close();
+    }
     function close() { Folders.close-hints(); }
     function suggest() { Folders.suggest(edit.caret); }
     function clear() { Folders.text = ""; close(); Folders.edited(); }

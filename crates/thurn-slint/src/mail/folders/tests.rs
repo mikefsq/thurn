@@ -249,6 +249,20 @@ fn search_box_completes_terms() -> anyhow::Result<()> {
     search::focus_search(g);
     s.settle();
     assert!(hint(&s, "from:"));
+    // Native pointer observation must preserve field/suggestion clicks, dismiss
+    // even over non-focusable space, and let the next field click reopen it.
+    let field = s.labelled(&w, "Search messages").absolute_position();
+    w.invoke_dismiss_search_at(field.x + 4., field.y + 4.);
+    assert!(hint(&s, "from:"));
+    let suggestion = s.labelled(&w, "from:").absolute_position();
+    w.invoke_dismiss_search_at(suggestion.x + 4., suggestion.y + 4.);
+    assert!(hint(&s, "from:"));
+    w.invoke_dismiss_search_at(1., 1.);
+    assert_eq!(f.get_hints().row_count(), 0);
+    assert_eq!(f.get_text(), "");
+    w.invoke_dismiss_search_at(field.x + 4., field.y + 4.);
+    s.settle();
+    assert!(hint(&s, "from:"));
     s.shot(&w, "hints");
     type_query(&s, "sub");
     assert!(hint(&s, "subject:sub"), "{} {:?}", f.get_text(), f.get_hints().iter().map(|h| h.label).collect::<Vec<_>>());

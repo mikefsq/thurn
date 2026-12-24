@@ -13,6 +13,9 @@ on:
         default: false
   workflow_call:
     inputs:
+      share-build:
+        type: boolean
+        default: false
       minimum:
         type: boolean
         default: false
@@ -63,6 +66,10 @@ jobs:
           hash=$(bash scripts/ci-cargo-cache.sh id ci)
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
+      - name: Verify Cargo cache safety
+        if: matrix.compiler == 'pin'
+        run: python3 scripts/test_ci_cache.py
+
       - uses: ./.github/actions/cargo-downloads
         with:
           save: ${{ github.event_name == 'push' && matrix.compiler == 'pin' }}
@@ -81,13 +88,37 @@ jobs:
         if: matrix.compiler == 'minimum'
         run: cargo check --locked --workspace --all-targets
 
-      # Every target make test runs, with its exact flags, so the test step
-      # compiles nothing. It also covers the debian.yml desktop job.
+      # Prepare the target graphs used by make test and the desktop/integration jobs.
       - name: Build the workspace, tests and binaries
         if: matrix.compiler == 'pin'
+        run: bash scripts/ci-build-tests.sh
+
+      - name: Prepare Linux test build handoff
+        if: inputs.share-build && matrix.compiler == 'pin'
+        env:
+          IDENTITY: ${{ steps.toolchain.outputs.hash }}-${{ github.sha }}
         run: |
-          cargo test --locked --workspace --features thurn-app/test-support --no-run
-          cargo build --locked --features thurn-app/test-support --bin thurn --bin thurn-cli
+          mkdir -p target/ci-handoff
+          printf '%s\n' "$IDENTITY" > target/ci-handoff/identity
+          tar -I 'zstd -T0 -1' -cf target/ci-handoff/build.tar.zst "$CARGO_TARGET_DIR"
+      - name: Share Linux test build
+        if: inputs.share-build && matrix.compiler == 'pin'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-test-build
+          path: target/ci-handoff/
+          retention-days: 1
+          compression-level: 0
+      - name: Remove transferred archive
+        if: inputs.share-build && matrix.compiler == 'pin'
+        run: rm -rf target/ci-handoff
+      - name: Upload compilation diagnostics
+        if: always() && matrix.compiler == 'pin'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-build-diagnostics
+          path: target/ci-reports/
+          retention-days: 7
 
       - name: Save compiled dependencies and this commit's build
         if: github.event_name == 'push' || matrix.compiler == 'minimum'

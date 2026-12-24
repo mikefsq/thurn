@@ -3,6 +3,10 @@ name: Debian and Ubuntu packages
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      shared-build:
+        type: boolean
+        default: false
     secrets:
       THURN_GOOGLE_CLIENT_ID:
         required: false
@@ -77,14 +81,20 @@ jobs:
           mode: restore
           prefix: deps-v3-ubuntu-24.04-${{ runner.arch }}-pin
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
+          artifact: ${{ inputs.shared-build && 'linux-test-build' || '' }}
           # Same key as ci.yml: reuse the Thurn test binaries of this commit.
           commit: ${{ github.sha }}
-      # Same targets and flags as ci.yml. Restored from ci.yml for this commit,
-      # so nothing compiles here or in the test steps.
+      # Verify reuse with the same target graphs and flags as the producer.
       - name: Build the workspace, tests and binaries
-        run: |
-          cargo test --locked --workspace --features thurn-app/test-support --no-run
-          cargo build --locked --features thurn-app/test-support --bin thurn --bin thurn-cli
+        run: bash scripts/ci-build-tests.sh
+
+      - name: Upload compilation diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-desktop-build-diagnostics
+          path: target/ci-reports/
+          retention-days: 7
       - name: Save compiled dependencies and this commit's build
         uses: ./.github/actions/cargo-deps-cache
         with:

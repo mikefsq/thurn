@@ -166,7 +166,7 @@ component Lines inherits Rectangle {
             height: Messages.line;
             spacing: 5px;
             Sender { mail: root.mail; plain: Theme.foreground; horizontal-stretch: 1; }
-            if root.mail.flagged: Icon { source: Icons.flag; tint: root.mail.selected ? Theme.on-selected : Theme.dim; }
+            if root.mail.flagged: Icon { source: Icons.flag; tint: root.mail.flag-color; }
             if root.mail.attachment: Icon { source: Icons.mail-attachment; tint: root.mail.selected ? Theme.on-selected : Theme.dim; }
             Label {
                 text: root.mail.date;

@@ -24,184 +24,8 @@ use thurn_mail::sync::{Engine, Event};
 use thurn_app::oauth;
 use thurn_base::Paths;
 
-pub(crate) const USAGE: &str = r##"Usage: thurn-cli [COMMAND]
-Use --option=--value when a value begins with --.
-
-General
-  thurn-cli                        Open the terminal mail reader
-  thurn-cli version                Show version, Git revision, tag, branch, and build date
-  thurn-cli paths                  Show configuration, data, and log paths
-  thurn-cli config check|edit      Validate the settings or edit a private copy in $VISUAL or $EDITOR
-  thurn-cli doctor                 Test mail, contact, and calendar connections
-  thurn-cli sync [--once]          Sync continuously or stop when up to date with --once
-  thurn-cli check [--message MESSAGE-ID]   Run checks and scan a batch, selected message first
-  thurn-cli check --rescan MESSAGE-ID      Rescan this message first with current ClamAV signatures
-
-Database
-  thurn-cli db check               Check SQLite and list orphaned accounts and saved sign-ins
-  thurn-cli db clean               Review and remove orphaned records and saved sign-ins
-  thurn-cli db permissions         Repair private storage permissions on Linux and macOS
-  thurn-cli db vacuum              Compact SQLite to reclaim disk space
-    Close Thurn and stop syncing before clean or vacuum. Neither command removes Maildir files.
-
-Messages
-  thurn-cli search [--server] [--ids] QUERY        Search local mail. Include server results with --server.
-    Combine words, quoted phrases, and filters such as from:, to:, subject:, filename:,
-    body:, is:unread, has:attachment, in:, account:, after:, before:, newer:30d,
-    older:1y, larger:5M, and smaller:100K.
-    Use from-address:alice@example.org to match the full sender address.
-  thurn-cli compose [ACCOUNT]              Write a message in $EDITOR
-  thurn-cli reply [--all] MESSAGE-ID       Reply to the sender or to all recipients
-  thurn-cli forward [--attached] MESSAGE-ID
-    Forward with attachments. Use --attached to attach the original message.
-  thurn-cli redirect MESSAGE-ID ADDRESS... Redirect using Resent- headers
-  thurn-cli edit MESSAGE-ID                Resume a draft or edit a message as new
-  thurn-cli delete MESSAGE-ID              Move to Trash. Deleting from Trash is permanent.
-  thurn-cli archive MESSAGE-ID             Move to Archive
-  thurn-cli archive MESSAGE-ID --to-local ACCOUNT [--folder FOLDER] [--copy]
-    Move the complete message to a local Maildir (default folder INBOX). Use --copy to keep the source.
-  thurn-cli move MESSAGE-ID FOLDER         Move within the same account
-    For delete, archive, and move, use --local-id NUMBER in place of MESSAGE-ID to select an exact copy.
-  thurn-cli tag [--local-id] ID +NAME|-NAME...  Add or remove tags. Local Maildir tags stay in the index.
-  thurn-cli attachments MESSAGE-ID [--save N [DIR] | --open N]
-  thurn-cli show [--text|--html] MESSAGE-ID
-    Print message text, signature and encryption status, and link destinations.
-  thurn-cli show --local-id NUMBER         Read an exact search result from search --ids
-  thurn-cli show --record [--local-id] ID  Read indexed headers, flags and tags without fetching a body
-  thurn-cli show --page MESSAGE-ID         Print sanitized HTML for a browser
-  thurn-cli complete [MESSAGE-ID]          Fetch omitted attachments. Without an ID, read from stdin.
-
-Folders and rules
-  thurn-cli folder list [ACCOUNT]           List cached folders with unread and total counts
-  thurn-cli folder new ACCOUNT NAME [--in FOLDER]
-  thurn-cli folder rename ACCOUNT FOLDER NEWNAME
-  thurn-cli folder delete ACCOUNT FOLDER          Delete a folder with no subfolders. Local folders must also be empty.
-  thurn-cli folder empty ACCOUNT FOLDER           Permanently empty Trash or Spam
-  thurn-cli folder read ACCOUNT FOLDER            Mark all messages as read
-  thurn-cli folder subscriptions ACCOUNT          List server folders ([x] means subscribed)
-  thurn-cli folder subscribe|unsubscribe ACCOUNT FOLDER
-  thurn-cli folder subscribed-only ACCOUNT on|off  Limit display and sync to subscribed folders
-  thurn-cli rules                                 List inbox rules in execution order
-  thurn-cli rules try QUERY [--account A]         Count matching inbox messages
-  thurn-cli rules run [NAME] [--account A]        Apply one or all rules to existing inbox mail
-
-Accounts and keys
-  thurn-cli account [list]                 Show account names, IDs, servers, and sign-in status
-    Select an account by its display name or ID. Adding it again creates a new ID and cache.
-  thurn-cli account add [EMAIL] [OPTIONS]  Prompt for missing account details in a terminal
-    --name ACCOUNT_LABEL  --display-name SENDER_NAME  --user USER  --provider microsoft|google|fastmail|icloud|other
-    iCloud uses an Apple app-specific password. Add --contacts and/or --calendars to sync them.
-    --no-mail skips mail. Use --contacts, --calendars or --tasks to choose services.
-    --dav-user APPLE_ACCOUNT overrides the iCloud Mail address for those services.
-    --incoming imap|jmap|graph  --jmap-url HTTPS_BASE_URL  --auth password|token|oauth
-    --carddav-url BASE_URL  --caldav-url BASE_URL | --jmap-calendars (experimental)
-    --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
-    --smtp-host HOST|none  --smtp-port PORT  --smtp-security tls|starttls|plain
-    Plain IMAP/SMTP and HTTP are allowed only on loopback addresses.
-    --client-id ID  --client-secret SECRET  --password-cmd COMMAND | --password PASSWORD  --no-test
-    Google and Microsoft use the build’s OAuth registration when available.
-    Override Microsoft with --client-id. For Google, supply both --client-id and --client-secret.
-    Avoid --password and --client-secret. Command lines can appear in process lists and shell history.
-    A Google app password supports mail only.
-    Fastmail OAuth uses Thurn’s registration. Override it with --client-id ID.
-  thurn-cli account add-local NAME PATH [--create]  Attach a Maildir or create one in a new or empty directory
-  thurn-cli account add-dav NAME carddav|caldav URL USER
-    [--password-cmd C | --password P | --oauth-account MAILACCOUNT]
-  thurn-cli account sign-out NAME [--force]  Clear OAuth tokens and keep settings and local mail.
-    Sign-out and removal revoke Google and Fastmail access. This can sign out other devices using the same Google grant.
-    Microsoft sign-out clears local tokens only.
-  thurn-cli account remove NAME [--purge]  Remove an account, its saved sign-ins, database records and scheduled sends.
-    --purge also deletes its managed Maildir. Server data stays intact.
-    Removing a local Maildir detaches it and clears its index. Its files stay on disk, including with --purge.
-  thurn-cli account vault                  Create an encrypted credential vault for this profile
-  thurn-cli account keyring                Move credentials from config.toml to secure storage
-  thurn-cli account test [NAME]            Test the configured mail, contact, and calendar services
-  thurn-cli export FILE [--include-storage-keys]  Encrypt settings and sign-ins, optionally including storage secret keys
-  thurn-cli import FILE [--force]          Restore an encrypted export
-    Export and import prompt or use THURN_PASSPHRASE (at least 8 characters).
-  thurn-cli auth ACCOUNT [--paste]         Sign in to an OAuth mail account (--paste is Microsoft only)
-  thurn-cli key fetch ADDRESS|FINGERPRINT...  Find OpenPGP keys via WKD, then the keyserver
-  thurn-cli key list | import FILE... | export FPR | delete FPR [--smime]
-
-Contacts
-  thurn-cli contacts collected [TEXT]      List previously used recipient addresses
-  thurn-cli contacts forget ADDRESS...     Remove collected addresses until used again
-  thurn-cli contacts new-local NAME       Create an address book on this computer
-  thurn-cli contacts [sync]                Sync address books
-  thurn-cli contacts books | list [TEXT] [--book BOOK] | show WHO [--raw] [--book BOOK]
-  thurn-cli contacts export [--book BOOK]
-  thurn-cli contacts add NAME EMAIL... [--book BOOK]
-  thurn-cli contacts group NAME WHO... [--book BOOK]
-  thurn-cli contacts edit WHO [--book BOOK] | delete WHO [--book BOOK]
-  thurn-cli contacts import FILE.vcf [--book BOOK]
-    WHO identifies a contact by name or address. Editing opens the vCard in $EDITOR.
-
-Calendars and tasks
-  thurn-cli dav calendars [ACCOUNT]        List calendars on the DAV server
-  thurn-cli calendar [sync [ACCOUNT]] | list
-  thurn-cli calendar browse ACCOUNT [--email EMAIL]   List available calendars or find a JMAP share
-  thurn-cli calendar pause NAME | resume NAME         Change sync on this device only
-  thurn-cli calendar join ACCOUNT NAME_OR_ID [--email EMAIL]
-  thurn-cli calendar leave ACCOUNT NAME --confirm    Unsubscribe on all devices, keep access
-  thurn-cli calendar sharing ACCOUNT NAME   List calendar sharing permissions
-  thurn-cli calendar show TITLE|UID|URL [--calendar NAME]   Print the cached event or task as iCalendar
-  thurn-cli calendar agenda [DATE] [DAYS] [--tz ZONE]  Default: seven days starting today
-  thurn-cli calendar subscribe NAME URL [--color #rrggbb] [--refresh 1d]
-    Subscribe to a read-only webcal:// or https:// feed.
-  thurn-cli calendar unsubscribe NAME
-  thurn-cli calendar new-local NAME [--color C] [--mixed]   Create a calendar on this computer
-  thurn-cli calendar homes ACCOUNT | new-calendar ACCOUNT NAME [--color C] [--home ID]
-  thurn-cli calendar new-task-list [ACCOUNT] NAME [--color C] [--home ID]
-  thurn-cli calendar rename-calendar NAME NEW_NAME | delete-calendar NAME [--remove-contents]
-  thurn-cli calendar default-calendar NAME | default-task-list NAME | provider-default NAME
-  thurn-cli calendar import FILE.ics [--calendar NAME] | export NAME [FILE.ics]
-  thurn-cli calendar task-edit TITLE [--title NEW] | task-delete TITLE [--calendar LIST]
-  thurn-cli calendar task-hierarchy LIST --enable|--disable  (Microsoft To Do)
-  thurn-cli calendar task-move TITLE --to LIST [--calendar LIST] [--offline]
-  thurn-cli calendar task-queue [--show ID | --discard ID | --history | --undo ID]
-    Add --offline to queue a remote task change for the next sync.
-    Microsoft To Do supports --repeat daily|weekly|monthly|yearly|none for the entire series.
-    task-add and task-edit accept --notes TEXT --priority 0..9 --parent TITLE --order N
-    --categories A,B --reminder RFC3339 --start DATE --due DATE --planned DATE. Use - to clear a date or parent.
-  thurn-cli calendar tasks [--all] [--ids] [--calendar LIST] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--calendar LIST] [--undo]
-  thurn-cli calendar add TITLE START [END] [--all-day] [--alert MIN] [--repeat daily|weekly|monthly|yearly|RULE]
-    [--calendar NAME] [--location L] [--tz America/New_York]
-    Quote dates with spaces, such as "2026-12-03 14:00". Times default to the local time zone.
-  thurn-cli calendar edit TITLE [--title NEW] [--location L] [--alert MIN|none] [--on DATE | --following DATE] [--overwrite]
-    Edit the series, one occurrence (--on), or this and future occurrences (--following).
-  thurn-cli calendar move TITLE --to CALENDAR [--overwrite]  Move the event and all its occurrences
-  thurn-cli calendar delete TITLE [--on DATE | --following DATE] [--overwrite]
-    Delete the series, one occurrence (--on), or this and future occurrences (--following).
-    Exchange may delete newer changes. Use --overwrite to confirm deletion or moving
-    out of Exchange, or to bypass version checks on an edit.
-
-Invitations
-  thurn-cli invites                         List invitations received by email
-  Invitation commands accept --account NAME to select the receiving mailbox.
-  thurn-cli invite show MESSAGE-ID          Show the event, participants, and recipient address
-  thurn-cli invite accept|maybe|decline|add MESSAGE-ID [--calendar NAME]
-    Add saves the invitation silently. Once saved, accept, maybe, and decline reply to the organizer
-    from the invited address. Use --calendar ACCOUNT/NAME to choose an associated calendar.
-  thurn-cli invite apply MESSAGE-ID [--calendar NAME]
-                                            Apply a response or cancellation to your calendar
-  thurn-cli invite take-time|keep-time MESSAGE-ID [--calendar NAME] [--comment TEXT]
-    Accept a proposed time and send an update, or retain the original time.
-  thurn-cli calendar invite TITLE --from ADDRESS --to "A, B" [--send]
-  thurn-cli calendar cancel TITLE           Notify attendees and delete the event
-  thurn-cli calendar answer TITLE accept|maybe|decline [--on DATE] [--comment TEXT | --no-response]
-    Reply to the organizer. Use --on for a single occurrence.
-  thurn-cli calendar propose TITLE START END [--on DATE] [--comment TEXT]
-    Propose a new time in local time, for example 2026-12-10T15:00.
-  thurn-cli calendar delegate TITLE ADDRESS [--comment TEXT]
-  thurn-cli calendar busy --calendar NAME --as ADDRESS --who "A, B" --day DATE
-    Check availability through CalDAV or Microsoft 365.
-  thurn-cli calendar activity [dismiss N]    Review pending calendar mail and activity history
-  thurn-cli calendar elsewhere [send|keep N]  Review responses recorded on another device
-  thurn-cli calendar auto-apply              Apply incoming responses, updates, and cancellations locally
-    Requires auto_apply = true under [calendar]. Applies only mail whose sender your
-    mail server confirmed (see trusted_auth); the rest waits in calendar activity.
-
-Run thurn-cli paths to find the log file. Set THURN_LOG=debug for details."##;
+const OVERVIEW: &str = include_str!("help-overview.txt");
+pub(crate) const USAGE: &str = include_str!("help.txt");
 
 #[derive(Debug)]
 struct UsageError(String);
@@ -212,14 +36,27 @@ impl std::fmt::Display for UsageError {
 impl std::error::Error for UsageError {}
 
 fn usage(cmd: &str) -> anyhow::Error {
+    let mut output = Vec::new();
+    let mut section = Vec::new();
+    let mut heading = "";
     let mut include = false;
-    let lines: Vec<_> = USAGE.lines().filter(|line| {
-        if !line.starts_with("    ") {
-            include = line.strip_prefix("  thurn-cli ").and_then(|s| s.split_whitespace().next()) == Some(cmd);
+    for line in USAGE.lines() {
+        if !line.is_empty() && !line.starts_with(' ') {
+            if !section.is_empty() {
+                output.push(format!("{heading}\n{}", section.join("\n")));
+                section.clear();
+            }
+            if !line.starts_with('-') { heading = line; }
+            include = false;
+        } else if let Some(command) = line.strip_prefix("  thurn-cli ") {
+            include = command.split_whitespace().next() == Some(cmd);
+            if include { section.push(line); }
+        } else if include && (line.starts_with("    ") || line.is_empty()) {
+            section.push(line);
         }
-        include
-    }).collect();
-    UsageError(if lines.is_empty() { format!("See thurn-cli help for {cmd}") } else { lines.join("\n") }).into()
+    }
+    if !section.is_empty() { output.push(format!("{heading}\n{}", section.join("\n"))); }
+    UsageError(if output.is_empty() { format!("See thurn-cli help for {cmd}") } else { output.join("\n").trim_end().to_owned() }).into()
 }
 
 const VERSION: &[&str] = &["version", "--version", "-V"];
@@ -239,7 +76,7 @@ fn main() -> std::process::ExitCode {
             if let Some(reason) = error.downcast_ref::<UsageError>() {
                 if let Some(command) = std::env::args().nth(1) {
                     let help = usage(&command).to_string();
-                    if reason.0 != help && help.starts_with("  thurn-cli ") { std::eprintln!("{help}"); }
+                    if reason.0 != help && help.contains("  thurn-cli ") { std::eprintln!("{help}"); }
                 }
                 return std::process::ExitCode::from(2);
             }
@@ -349,8 +186,9 @@ fn run() -> Result<()> {
     if cmd.is_some_and(|name| HELP.contains(&name)) {
         let opts = accounts_ui::parse_args(&args[1..], &[], &[], 1)?;
         match opts.positional.first() {
+            Some(command) if command == "all" => std::println!("{USAGE}"),
             Some(command) => println!("{}", usage(command)),
-            None => std::println!("{USAGE}"),
+            None => std::println!("{OVERVIEW}"),
         }
         return Ok(());
     }
@@ -872,6 +710,12 @@ fn usage_is_command_specific_and_no_profile_commands_are_explicit() {
     assert!(help.to_string().contains("thurn-cli folder new"));
     assert!(!help.to_string().contains("thurn-cli calendar"));
     assert!(usage("search").to_string().contains("from-address:"));
+    let account = usage("account").to_string();
+    assert!(account.contains("Accounts\n") && account.contains("Sign-in, credentials and backup\n"));
+    assert!(account.contains("--client-id") && account.contains("thurn-cli account vault"));
+    assert!(!account.contains("thurn-cli export"));
+    assert!(usage("calendar").to_string().contains("Tasks\n"));
+    assert!(OVERVIEW.contains("help all") && !OVERVIEW.contains("--client-secret"));
     for c in ["version", "--version", "-V", "paths", "help", "--help", "-h"] {
         assert!(no_profile(Some(c)));
     }

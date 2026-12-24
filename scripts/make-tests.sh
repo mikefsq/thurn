@@ -69,7 +69,7 @@ workspace_test() { cargo test --locked --workspace --features thurn-app/test-sup
 
 # Take the executable path from Cargo, including custom target directories.
 build_binary() {
-    cargo build --locked --features thurn-app/test-support --bin "$1" --message-format=json-render-diagnostics |
+    cargo build --locked --features thurn-app/test-support --bin thurn --bin thurn-cli --message-format=json-render-diagnostics |
         python3 -I -c 'import json, sys
 paths = [m["executable"] for m in map(json.loads, sys.stdin)
          if m.get("executable") and m["target"]["name"] == sys.argv[1]]

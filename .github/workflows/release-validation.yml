@@ -17,12 +17,16 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       minimum: true
+      share-build: true
 
   audit:
     uses: ./.github/workflows/audit.yml
 
   linux:
+    needs: ci
     uses: ./.github/workflows/debian.yml
+    with:
+      shared-build: true
     secrets:
       THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
       THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
@@ -43,7 +47,10 @@ jobs:
       THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
 
   integration:
+    needs: ci
     uses: ./.github/workflows/e2e.yml
+    with:
+      shared-build: true
 
   result:
     name: Release validation result

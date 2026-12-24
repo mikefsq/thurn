@@ -115,12 +115,12 @@ docker run --rm \
         fi
         cargo build --release --locked --workspace
         if [ "$BUILD_MODE" = compile ]; then
-            cargo test --release --locked --workspace --no-run
+            cargo test --release --locked --workspace --features thurn-app/test-support --no-run
             bash scripts/ci-cargo-cache.sh snapshot /target/ci-deps
             chown -R "$HOST_UID:$HOST_GID" /target/ci-deps
             exit 0
         fi
-        cargo test --release --locked --workspace --quiet
+        cargo test --release --locked --workspace --features thurn-app/test-support --quiet
         sh scripts/test-calendar-zones.sh --release
         sh scripts/test-crypto.sh --release
         # Tests replace thurn-cli with a test-support build. Put release one back.

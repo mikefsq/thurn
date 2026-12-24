@@ -9,7 +9,21 @@ pub fn install(gui: &Rc<Gui>) {
     shell(gui).on_key(move |text, mods| g.upgrade().is_some_and(|g| pressed(&g, &text, &mods)));
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent::Focused};
     let g = gui.weak();
+    let pointer = std::cell::Cell::new(None);
     gui.main_window().window().on_winit_window_event(move |_window, event| {
+        use slint::winit_030::winit::event::{ElementState, TouchPhase, WindowEvent as NativeEvent};
+        let press = match event {
+            NativeEvent::CursorMoved { position, .. } => { pointer.set(Some(*position)); None }
+            NativeEvent::CursorLeft { .. } => { pointer.set(None); None }
+            NativeEvent::MouseInput { state: ElementState::Pressed, .. } => pointer.get(),
+            NativeEvent::Touch(touch) if touch.phase == TouchPhase::Started => Some(touch.location),
+            _ => None,
+        };
+        if let Some(position) = press && let Some(g) = g.upgrade() {
+            let position = position.to_logical::<f32>(f64::from(_window.scale_factor()));
+            g.main_window().invoke_dismiss_search_at(position.x, position.y);
+        }
+
         if let Some(g) = g.upgrade() && let Some(f) = g.main_frame() { f.activation_event(event); }
         if matches!(event, slint::winit_030::winit::event::WindowEvent::RedrawRequested) {
             crate::latency::redraw(crate::latency::Kind::Reader);
@@ -17,7 +31,10 @@ pub fn install(gui: &Rc<Gui>) {
         #[cfg(target_os = "macos")]
         if let Some(g) = g.upgrade() { drag_event(&g, _window, event); }
         match (event, g.upgrade()) {
-            (Focused(false), Some(g)) => release(&shell(&g)),
+            (Focused(false), Some(g)) => {
+                release(&shell(&g));
+                g.main_window().global::<crate::ui::mail::Folders>().invoke_close_hints();
+            },
             (Focused(true), Some(g)) => if let Some(f) = g.main_frame() { f.focus_gained(); },
             _ => {}
         }

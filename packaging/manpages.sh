@@ -45,7 +45,7 @@ HTTP URLs and recognized credential fields are masked at every level.
 Review logs for personal information before sharing.
 MAN
 }
-help=$("$BIN/thurn-cli" help)
+help=$("$BIN/thurn-cli" help all)
 {
     cat <<MAN
 .TH THURN-CLI 1 "$DATE" "thurn $VERSION" "User Commands"
@@ -63,6 +63,7 @@ commands share settings and the mail store with the desktop app, \fBthurn\fR(1).
 MAN
     printf '%s\n' "$help" | sed '1{/^Usage:/d;}' | esc | awk '
         /^[[:space:]]*$/ { next }
+        /^-+$/ { next }
         /^  thurn-cli/ { print ".br" }
         /^[A-Z]/ && !/[.]$/ { print ".SS " $0; next }
         /^[^ ]/ { print ".PP" }

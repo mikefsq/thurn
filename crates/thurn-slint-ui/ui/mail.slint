@@ -55,6 +55,7 @@ component MailPanes inherits Rectangle {
 
 /// Folder pane, search row, list and reader.
 component Workspace inherits Rectangle {
+    public function dismiss-search-at(x: length, y: length) { search.dismiss-outside(x, y); }
     property <bool> at-list;
     /// F8 goes from divider to divider.
     public function next-divider() {
@@ -71,13 +72,14 @@ component Workspace inherits Rectangle {
         }
         VerticalLayout {
             // Search hints hang over the list.
-            SearchRow { z: 1; vertical-stretch: 0; }
+            search := SearchRow { z: 1; vertical-stretch: 0; }
             panes := MailPanes { vertical-stretch: 1; }
         }
     }
 }
 
 export component MainWindow inherits MenuWindow {
+    public function dismiss-search-at(x: length, y: length) { panes.dismiss-search-at(x, y); }
     title: Folders.inbox-unread > 0 ? "thurn — \{Folders.inbox-unread} unread" : "thurn";
     icon: Icons.thurn;
     default-font-size: Theme.font;

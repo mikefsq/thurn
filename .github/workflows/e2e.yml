@@ -3,6 +3,10 @@ name: End-to-end integration tests
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      shared-build:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,6 +59,19 @@ jobs:
           mode: restore
           prefix: deps-v3-ubuntu-24.04-${{ runner.arch }}-pin
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
+          artifact: ${{ inputs.shared-build && 'linux-test-build' || '' }}
+          commit: ${{ github.sha }}
+
+      - name: Prepare test graphs
+        run: bash scripts/ci-build-tests.sh
+
+      - name: Upload compilation diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-integration-build-diagnostics
+          path: target/ci-reports/
+          retention-days: 7
 
       # Same entry point as local make e2e. Runs every group, then fails with the list of failed groups.
       - name: Storage, mail, security, calendar and Graph scenarios

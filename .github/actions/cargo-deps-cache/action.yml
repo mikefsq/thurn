@@ -1,6 +1,7 @@
 name: Compiled Cargo dependencies
 description: Restore or save a dependency snapshot, and on Linux test jobs the whole build of one commit.
 inputs:
+  artifact: {description: Same-run Linux test build to download, default: ''}
   mode: {description: restore or save, required: true}
   prefix: {description: Platform and build variant, default: ''}
   toolchain-hash: {description: Compiler and native package digest, default: ''}
@@ -29,26 +30,41 @@ outputs:
 runs:
   using: composite
   steps:
+    - if: inputs.mode == 'restore' && inputs.artifact != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: target/ci-handoff
+    - if: inputs.mode == 'restore' && inputs.artifact != ''
+      shell: bash
+      env:
+        EXPECTED: ${{ inputs.toolchain-hash }}-${{ github.sha }}
+      run: |
+        test "$(cat target/ci-handoff/identity)" = "$EXPECTED"
+        test ! -e "$CARGO_TARGET_DIR"
+        tar --zstd -xf target/ci-handoff/build.tar.zst
+        rm -rf target/ci-handoff
+    # Source/assets and build controls are part of the cache identity. Cargo
+    # still validates fingerprints after a fallback dependency restore.
     # ci.yml builds the commit first. debian.yml then reuses Thurn test binaries.
     - id: build
-      if: inputs.mode == 'restore' && inputs.commit != ''
+      if: inputs.mode == 'restore' && inputs.artifact == '' && inputs.commit != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.CARGO_TARGET_DIR }}
-        key: build-${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}-${{ inputs.commit }}
+        key: build-${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt', 'crates/thurn-slint-ui/**', 'scripts/ci-cargo-cache.sh', 'scripts/ci-cache-inputs.py', 'scripts/ci-build-tests.sh', '.github/workflows/**', '.github/actions/**') }}-${{ inputs.commit }}
     - id: restore
-      if: inputs.mode == 'restore' && steps.build.outputs.cache-hit != 'true'
+      if: inputs.mode == 'restore' && inputs.artifact == '' && steps.build.outputs.cache-hit != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
-        key: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}
+        key: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt', 'crates/thurn-slint-ui/**', 'scripts/ci-cargo-cache.sh', 'scripts/ci-cache-inputs.py', 'scripts/ci-build-tests.sh', '.github/workflows/**', '.github/actions/**') }}
         restore-keys: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-
     # MSYS2 and container builds move the snapshot in their own shell.
     - if: inputs.mode == 'restore' && steps.restore.outputs.cache-matched-key != '' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
       shell: bash
       run: bash scripts/ci-cargo-cache.sh restore
-    # Cargo compares mtimes. Fresh checkout and apt installs look newer than the
-    # cached build, so pin them to old times.
+    # Restore timestamps only for sources whose contents match the cached build.
     - if: inputs.mode == 'restore' && inputs.commit != ''
       shell: bash
       run: |
@@ -66,6 +82,9 @@ runs:
       with:
         path: ${{ inputs.path }}
         key: ${{ inputs.primary-key }}
+    - if: inputs.mode == 'save' && inputs.build-key != '' && inputs.build-hit != 'true'
+      shell: bash
+      run: bash scripts/ci-cargo-cache.sh record
     - if: inputs.mode == 'save' && inputs.build-key != '' && inputs.build-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
