@@ -1,5 +1,5 @@
 //! Google sign-in: an app password for mail, OAuth for the ticked services, or both.
-use super::{Account, AccountSettings, Auth, Config, Edits, Form, GoogleAccess, Kind, Provider, Value, area, oauth_in_use};
+use super::{Account, AccountSettings, Config, Edits, Form, GoogleAccess, Kind, Provider, area, oauth_in_use};
 use crate::Gui;
 use std::cell::Cell;
 use thurn_app::oauth;
@@ -97,33 +97,13 @@ impl GoogleForm {
             app_password: on("google.use_password"), mail: on("google.mail"),
             calendar: on("google.calendar"), contacts: on("google.contacts"), tasks: on("google.tasks"),
         };
-        let path = |key: &str| vec!["auth".to_owned(), key.to_owned()];
         let [id, secret] = ["auth.client_id", "auth.client_secret"].map(|k| form.text(k).trim().to_owned());
-        let changed = self.registration_changed(form);
-        edits.extend(access.edits(&self.account, on("mail_enabled"))?);
-        if access.app_password {
-            let entered = !form.text("auth.password").is_empty();
-            anyhow::ensure!(entered || GoogleAccess::of(&self.account).app_password || self.password_cmd || self.saved_password
-                || thurn_auth::secrets::contains("password", &self.account.name), "Enter the app password for mail.");
-            if entered && self.password_cmd { edits.push((path("password_cmd"), Value::Remove)); }
-        }
-        if !access.oauth() && matches!(self.account.auth, Auth::Password { .. }) {
-            anyhow::ensure!(!changed, "Tick a service to use OAuth for, or clear the OAuth client ID and secret.");
-            return Ok(());
-        }
-        if access.oauth() && id.is_empty() {
-            anyhow::ensure!(oauth::default_client_id(Provider::Google).is_some(),
-                "This build has no Google OAuth registration. Enter an OAuth client ID and secret.");
-        }
-        if changed {
-            anyhow::ensure!(!id.is_empty() || secret.is_empty(), "Enter the OAuth client ID for this secret.");
-            anyhow::ensure!(id.is_empty() || !secret.is_empty() || self.saved_secret && id == self.original_id,
-                "Enter the OAuth client secret for this client ID.");
-        }
-        if id != self.original_id {
-            edits.push((path("client_id"), if id.is_empty() { Value::Remove } else { Value::Str(id) }));
-        }
-        if !secret.is_empty() { edits.push((path("client_secret"), Value::Str(secret))); }
-        Ok(())
+        thurn_app::accounts::GoogleCredentials {
+            original_id: &self.original_id,
+            saved_secret: self.saved_secret,
+            saved_password: self.saved_password,
+            password_cmd: self.password_cmd,
+            entered_password: !form.text("auth.password").is_empty(),
+        }.append(&self.account, access, on("mail_enabled"), id, secret, edits)
     }
 }

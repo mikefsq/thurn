@@ -131,7 +131,7 @@ fn forward_links(gui: &Rc<Gui>, mut draft: Draft, original: OriginalMessage, lin
     let (g, paths, mail) = (gui.clone(), gui.paths.clone(), draft.account.clone());
     gui.status("Checking shared files…", false);
     runtime::spawn(async move {
-        let result = crate::shared_files::work(move || thurn_mail::send::block_on(thurn_mail::sharing::prepare_forward(&paths, &mail, links))).await;
+        let result = crate::shared_files::work(move || thurn_app::outgoing::attachments::forward(&paths, &mail, links)).await;
         g.status("", false);
         let (question, detail, buttons): (_, _, &[&str]) = match &result {
             Ok((_, summary)) => ("Include shared files?",
@@ -145,11 +145,7 @@ fn forward_links(gui: &Rc<Gui>, mut draft: Draft, original: OriginalMessage, lin
             (2, Ok((files, _))) => {
                 let (paths, mail) = (g.paths.clone(), draft.account.clone());
                 g.status("Preparing shared links…", false);
-                let included = crate::shared_files::work(move || thurn_mail::send::block_on(async move {
-                    let mut attached = vec![];
-                    for file in files { attached.push(file.include_forward(&paths, &mail).await?); }
-                    anyhow::Ok(attached)
-                })).await;
+                let included = crate::shared_files::work(move || thurn_app::outgoing::attachments::include_forward(&paths, &mail, files)).await;
                 g.status("", false);
                 match included {
                     Ok(files) => draft.shared = files,

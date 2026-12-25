@@ -157,23 +157,8 @@ impl Gui {
     }
 
     fn apply_network(self: &Rc<Self>, online: bool) {
-        if !self.network.set_online(online) {
-            return;
-        }
+        if !self.set_online(online) { return; }
         self.connectivity.indicator.set_visible(!online);
-        self.record_activity(
-            if online {
-                "Network connected"
-            } else {
-                "Network disconnected"
-            },
-            false,
-        );
-        if online {
-            self.invite_check_due.set(true);
-            self.contact_sync.request();
-            self.calendar_sync.request();
-        }
         if let Some((id, _)) = self.shown.get()
             && self.needs_network_body(id)
         {

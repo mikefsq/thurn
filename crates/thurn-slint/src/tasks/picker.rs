@@ -5,8 +5,7 @@ use crate::ui::tasks::TaskPicker;
 use organize::Edits;
 use slint::ComponentHandle;
 
-#[derive(Clone)]
-pub(super) enum Destination { Existing(Option<cal::TaskBinding>), Create(String) }
+pub(super) use thurn_app::tasks::editor::Destination;
 
 #[derive(Clone)]
 enum Choice { Project(Destination, String), Tag(String) }

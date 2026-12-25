@@ -88,7 +88,6 @@ pub fn install(gui: &Rc<Gui>) {
     c.add("cal-print", |g, _| { show(g); files::print(g); });
     editor::install(gui);
     reminders::start(gui);
-    gui.start_calendar_sync();
 }
 
 pub fn show(gui: &Gui) { window::show(gui); }
@@ -98,7 +97,9 @@ pub fn open_file(gui: &Gui, path: &Path) {
     files::open(gui, path);
 }
 
-pub fn open_notification(gui: &Gui, id: i64) { reminders::open_notification(gui, id); }
+pub use reminders::{expired_alert, open_event_alert};
+#[cfg(test)]
+fn open_notification(gui: &Gui, id: i64) { gui.show_notification(id); }
 
 /// True while an edit is being saved. Sync waits.
 pub fn busy(gui: &Gui) -> bool { jobs::busy(gui) }

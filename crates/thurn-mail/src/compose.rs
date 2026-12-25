@@ -442,6 +442,43 @@ impl Draft {
         self.apply_sender_security(cfg, &email);
     }
 
+    pub fn resolve_security(&mut self) {
+        let recipients = self.recipients();
+        crate::crypto::resolve(&mut self.security, &recipients);
+    }
+
+    pub fn security_configured(&self, cfg: &Config, email: &str) -> bool {
+        let s = &self.security;
+        s.sign || s.encrypt || s.auto || cfg.account(&self.account).ok().and_then(|a| a.identity(email))
+            .is_some_and(|id| id.sign || id.encrypt != crate::crypto::EncryptPolicy::Never
+                || id.pgp_key.is_some() || id.smime_key.is_some())
+    }
+
+    pub fn security_mode(&self) -> SecurityMode {
+        let s = &self.security;
+        match (s.sign, s.encrypt, s.auto) {
+            (_, _, true) => SecurityMode::Automatic,
+            (true, true, _) => SecurityMode::SignAndEncrypt,
+            (true, false, _) => SecurityMode::Sign,
+            (false, true, _) => SecurityMode::Encrypt,
+            _ => SecurityMode::Off,
+        }
+    }
+
+    pub fn choose_security(&mut self, cfg: &Config, email: &str, protocol: crate::crypto::Protocol, mode: SecurityMode) {
+        self.message_security = true;
+        let s = &mut self.security;
+        s.protocol = protocol;
+        (s.sign, s.encrypt, s.auto) = match mode {
+            SecurityMode::Sign => (true, false, false),
+            SecurityMode::SignAndEncrypt => (true, true, false),
+            SecurityMode::Automatic => (s.sign, false, true),
+            SecurityMode::Encrypt => (false, true, false),
+            SecurityMode::Off => (false, false, false),
+        };
+        self.apply_sender_security(cfg, email);
+    }
+
     /// Take the identity's policy. Keep one chosen for this message, with the identity's key.
     pub fn apply_sender_security(&mut self, cfg: &Config, from: &str) {
         let id = cfg.account(&self.account).ok().and_then(|a| a.identity(from));
@@ -1728,3 +1765,6 @@ mod tests {
 
 #[cfg(test)]
 mod sent_tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecurityMode { Off, Sign, SignAndEncrypt, Automatic, Encrypt }

@@ -1,4 +1,5 @@
 use super::*;
+use thurn_app::mailbox::loading;
 
 pub(super) struct ListFeedback {
     root: gtk::Box,
@@ -65,14 +66,12 @@ impl ListFeedback {
 
 pub(super) struct RowState {
     pub(super) dirty: Cell<bool>,
-    // Number of scheduled thread-cache retries and the next GTK deadline.
-    pub(super) retry: Cell<Option<(usize, Instant)>>,
+    pub(super) timing: loading::Refresh,
     pub(super) load: RefCell<Option<RowLoad>>,
     pub(super) context: RefCell<Option<(View, String)>>,
     pub(super) select_after_load: Cell<Option<i64>>,
     /// Last store change applied to the displayed list.
     pub(super) seq: Cell<i64>,
-    pub(super) last_reload: Cell<Instant>,
     // Rows hidden before the server or Maildir confirms a move.
     pub(super) pending_removals: RefCell<Vec<i64>>,
     /// Ignore programmatic selection changes while refilling the list.
@@ -88,10 +87,10 @@ pub(super) struct RowState {
 impl Default for RowState {
     fn default() -> Self {
         Self {
-            dirty: Default::default(), retry: Default::default(),
+            dirty: Default::default(), timing: Default::default(),
             load: Default::default(), context: Default::default(),
             select_after_load: Default::default(), seq: Default::default(),
-            last_reload: Cell::new(Instant::now()), pending_removals: Default::default(),
+            pending_removals: Default::default(),
             refilling: Default::default(), opening_visible: Default::default(),
             cache: Default::default(), active: Default::default(),
             warm_queue: Default::default(), warm_load: Default::default(),
@@ -106,7 +105,7 @@ pub(super) struct RowLoad {
 
 impl RowState {
     fn begin_load(&self) {
-        self.retry.set(None);
+        self.timing.reset();
         self.load.take();
     }
 
@@ -236,23 +235,16 @@ impl Gui {
             if let Some((view, mut stamp)) = cached {
                 self.list.switch_view(Some(view), target.is_none());
                 self.rows.seq.set(stamp.seq);
-                let latest = self.store.change_seq().ok();
-                let revision = self.store.folder_revision(&spec.folders).ok();
-                let unchanged = revision == Some(stamp.revision);
-                if unchanged && let Some(seq) = latest {
+                if let Some((seq, revision)) = stamp.reusable(&self.store, &spec, || self.try_refresh_rows().then(|| self.rows.seq.get())) {
                     self.rows.seq.set(seq);
-                }
-                // Folder labels can change without a message log entry.
-                let date_order = matches!(spec.sort, None | Some((thurn_store::store::browse::SortKey::Date, _)));
-                if unchanged || (date_order && self.try_refresh_rows()) {
-                    stamp.seq = self.rows.seq.get();
+                    stamp.seq = seq;
                     stamp.count = self.list.total();
-                    if self.rows.retry.get().is_none() {
-                        stamp.revision = revision.unwrap_or(stamp.revision);
+                    if !self.rows.timing.pending() {
+                        stamp.revision = revision;
                     }
                     self.show_count(stamp.count);
                     self.list_spinner.stop();
-                    self.rows.last_reload.set(Instant::now());
+                    self.rows.timing.loaded();
                     *self.rows.active.borrow_mut() = Some((spec, stamp));
                     if let Some(id) = self.rows.select_after_load.take() {
                         self.list.go_to(id);
@@ -286,91 +278,49 @@ impl Gui {
         true
     }
 
-    pub(super) fn row_refresh_due(&self) -> Instant {
-        self.rows.retry.get().map_or_else(|| self.rows.last_reload.get() + Duration::from_millis(700), |(_, due)| due)
-    }
-
-    /// Apply changes since the last list refresh. Rebuild when the current view cannot incorporate
-    /// them in place.
     pub(crate) fn refresh_rows(&self) {
-        if self.rows.load.borrow().is_some() { self.rows.dirty.set(true); return; }
-        if self.rows.retry.get().is_some_and(|(_, due)| Instant::now() < due) { return; }
-        self.rows.refilling.set(true);
-        let top = self.list.near_top();
-        let ok = self.query().is_empty() && self.try_refresh_rows();
-        self.list.show_arrivals(top);
-        self.rows.refilling.set(false);
-        if !ok {
-            self.reload_rows();
-        } else if self.rows.retry.get().is_none() {
-            self.show_selected(false);
+        let update = self.rows.timing.update(&self.rows.dirty, self.rows.load.borrow().is_some(), !self.query().is_empty(), || {
+            self.rows.refilling.set(true);
+            let top = self.list.near_top();
+            let ok = self.try_refresh_rows();
+            self.list.show_arrivals(top);
+            self.rows.refilling.set(false);
+            ok
+        });
+        match update {
+            loading::Update::Wait => {}
+            loading::Update::Reload => self.reload_rows(),
+            loading::Update::Show => self.show_selected(false),
         }
     }
 
     /// Replay changes on both active and recently parked models. The caller
     /// suppresses selection callbacks until all positions are consistent.
     pub(super) fn try_refresh_rows(&self) -> bool {
-        let retries = self.rows.retry.take().map_or(0, |(n, _)| n);
         let pending = self.rows.pending_removals.take();
         if !pending.is_empty() {
             // An offline or rejected move need not write a change-log entry.
             let folders = self.view_folders();
-            if pending.iter().any(|id| match self.store.folder_of(*id) {
-                Ok(Some(folder)) => folders.contains(&folder),
-                Ok(None) => false,
-                Err(_) => true,
-            }) && !self.list.unhide(&pending) {
+            if loading::reconcile_moves(&self.store, &pending, &folders) && !self.list.unhide(&pending) {
                 return false;
             }
         }
         if self.list.is_paged() {
-            match self.list.refresh_paged(self.rows.seq.get()) {
-                Ok(Some(seq)) => {
-                    self.show_count(self.list.total());
-                    self.rows.seq.set(seq);
-                    self.rows.dirty.set(false);
-                    self.rows.last_reload.set(Instant::now());
-                    return true;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    if self.list.uses_shared_order()
-                        && let Some(delay) = store::browse::thread_patch_retry(&error, retries)
-                    {
-                        // The failed transaction has rolled back. Keep the old
-                        // model and sequence until the next successful refresh.
-                        let due = Instant::now() + delay;
-                        self.rows.retry.set(Some((retries + 1, due)));
-                        self.rows.dirty.set(true);
-                        self.wake_at(due);
-                        return true;
-                    }
-                    log::warn!("Refreshing message pages: {error:#}");
-                }
-            }
-            return false;
+            let result = self.list.refresh_paged(self.rows.seq.get());
+            let update = self.rows.timing.paged(result, self.list.uses_shared_order(),
+                &self.rows.dirty, &self.rows.seq, |due| self.wake_at(due));
+            if update == loading::Update::Show { self.show_count(self.list.total()); }
+            return update != loading::Update::Reload;
         }
+        self.rows.timing.reset();
         let t0 = Instant::now();
-        let Ok(Some((seq, ids))) = self.store.changes_since(self.rows.seq.get(), 500) else { return false };
+        let Some(loading::Patch {seq, rows, gone}) = loading::Patch::read(&self.store,
+            self.rows.seq.get(), self.list.len() as usize, || self.view_folders()) else { return false; };
         self.rows.dirty.set(false);
-        self.rows.last_reload.set(Instant::now());
-        if ids.is_empty() {
+        self.rows.timing.loaded();
+        if rows.is_empty() && gone.is_empty() {
             self.rows.seq.set(seq);
             return true;
-        }
-        // In-place updates locate each changed id in the displayed model. A
-        // large burst is cheaper to rebuild off-thread than to scan it per id.
-        if ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
-            return false;
-        }
-        let folders: HashSet<i64> = self.view_folders().into_iter().collect();
-        let (mut rows, mut gone) = (vec![], vec![]);
-        for id in ids {
-            match self.store.row(id) {
-                Ok(Some(r)) if folders.contains(&r.folder_id) => rows.push(r),
-                Ok(_) => gone.push(id),
-                Err(_) => return false,
-            }
         }
         let n = (rows.len(), gone.len());
         let keep = self.list.selection_ids(false).unwrap_or_default();

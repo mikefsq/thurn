@@ -1,4 +1,5 @@
 //! Address book contents: people, lists, recipients and names.
+pub mod changes;
 use crate::{Paths, addressbook::{self as ab, Book, Entry}, compose::Addr, config::Config, contacts::Contact, store::Store};
 use std::collections::{HashMap, HashSet};
 use thurn_ical::vcard::Card;

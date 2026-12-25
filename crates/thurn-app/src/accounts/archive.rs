@@ -21,3 +21,14 @@ pub fn convert_archive(paths: &Paths, request: &Request) -> Result<String> {
         })
     })
 }
+
+/// The main window can report a conversion that failed before its commit.
+/// After the commit, recovery must end before the engine starts.
+pub fn finish_archive(paths: &Paths, requested: bool) -> anyhow::Result<Option<anyhow::Result<String>>> {
+    if requested {
+        let result = verify::Request::read(std::io::stdin().lock()).and_then(|request| convert_archive(paths, &request));
+        if result.is_ok() { return Ok(Some(result)); }
+        return Ok(verify::recover(paths)?.map(Ok).or(Some(result)));
+    }
+    Ok(verify::recover(paths)?.map(Ok))
+}

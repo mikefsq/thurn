@@ -25,6 +25,8 @@ impl Desk {
         for name in names {
             thurn_mail::send::block_on(cal::create_collection(&acct, &s.gui.paths, cal::CollectionKind::Mixed, None, name, ""))?;
         }
+        // A standalone Tasks launch opened the window before we seeded these lists.
+        if let Some(w) = open_window(&s.gui) { w.reload(); }
         let lists = cal::calendars(&s.db)?;
         let w = host(&s.gui, true).context("no window")?;
         let d = Self { s, w, lists };
@@ -294,7 +296,7 @@ fn mail_suggestions_follow_references_and_respect_the_destination() -> Result<()
     s.db.insert_headers(s.first, &[thurn_store::store::parse_header(3, raw, Some(3), 50, 0)])?;
     let other = s.db.list(&[s.first])?.into_iter().find(|r| r.id != row.id && r.id != reply.id).unwrap();
     let link = cal::MailSource::capture(&s.db, &other)?;
-    let hints = capture::Hints::for_message(&s.gui, &w.model(), &other, &link, None);
+    let hints = capture::hints(&s.gui, &w.model(), &other, &link, None, None);
     assert_eq!(hints.projects.len(), 1);
     assert_eq!(hints.tags, [(d.lists[1].id, "Budget".to_owned())]);
     assert!(hints.existing.is_none());
@@ -397,7 +399,7 @@ fn organize_inbox_browses_one_task_at_a_time() -> Result<()> {
     assert_eq!(e.get_form().inbox_position, 2);
     s.click(&w.window, "Previous Inbox task");
     assert_eq!(e.get_form().inbox_position, 1);
-    assert!(w.undo.borrow().is_empty());
+    assert!(w.undo.is_empty());
     w.window.window().set_size(LogicalSize::new(760., 580.));
     s.wait(|| w.narrow.get());
     s.shot(&w.window, "inbox-small");
@@ -886,7 +888,7 @@ fn custom_estimate_and_linked_deadline_follow_only_the_chosen_meeting() -> Resul
     assert_eq!(saved.workflow.estimate_minutes, Some(45));
     let refresh = || {
         s.gui.refresh_tasks();
-        s.wait(|| !s.gui.tasks.checking.get());
+        s.wait(|| !s.gui.checking_linked_deadlines());
         w.reload();
     };
     update(14)?;

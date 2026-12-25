@@ -58,8 +58,9 @@ impl Gui {
     /// folder in case a rule moved it after the notification was sent.
     pub(crate) fn show_message(&self, id: i64) {
         self.window.present();
-        let Ok(Some(fid)) = self.store.folder_of(id) else {
-            return self.set_status("This message is no longer available.", false);
+        let fid = match self.message_folder(id) {
+            Ok(folder) => folder,
+            Err(msg) => return self.set_status(msg, false),
         };
         // Apply the sidebar selection and clear any filters as one navigation.
         self.folder_state.restoring.set(true);

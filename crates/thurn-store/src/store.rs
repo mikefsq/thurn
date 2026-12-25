@@ -1098,6 +1098,17 @@ impl Store {
         )?)
     }
 
+    /// Small per-area clocks, independent of mail index churn and WAL checkpoints.
+    pub fn private_revisions(&self) -> Result<std::collections::BTreeMap<String, i64>> {
+        let mut q = self.db.prepare_cached("SELECT substr(key,18),value FROM meta WHERE key GLOB 'private.revision.*'")?;
+        Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn private_state_bytes(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT coalesce(sum(length(cast(value AS blob))),0) FROM account_state
+            WHERE account='' AND key GLOB 'private.sync.v1*'", [], |r| r.get(0))?)
+    }
+
     pub fn state(&self, account: &str, key: &str) -> Result<Option<String>> {
         Ok(self
             .db

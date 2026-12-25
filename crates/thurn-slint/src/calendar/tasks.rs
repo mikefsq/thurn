@@ -3,7 +3,7 @@ use super::{dialogs, feed::{self, calendar_label}, ui, views, window};
 use crate::Gui;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::collections::HashSet;
-use thurn_app::events::text::hm;
+use thurn_app::events::{tasks as planning, text::hm};
 use thurn_pim::calendar::{self as cal, Calendar, CollectionKind, TaskChange, TaskListId};
 
 /// Show a list that was just created.
@@ -15,13 +15,7 @@ pub fn show_tasks_list(g: &Gui, list: TaskListId) {
 
 /// List a new task goes to.
 fn target<'a>(g: &Gui, cals: &'a [Calendar]) -> anyhow::Result<&'a Calendar> {
-    let c = if let Some(id) = g.calendar.task_scope.get() {
-        let c = cals.iter().find(|c| c.task_list_id() == id).ok_or_else(|| anyhow::anyhow!("List unavailable. Choose another list."))?;
-        anyhow::ensure!(c.can_create_task(), "Read only. Choose a writable list to add tasks.");
-        c
-    } else { CollectionKind::Tasks.destination(&g.cfg(), cals)? };
-    anyhow::ensure!(c.tasks_visible(&g.store)?, "List hidden. Show it or choose another list.");
-    Ok(c)
+    planning::target(&g.cfg(), &g.store, cals, g.calendar.task_scope.get())
 }
 
 /// Open tasks by due date, then done ones if shown.
@@ -90,24 +84,9 @@ fn task(g: &Gui, index: i32) -> Option<(cal::Task, bool)> { g.calendar.tasks.bor
 
 fn change(g: &Gui, task: cal::Task, change: TaskChange) {
     let Some(calendar) = feed::calendar(g, task.calendar) else { return };
-    let cfg = g.cfg();
-    let Ok(account) = cfg.pim_account(&calendar.account) else { return };
-    let paths = g.paths.clone();
-    let (action, result) = match change {
-        TaskChange::SetDone(true) => ("Saving", "Done:"),
-        TaskChange::SetDone(false) => ("Saving", "Reopened"),
-        TaskChange::Delete => ("Deleting", "Deleted"),
-    };
-    super::jobs::run(g, action, move || {
-        if calendar.is_local() {
-            let store = thurn_store::store::Store::open_reader(&paths).map_err(|e| e.to_string())?;
-            let workflow = cal::Workflow::read(&store, &calendar, &task).map_err(|e| e.to_string())?;
-            let item = cal::TaskItem { task: task.clone(), workflow };
-            cal::save_tasks(&paths, &cfg, &[cal::TaskAction::Change(Box::new(item), change)]).map(drop)
-        } else {
-            thurn_mail::send::block_on(cal::change_task(&account, &paths, &calendar, &task, change))
-        }.map(|_| format!("{result} {}", task.summary)).map_err(|e| format!("{e:#}"))
-    });
+    let (cfg, paths) = (g.cfg(), g.paths.clone());
+    let action = if matches!(change, TaskChange::Delete) { "Deleting" } else { "Saving" };
+    super::jobs::run(g, action, move || planning::change(&paths, &cfg, &calendar, task, change));
 }
 
 fn add(g: &Gui, title: &str) {
@@ -118,20 +97,11 @@ fn add(g: &Gui, title: &str) {
         Ok(c) => c,
         Err(e) => return super::status(g, &e.to_string()),
     };
-    let paths = g.paths.clone();
-    let cfg = g.cfg();
-    let account = calendar.account.clone();
-    let remote = !calendar.is_local();
-    super::jobs::run_then(g, "Adding the task", move |g| {
-        if remote { g.calendar_sync.request_for(account); }
+    let job = planning::Write::inbox(&calendar, title).prepare(g);
+    super::jobs::run_then(g, "Adding the task", move |_g| {
         #[cfg(feature = "mail")]
-        crate::mail::shell::refresh_side(g, "tasks");
-    }, move || {
-        let edit = cal::TaskEdit { title: Some(title), ..Default::default() };
-        let flow = cal::Workflow { inbox: true, ..Default::default() };
-        cal::save_tasks(&paths, &cfg, &[cal::TaskAction::Create(calendar.task_list_id(), edit, flow)])
-            .map(|_| "Added to task Inbox".to_string()).map_err(|e| format!("{e:#}"))
-    });
+        crate::mail::shell::refresh_side(_g, "tasks");
+    }, job);
 }
 
 pub fn bind(g: &Gui, w: &ui::CalendarWindow) {

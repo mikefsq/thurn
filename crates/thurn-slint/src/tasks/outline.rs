@@ -251,9 +251,7 @@ impl TaskWindow {
 
     fn toggle_flag(self: &Rc<Self>, i: usize) {
         let row = &self.model().items[i];
-        let mut workflow = row.workflow.clone();
-        workflow.flagged = !workflow.flagged;
-        self.submit(vec![TaskAction::Edit(Box::new(row.clone()), TaskEdit::default(), workflow)], false);
+        self.submit(vec![inline::toggle_flag(row)], false);
     }
 
     fn row_menu(self: &Rc<Self>, row: usize) -> bool {

@@ -61,10 +61,8 @@ impl Ui for Gui {
         if !self.rows.pending_removals.borrow().is_empty() { self.refresh_rows(); }
     }
     fn rows_stale(&self, folder: Option<i64>) {
-        let stale = match folder {
-            Some(id) => self.view_folders().contains(&id) || self.list.sent_folders.borrow().contains(&id) || !self.query().is_empty(),
-            None => self.store.change_seq().is_ok_and(|seq| seq != self.rows.seq.get()),
-        };
+        let stale = thurn_app::mailbox::loading::stale(&self.store, folder, self.rows.seq.get(),
+            |id| self.view_folders().contains(&id) || self.list.sent_folders.borrow().contains(&id), !self.query().is_empty());
         if stale {
             self.rows.dirty.set(true);
             if folder.is_none() { self.checks.notify(); }
@@ -121,6 +119,7 @@ impl Ui for Gui {
         g.refresh_sidebar(sidebar::Tab::Calendar);
         g.ask_elsewhere(elsewhere);
     }
+    fn linked_deadlines_changed(&self) { self.refresh_tasks(); }
     fn contacts_synced(&self, status: &str) {
         if let Some(book) = self.windows.address_book.borrow().as_ref() {
             book.reload();
@@ -134,6 +133,16 @@ impl Ui for Gui {
         }
     }
 
+    fn mail_preferences_changed(&self, prefs: thurn_app::ui_state::MailPreferences) {
+        self.compose_headers.replace(prefs.compose_headers);
+        if self.threaded.replace(prefs.threads) != prefs.threads {
+            if let Some(action) = self.window.lookup_action("threads").and_downcast::<gio::SimpleAction>() {
+                action.set_state(&prefs.threads.to_variant());
+            }
+            self.plan_folder_warmup();
+            self.reload_rows();
+        }
+    }
     fn settings_applying(&self) {
         if let Some(s) = self.windows.settings.borrow().as_ref() { s.applying(); }
     }

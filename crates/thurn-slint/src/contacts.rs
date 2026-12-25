@@ -28,7 +28,10 @@ pub fn install(gui: &Rc<Gui>) {
     });
 }
 
-pub fn show(gui: &Gui) { window(gui); }
+pub fn show(gui: &Gui) {
+    if let Some(book) = open(gui) && !book.dirty() && !book.jobs.busy() { book.reload(); }
+    window(gui);
+}
 
 pub fn open_file(gui: &Gui, path: &Path) {
     if let Some(book) = window(gui) { book.open_contact_file(path); }

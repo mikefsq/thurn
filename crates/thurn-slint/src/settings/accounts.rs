@@ -19,12 +19,13 @@ mod setup;
 mod storage;
 mod sync;
 mod transfer;
+pub(crate) mod private_sync;
 
 pub use auth::sign_in;
 pub use setup::setup;
 pub use storage::{PREFIX as STORAGE_PREFIX, file_sharing};
 
-screen!(crate::ui::settings => SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, BackupWindow, VerifyWindow, ArchiveWindow);
+screen!(crate::ui::settings => SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, JoinWindow, BackupWindow, VerifyWindow, ArchiveWindow);
 
 const PRIVACY_URL: &str = "https://www.6l6.us/thurn/privacy/";
 const GRAPH: &str = "https://graph.microsoft.com";
@@ -72,6 +73,7 @@ pub fn connect(gui: &Gui, window: &area::SettingsWindow) {
     a.on_sign_in_again(on(auth::sign_in_again));
     a.on_change_auth(on(auth::change));
     a.on_add_storage(on(|g| leave(g, |g| setup::open(g, setup::Type::Storage, key(g)))));
+    a.on_private_sync(text(|g, action| { let action = action.to_owned(); leave(g, move |g| private_sync::action(g, &action)); }));
     a.on_settings_backup(text(|g, action| { let action = action.to_owned(); leave(g, move |g| transfer::storage_backup(g, &action)); }));
     a.on_stored_files(on(|g| leave(g, storage::stored_files)));
     a.on_open_account(text(|g, mail| { let mail = mail.to_owned(); leave(g, move |g| { fill_list(g, Some(&mail)); super::set_tab(g, "Account"); }); }));
@@ -139,7 +141,7 @@ pub fn load(gui: &Gui, key: &str) {
     a.set_id(key.into());
     if let Some(id) = key.strip_prefix(STORAGE_PREFIX) {
         a.set_page(area::AccountPageKind::Storage);
-        tabs(&["Account", "Shared Files", "Application Storage"]);
+        tabs(&["Account", "Shared Files", "Sync & Backup"]);
         return storage::load(gui, &cfg, id);
     }
     a.set_page(area::AccountPageKind::Mail);
@@ -536,42 +538,17 @@ pub fn test(gui: &Gui) {
     if super::dirty(gui) { return leave(gui, |g| test(g)); }
     if gui.settings.accounts.page.borrow().storage.is_some() { return storage::run(gui, true); }
     let (Some(name), Some(cfg)) = (key(gui), config(gui)) else { return };
-    let dav = cfg.dav.iter().any(|d| d.name == name);
-    let Ok(acct) = (if dav { cfg.pim_account(&name) } else { cfg.account(&name).cloned() }) else {
+    let Ok(check) = accounts::ConnectionTest::saved(&cfg, &name) else {
         return say(gui, "choose an account to test", false);
     };
     say(gui, "testing… (saved settings)", false);
     let (g, paths) = (gui.weak(), gui.paths.clone());
     thurn_app::runtime::spawn(async move {
-        let result = thurn_app::jobs::work("test", move || if dav { test_dav(&acct, &paths) } else { test_mail(&acct, &paths) }).await;
+        let result = thurn_app::jobs::work("test", move || check.run(&paths)).await;
         let Some(g) = g.upgrade().filter(|g| key(g).as_deref() == Some(&name)) else { return };
         let (text, failed) = result.unwrap_or_else(|e| (e, true));
         say(&g, &text, failed);
     });
-}
-
-fn test_dav(acct: &Account, paths: &thurn_base::Paths) -> (String, bool) {
-    use thurn_net::dav::Kind::{Calendars, Contacts};
-    let result = thurn_mail::send::block_on(async {
-        let (dav, kind) = match (&acct.dav, &acct.cal) {
-            (Some(d), _) => (d, Contacts),
-            (_, Some(d)) => (d, Calendars),
-            _ => anyhow::bail!("nothing to test"),
-        };
-        let found = thurn_pim::addressbook::client_for(acct, paths, dav, kind).await?.collections(kind).await?;
-        Ok(format!("OK: {}", found.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")))
-    });
-    match result { Ok(text) => (text, false), Err(e) => (format!("{e:#}"), true) }
-}
-
-fn test_mail(acct: &Account, paths: &thurn_base::Paths) -> (String, bool) {
-    let results = thurn_mail::send::block_on(accounts::test(acct, paths));
-    let failed = results.iter().any(|(_, r)| r.is_err());
-    let text: Vec<_> = results.into_iter().map(|(what, r)| match r {
-        Ok(_) => format!("{what}: OK"),
-        Err(e) => format!("{what}: {e:#}"),
-    }).collect();
-    (text.join("   ·   "), failed)
 }
 
 pub fn remove(gui: &Gui) {

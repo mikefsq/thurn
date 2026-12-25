@@ -63,7 +63,7 @@ fn parse(words: &[&str], received: Date) -> Option<Date> {
     Date::new(year, month, day).ok()
 }
 
-pub(super) fn suggest(subject: &str, body: &str, received: Date, today: Date) -> Option<Date> {
+pub fn suggest(subject: &str, body: &str, received: Date, today: Date) -> Option<Date> {
     let mut found = None;
     for text in [subject, body] {
         let text = text

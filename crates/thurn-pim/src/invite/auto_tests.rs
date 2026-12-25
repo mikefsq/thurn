@@ -9,7 +9,9 @@ fn migration_preserves_handled_mail_and_rechecks_calendar_ownership() -> Result<
     let id = store.upsert_calendar("a", "/before", "Before", "", false, false)?;
     drop(store);
     rusqlite::Connection::open(paths.db())?.execute_batch(
-        "ALTER TABLE calendars DROP COLUMN delegated;
+        // The pre-delegation schema also predates the trigger that reads this column.
+        "DROP TRIGGER private_collections_calendars_UPDATE;
+             ALTER TABLE calendars DROP COLUMN delegated;
              DROP TABLE applied;
              CREATE TABLE applied (file TEXT PRIMARY KEY);
              INSERT INTO applied VALUES (''), ('old.ics');"
@@ -18,7 +20,9 @@ fn migration_preserves_handled_mail_and_rechecks_calendar_ownership() -> Result<
     let cfg: Config = toml::from_str("")?;
     assert!(store.applied()?.contains("old.ics") && store.applied()?.contains(""));
     assert!(!eligible(&cfg, &calendar::calendars(&store)?[0], "a"));
+    let before = store.private_revisions()?["collections"];
     assert_eq!(store.upsert_calendar("a", "/before", "Before", "", false, false)?, id);
+    assert!(store.private_revisions()?["collections"] > before);
     assert!(eligible(&cfg, &calendar::calendars(&store)?[0], "a"));
     Ok(())
 }

@@ -303,12 +303,7 @@ struct Startup {
 
 fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     let paths = Paths::discover()?;
-    let cfg = Config::load_for_setup(&paths.config_file)?;
-    let mut sign_in_notices = thurn_app::oauth::migrate(&paths)
-        .unwrap_or_else(|e| vec![format!("Could not check saved sign-ins ({e})")]);
-    if let Err(e) = thurn_mail::sharing::Accounts::migrate(&paths) {
-        sign_in_notices.push(format!("Could not migrate file sharing settings ({e})"));
-    }
+    let (cfg, sign_in_notices) = thurn_app::accounts::setup::startup(&paths)?;
     let provider = application_style();
     let account_style = gtk::CssProvider::new();
     account_style.load_from_string(&folders::account_css(&cfg));
@@ -321,6 +316,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     let (paths, cfg) = (&core.paths, core.cfg());
     let state_path = paths.data_dir.join("gui-state");
     let mut st = load_state(&state_path);
+    core.load_mail_preferences(&mut st)?;
     if !state_path.exists() && cfg.accounts.is_empty() && cfg.dav.is_empty()
         && gtk::gdk::Display::default().and_then(|d| d.monitors().item(0))
             .and_downcast::<gtk::gdk::Monitor>().is_some_and(|m| m.geometry().width() >= 1280)
@@ -428,8 +424,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
 fn start_services(gui: &Rc<Gui>, provider: gtk::CssProvider, dev_run: bool) {
     gui.watch_theme(provider);
     gui.watch_network();
-    gui.start_contacts_sync();
-    gui.start_calendar_sync();
+    thurn_app::pim::Services::ALL.start(gui);
     gui.start_reminders();
     #[cfg(target_os = "linux")]
     if !dev_run { calendar_bus::register(gui); }
@@ -1173,8 +1168,7 @@ fn connect_navigation(gui: &Rc<Gui>) {
 
 fn first_run(gui: &Rc<Gui>, archive: Option<anyhow::Result<String>>, show_mail: bool) -> anyhow::Result<()> {
     let window = &gui.window;
-    let first_run = gui.cfg().accounts.is_empty() && gui.cfg().dav.is_empty()
-        && gui.cfg().local.is_empty() && !thurn_store::store::local_pim::has_collections(&gui.store)?;
+    let first_run = gui.first_run()?;
     settings::install_welcome(gui);
     if show_mail || archive.is_some() || first_run {
         window.present();

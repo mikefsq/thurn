@@ -1,6 +1,6 @@
 use super::*;
-use thurn_app::outgoing::{Added, sort_files};
-use thurn_mail::sharing::{Accounts, Mode, Pending, Settings};
+use thurn_app::outgoing::{Added, attachments::{self, Plan}};
+use thurn_mail::sharing::{Accounts, Pending, Settings};
 
 impl Compose {
     pub(crate) fn sharing_sender(&self) -> String {
@@ -16,16 +16,21 @@ impl Compose {
             self.state.get() == SendState::Editing && self.sharing_sender() == mail,
             "Sender changed. Select the files again."
         );
-        let mut d = self.draft.borrow_mut();
-        let n = d.shared.len();
-        for p in files {
-            if !d.shared.iter().any(|old| old.same_file(&p)) {
-                d.shared.push(p);
+        let prepared = files.iter().all(Pending::has_link);
+        let mut changed = false;
+        for file in files {
+            // A newly issued link replaces the old card. A deferred attachment
+            // must never displace a link the user has already included.
+            if !file.has_link() && self.draft.borrow().shared.iter().any(|old| old.same_file(&file)) {
+                continue;
             }
+            let previous = attachments::include(&mut self.draft.borrow_mut(), file, None);
+            if let Some(previous) = previous {
+                self.remove_block(&previous);
+            }
+            changed = true;
         }
-        let added = d.shared.len() - n;
-        drop(d);
-        if added > 0 {
+        if changed {
             self.place_shares();
             self.editor.view.grab_focus();
             self.editor
@@ -34,8 +39,10 @@ impl Compose {
         }
         self.show_attachments();
         self.say(
-            if added == 0 {
+            if !changed {
                 "Already included."
+            } else if prepared {
+                "Shared links included."
             } else {
                 "Active links keep their expiration. New links are created when sent."
             },
@@ -45,15 +52,7 @@ impl Compose {
     }
 
     fn storage(&self, a: &Accounts) -> anyhow::Result<Option<Settings>> {
-        let d = self.draft.borrow();
-        let override_id = self.storage_override.borrow();
-        let selected = override_id.as_deref().or_else(|| {
-            d.shared
-                .first()
-                .map(|p| p.storage())
-                .filter(|s| !s.is_empty())
-        });
-        a.sending(&d.account, selected)
+        attachments::storage(a, &self.draft.borrow(), self.storage_override.borrow().as_deref())
     }
 
     pub(super) fn storage_menu(self: &Rc<Self>) -> Option<Settings> {
@@ -186,10 +185,9 @@ impl Compose {
             return;
         }
         let Some(g) = self.gui.upgrade() else { return };
-        let (mode, settings) = match Accounts::load(&g.paths)
-            .and_then(|a| Ok((a.rule(&self.draft.borrow().account).mode, self.storage(&a)?)))
-        {
-            Ok(v) => v,
+        let rules = attachments::plan(&g.paths, &self.draft.borrow(), self.storage_override.borrow().as_deref(), &paths);
+        let Plan { files: Added { attach: mut normal, share: mut shared, missing }, settings, ask } = match rules {
+            Ok(plan) => plan,
             Err(e) => {
                 let dialog = gtk::AlertDialog::builder()
                     .message("File sharing settings are unavailable")
@@ -216,10 +214,8 @@ impl Compose {
                 return;
             }
         };
-        let Added { attach: mut normal, share: mut shared, missing } = sort_files(paths, mode, settings.as_ref());
         for path in missing { self.say(&format!("Not a file: {}", path.display()), true); }
-        if mode == Mode::Ask
-            && !shared.is_empty()
+        if ask
             && let Some(s) = settings.as_ref()
         {
             let dialog = gtk::AlertDialog::builder()
@@ -249,10 +245,7 @@ impl Compose {
         shared: Vec<PathBuf>,
         settings: Option<Settings>,
     ) {
-        let mut d = self.draft.borrow_mut();
-        d.unresolved.retain(|p| !normal.contains(p));
-        d.attachments.extend(normal);
-        drop(d);
+        attachments::attach(&mut self.draft.borrow_mut(), normal);
         self.show_attachments();
         if !shared.is_empty()
             && let Some(s) = settings
@@ -276,7 +269,7 @@ fn switching_senders_does_not_redirect_shared_files() -> anyhow::Result<()> {
     Accounts::migrate(&g.paths)?;
     let a = Accounts::load(&g.paths)?;
     let mut rule = a.rule("first");
-    rule.mode = Mode::Manual;
+    rule.mode = thurn_mail::sharing::Mode::Manual;
     rule.allow_switch = true;
     Accounts::set_rule(&g.paths, "first", rule)?;
     Accounts::set_rule(&g.paths, "second", thurn_mail::sharing::Rule::off())?;

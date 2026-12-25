@@ -764,14 +764,21 @@ async fn reconcile_maildir(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Stor
 #[derive(Default)]
 struct Wakeups {
     local: bool,
-    check: bool,
+    check: Option<Check>,
 }
 
 impl Wakeups {
     fn add(&mut self, kick: Kick) {
         match kick {
             Kick::Local => self.local = true,
-            Kick::All | Kick::Folder(_) => self.check = true,
+            Kick::All => self.check = Some(Check::Discover),
+            Kick::Mail if self.check != Some(Check::Discover) => self.check = Some(Check::Mail),
+            Kick::Folder(name) => match &self.check {
+                None => self.check = Some(Check::Folder(name)),
+                Some(Check::Folder(other)) if other != &name => self.check = Some(Check::Mail),
+                _ => {}
+            },
+            Kick::Mail => {}
         }
     }
 
@@ -780,11 +787,35 @@ impl Wakeups {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Check {
     Discover,
+    Mail,
+    Folder(String),
     Poll { inbox: bool, others: bool },
     Local,
+}
+
+impl Check {
+    fn selects(&self, folder: &Folder) -> bool {
+        match self {
+            Self::Folder(name) => folder.name == *name,
+            Self::Poll { inbox, others } => if folder.role == Some("inbox") { *inbox } else { *others },
+            Self::Mail | Self::Discover => true,
+            Self::Local => false,
+        }
+    }
+
+    fn discovery_reason(&self, active: &[TrackedFolder], valid: bool, due: bool) -> Option<&'static str> {
+        if !valid { return Some("local folder mappings changed"); }
+        if due { return Some("folder discovery due"); }
+        match self {
+            Self::Discover => Some("folder refresh requested"),
+            Self::Mail if active.is_empty() => Some("no cached folders"),
+            Self::Folder(_) if !active.iter().any(|t| self.selects(&t.folder)) => Some("requested folder unknown"),
+            _ => None,
+        }
+    }
 }
 
 struct Schedule {
@@ -816,16 +847,16 @@ impl Schedule {
         let now = Instant::now();
         let next = |previous: Instant, interval: Duration| {
             let period = interval.max(Duration::from_secs(1));
-            let anchor = if check == Check::Discover { start } else { previous };
+            let anchor = if matches!(check, Check::Discover | Check::Mail) { start } else { previous };
             if anchor + period > now { anchor + period } else { now + period }
         };
         if check == Check::Discover {
             self.folders = next(start, Duration::from_secs(30 * 60));
         }
-        if matches!(check, Check::Discover | Check::Poll { inbox: true, .. }) {
+        if matches!(check, Check::Discover | Check::Mail | Check::Poll { inbox: true, .. }) {
             self.inbox = has_inbox.then(|| next(self.inbox.unwrap_or(start), policy.graph_inbox_interval));
         }
-        if matches!(check, Check::Discover | Check::Poll { others: true, .. }) {
+        if matches!(check, Check::Discover | Check::Mail | Check::Poll { others: true, .. }) {
             self.others = next(self.others, policy.poll_interval);
         }
     }
@@ -922,42 +953,47 @@ async fn sync_once(
         let mappings: HashSet<_> = stored.iter().map(|(fid, name, id)| (*fid, name, id)).collect();
         mappings.len() == active.len() && active.iter().all(|f| mappings.contains(&(f.fid, &f.folder.name, &f.folder.id)))
     };
-    if !valid {
-        active.clear();
-        check = Check::Discover;
-    }
     let start = Instant::now();
+    let discovery = if opening { Some("session start") }
+        else { check.discovery_reason(active, valid, schedule.folders <= start) };
+    if !valid { active.clear(); }
+    if discovery.is_some() { check = Check::Discover; }
     let inbox_only = check == inbox_poll;
     if !inbox_only { ctx.status("syncing Microsoft Graph mail"); }
-    if check == Check::Discover {
-        let reason = if opening { "session start" } else if !valid { "local folder mappings changed" }
-            else if schedule.folders <= start { "folder discovery due" } else { "refresh requested or folder unavailable" };
+    if let Some(reason) = discovery {
         log::info!(account = account.as_str(); "Graph mail: discover folders; reason={reason}");
         refresh_folders(ctx, remote, store, active).await?;
     } else {
-        log::debug!(account = account.as_str(); "Graph mail: reuse folder list; reason=known mappings check={check:?} resume_downloads={resume}");
+        // Never interpolate a requested folder name in the log message.
+        match &check {
+            Check::Mail => log::debug!(account = account.as_str(); "Graph mail: reuse folder list; reason=manual mail check folders={}", active.len()),
+            Check::Folder(_) => log::debug!(account = account.as_str(); "Graph mail: reuse folder list; reason=single folder requested"),
+            _ => log::debug!(account = account.as_str(); "Graph mail: reuse folder list; reason=known mappings check={check:?} resume_downloads={resume}"),
+        }
     }
-    if !inbox_only { sync::push_local(ctx, remote, store).await?; }
+    let touched = if inbox_only { vec![] } else { sync::push_local(ctx, remote, store).await? };
     let mut changed = false;
     let count = if inbox_only { 1 } else { active.len() };
     for f in active.iter_mut().take(count) {
-        if let Check::Poll { inbox, others } = check {
-            let selected = if f.folder.role == Some("inbox") { inbox } else { others };
-            if !selected {
-                // A local scan on the slower timer may have found Inbox edits.
-                if others { push_pending(remote, store, f.fid).await?; }
-                continue;
+        if !check.selects(&f.folder) {
+            // A local scan can still find edits outside the requested folder.
+            if touched.contains(&f.fid) || matches!(check, Check::Poll { others: true, .. }) {
+                push_pending(remote, store, f.fid).await?;
             }
+            continue;
         }
         ctx.network.check()?;
         match sync_folder(ctx, remote, store, f, inbox_only).await {
-            Err(e) if check != Check::Discover && is_not_found(&e) => return Ok(Some(Check::Discover)),
+            Err(e) if check != Check::Discover && is_not_found(&e) => {
+                log::info!(account = account.as_str(); "Graph mail: rediscover folders; reason=folder delta returned HTTP 404");
+                return Ok(Some(Check::Discover));
+            }
             result => changed |= result?,
         }
     }
     let has_inbox = active.first().is_some_and(|f| f.folder.role == Some("inbox"));
     schedule.advance(check, &ctx.acct.sync, has_inbox, start);
-    if check == Check::Discover {
+    if discovery.is_some() {
         store.record_inventory(&ctx.acct, true, active.iter().map(|f| f.fid))?;
     }
     if inbox_only && !changed && !*resume { return Ok(None); }
@@ -1059,10 +1095,10 @@ async fn sync_once(
             wake.drain(kicks);
             // Yield between transfers. The next pass continues pending
             // downloads even if the intervening Inbox check was empty.
-            if !once && (wake.check || Instant::now() >= schedule.deadline()) {
+            if !once && (wake.check.is_some() || Instant::now() >= schedule.deadline()) {
                 if wake.local { reconcile_maildir(ctx, remote, store).await?; }
                 *resume = true;
-                return Ok(Some(if wake.check { Check::Discover } else { schedule.next(Instant::now()) }));
+                return Ok(Some(wake.check.unwrap_or_else(|| schedule.next(Instant::now()))));
             }
             if wake.local && last_scan.elapsed() >= Duration::from_secs(30) {
                 reconcile_maildir(ctx, remote, store).await?;
@@ -1119,7 +1155,7 @@ async fn next_check(kicks: &mut UnboundedReceiver<Kick>, schedule: &Schedule, co
             let mut wake = Wakeups::default();
             wake.add(kick);
             wake.drain(kicks);
-            Ok(Some(if wake.check { Check::Discover } else { Check::Local }))
+            Ok(Some(wake.check.unwrap_or(Check::Local)))
         }
     }
 }
@@ -1189,6 +1225,46 @@ mod tests {
     }
 
     #[test]
+    fn mail_checks_use_valid_folder_mappings_until_discovery_is_due() {
+        let now = Instant::now();
+        let active = [("Inbox", Some("inbox")), ("Project", None)].into_iter().enumerate()
+            .map(|(id, (name, role))| TrackedFolder {
+                folder: Folder { id: id.to_string(), name: name.into(), role },
+                fid: id as i64, idle_cursor: None, checkpoint: now,
+            }).collect::<Vec<_>>();
+        let selected = Check::Folder("Project".into());
+        assert!(!selected.selects(&active[0].folder));
+        assert!(selected.selects(&active[1].folder));
+        assert!(active.iter().all(|t| Check::Mail.selects(&t.folder)));
+        for request in [Check::Mail, selected] {
+            assert_eq!(request.discovery_reason(&active, true, false), None);
+            assert!(request.discovery_reason(&active, false, false).is_some());
+            assert!(request.discovery_reason(&active, true, true).is_some());
+            assert!(request.discovery_reason(&[], true, false).is_some());
+        }
+        assert!(Check::Folder("Missing".into()).discovery_reason(&active, true, false).is_some());
+        assert!(Check::Discover.discovery_reason(&active, true, false).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_mail_checks_reset_poll_timers_but_never_postpone_discovery() {
+        let start = Instant::now();
+        let policy = SyncPolicy::default();
+        let mut schedule = Schedule::new(start);
+        schedule.advance(Check::Discover, &policy, true, start);
+        let discovery = schedule.folders;
+        for second in [12, 122, 1799] {
+            let at = start + Duration::from_secs(second);
+            schedule.advance(Check::Mail, &policy, true, at);
+            assert_eq!(schedule.folders, discovery);
+            assert_eq!(schedule.inbox, Some(at + policy.graph_inbox_interval));
+            assert_eq!(schedule.others, at + policy.poll_interval);
+        }
+        assert_eq!(schedule.deadline(), discovery);
+        assert_eq!(schedule.next(discovery), Check::Discover);
+    }
+
+    #[test]
     fn a_deferred_body_wakes_before_the_next_folder_poll() {
         let start = Instant::now();
         let mut schedule = Schedule::new(start);
@@ -1217,6 +1293,12 @@ mod tests {
         let (tx, mut kicks) = tokio::sync::mpsc::unbounded_channel();
         for (queued, check) in [
             (vec![Kick::Local, Kick::Local], Check::Local),
+            (vec![Kick::Local, Kick::Mail], Check::Mail),
+            (vec![Kick::Folder("a".into()), Kick::Folder("a".into())], Check::Folder("a".into())),
+            (vec![Kick::Folder("a".into()), Kick::Folder("b".into())], Check::Mail),
+            (vec![Kick::Mail, Kick::Folder("a".into())], Check::Mail),
+            (vec![Kick::All, Kick::Mail], Check::Discover),
+            (vec![Kick::Mail, Kick::All], Check::Discover),
             (vec![Kick::Local, Kick::Folder("a".into()), Kick::All], Check::Discover),
         ] {
             for kick in queued { tx.send(kick)?; }

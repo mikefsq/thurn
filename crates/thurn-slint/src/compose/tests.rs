@@ -720,9 +720,9 @@ fn a_recovery_copy_survives_until_it_is_discarded() -> anyhow::Result<()> {
     write(&s, &c, "Final edit");
     c.send();
     c.state.set(SendState::Editing);
-    s.wait(|| c.recovery.copy.borrow().is_some());
+    s.wait(|| c.recovery.has_copy());
     c.checkpoint(true);
-    s.wait(|| c.recovery.copy.borrow().is_some());
+    s.wait(|| c.recovery.has_copy());
     let mut copy = EditorCopy::pending(&g.paths)?.pop().unwrap();
     let (draft, fields) = copy.open(&g.paths, &g.cfg())?;
     assert_eq!((draft.body.trim(), draft.subject.as_str()), ("Final edit", "Recovery test"));

@@ -15,6 +15,7 @@ pub trait Ui {
     fn status(&self, text: &str, error: bool);
     /// Must not replace a status from a user action, or an error.
     fn background_status(&self, text: &str, error: bool);
+    fn private_sync_finished(&self, _failed: bool) {}
     fn alert(&self, title: &str, detail: &str);
     /// Call `then` only after the user picks `action`.
     fn confirm(&self, title: &str, detail: &str, action: &str, then: Box<dyn FnOnce()>);
@@ -53,9 +54,11 @@ pub trait Ui {
 
     /// `elsewhere` holds answers to invitations given on another device.
     fn calendar_synced(&self, status: &str, elsewhere: Vec<Elsewhere>);
+    fn linked_deadlines_changed(&self) {}
     fn contacts_synced(&self, status: &str);
     fn contacts_loaded(&self, address_books: bool);
 
+    fn mail_preferences_changed(&self, _prefs: crate::ui_state::MailPreferences) {}
     fn settings_applying(&self);
     fn settings_applied(&self, result: anyhow::Result<()>, edit: anyhow::Result<Option<&'static str>>);
     fn refresh_settings(&self, cfg: Config, reconnect: bool);
@@ -69,11 +72,15 @@ pub struct App {
     pub paths: Paths,
     pub store: Store,
     pub engine: LiveSync,
+    pub services: crate::pim::Services,
+    pub(crate) coordination: crate::coordination::Coordination,
+    _mail_owner: Option<crate::store::AccountLock>,
     pub network: Network,
     rx: mpsc::Receiver<Event>,
     pub folder_state: FolderState,
     pub view: Cell<View>,
     pub threaded: Cell<bool>,
+    pub(crate) mail_snapshot: RefCell<Option<crate::ui_state::MailPreferences>>,
     /// Messages in spam training. A second request must not train them again.
     pub spam_pending: RefCell<HashSet<i64>>,
     /// Original folder of each moved message until Undo expires.
@@ -93,6 +100,8 @@ pub struct App {
     pub activity: RefCell<VecDeque<Entry>>,
     pub contact_sync: Refresh,
     pub calendar_sync: Refresh,
+    pub(crate) checking_deadlines: Cell<bool>,
+    pub(crate) deadlines_again: Cell<bool>,
     pub(crate) calendar_timer: RefCell<Option<runtime::Timer>>,
     /// Event, occurrence and answer, so "Later" stays quiet until the next start.
     pub(crate) asked_elsewhere: RefCell<HashSet<(String, i64, String)>>,
@@ -109,6 +118,11 @@ pub struct App {
 impl App {
     /// Open the store and start sync. Attach a front end before the first event.
     pub fn start(paths: Paths, cfg: Config, network: Network) -> anyhow::Result<Rc<Self>> {
+        Self::start_with_services(paths, cfg, network, crate::pim::Services::ALL)
+    }
+
+    pub fn start_with_services(paths: Paths, cfg: Config, network: Network, services: crate::pim::Services) -> anyhow::Result<Rc<Self>> {
+        crate::ensure_crypto();
         crate::events::text::set_twelve_hour(cfg.calendar.twelve_hour());
         let (tx, rx) = mpsc::channel();
         let tx = EventSender::notifying(tx, runtime::wake).with_reports();
@@ -116,27 +130,37 @@ impl App {
         #[cfg(unix)]
         crate::store::privacy::upgrade_in_background(&paths);
         let launched = jiff::Timestamp::now().as_second();
-        let notified_upto = store.max_message_id()?;
-        let synced_inboxes = store.synced_inbox_ids()?;
-        let engine = Engine::start_with_network(&cfg, &paths, tx.clone(), false, &store, network.clone())?;
+        // Hold ownership across engine restarts, including the gap during storage edits.
+        let (owner, engine, notified_upto, synced_inboxes) = if services.mail {
+            let lock = crate::coordination::claim(&paths, "mail")?
+                .ok_or_else(|| anyhow::anyhow!("Another Thurn mail window is using this profile. Close it before starting another mail client."))?;
+            let upto = store.max_message_id()?;
+            let inboxes = store.synced_inbox_ids()?;
+            let engine = Engine::start_with_network(&cfg, &paths, tx.clone(), false, &store, network.clone())?;
+            (Some(lock), Some(engine), upto, inboxes)
+        } else { (None, None, 0, vec![]) };
         let checks_dirty: Arc<AtomicBool> = Default::default();
         let mark_dirty = {
             let dirty = checks_dirty.clone();
             move || if !dirty.swap(true, Ordering::AcqRel) { runtime::wake(); }
         };
-        Store::start_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), mark_dirty.clone());
         let contacts = contacts::Book::default();
-        let checks = checks::start_background(contacts.clone(), &paths, mark_dirty);
+        let checks = if services.mail {
+            Store::start_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), mark_dirty.clone());
+            checks::start_background(contacts.clone(), &paths, mark_dirty)
+        } else { checks::Background::disabled() };
         Ok(Rc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             ui: OnceCell::new(),
             cfg: RefCell::new(Arc::new(cfg)),
             paths, store,
             engine: LiveSync::new(engine, tx),
+            services, _mail_owner: owner, coordination: Default::default(),
             network, rx,
             folder_state: Default::default(),
             view: Cell::new(View::Unified(INBOX)),
             threaded: Cell::new(true),
+            mail_snapshot: Default::default(),
             spam_pending: Default::default(),
             last_act: Default::default(),
             pending_flags: Default::default(),
@@ -150,6 +174,8 @@ impl App {
             activity: Default::default(),
             contact_sync: Default::default(),
             calendar_sync: Default::default(),
+            checking_deadlines: Cell::new(false),
+            deadlines_again: Cell::new(false),
             calendar_timer: Default::default(),
             asked_elsewhere: Default::default(),
             invite_check_due: Default::default(),
@@ -199,7 +225,7 @@ impl App {
                     self.record_activity(&e, true);
                     self.background_status(&e, true);
                 }
-                Event::Calendar(account) => self.calendar_sync.request_for(account),
+                Event::Calendar(account) => if self.services.calendar { self.calendar_sync.request_for(account); },
                 Event::Folders => {
                     self.folder_state.dirty.set(true);
                     self.ui(|ui| ui.rows_stale(None));
@@ -235,11 +261,31 @@ impl App {
         }
     }
 
+    /// Clients report whether a service is enabled and free of editor writes.
+    /// The application owns the online, engine and reconfiguration checks.
+    pub fn poll_pim(&self, contacts_ready: bool, calendar_ready: bool) {
+        if !self.engine.available() || self.engine.applying.get() || !self.network.online() { return; }
+        if self.services.contacts && contacts_ready { self.refresh_contacts_if_due(); }
+        if self.services.calendar && calendar_ready { self.refresh_calendar_if_due(); }
+    }
+
+    pub fn process_pending(&self, contacts_ready: bool, calendar_ready: bool) {
+        self.poll_pim(contacts_ready, calendar_ready);
+        if !self.services.mail { return; }
+        self.flush_sends(Instant::now());
+        self.handle_events(Duration::from_millis(6));
+        self.reload_stale_folders();
+        self.expire_undo();
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.services.mail { return None; }
         let folders = (self.folder_state.dirty.get() && !self.folder_state.loading.get())
             .then(|| self.folder_state.last_load.get() + FOLDER_DEBOUNCE);
         let undo = self.last_act.borrow().as_ref().map(|(_, at)| *at + UNDO_TIME);
-        folders.into_iter().chain(undo).min()
+        let sends = self.outbox.pending.borrow().iter().map(|p| p.due).min()
+            .map(|due| due.min(Instant::now() + Duration::from_secs(1)));
+        folders.into_iter().chain(undo).chain(sends).min()
     }
 }
 

@@ -24,7 +24,7 @@ impl Gui {
             .and_then(|p| p.p.stack.root().and_downcast::<gtk::Window>())
             .unwrap_or_else(|| self.window.clone().upcast())
             .downgrade();
-        let title = row.subject.clone();
+        let title = thurn_app::tasks::capture::title(row);
         let weak = Rc::downgrade(self);
         let capture = move |selection| {
             if let Some(g) = weak.upgrade() {

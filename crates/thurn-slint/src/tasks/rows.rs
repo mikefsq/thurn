@@ -226,53 +226,16 @@ impl TaskWindow {
     pub(super) fn date_popup(self: &Rc<Self>, ids: Vec<usize>, at: Point, planned: bool) {
         let name = if planned { "Planned" } else { "Deadline" };
         if self.organizing() && ids == self.selected() { return self.pick_field(name, at); }
-        if !self.ready() || !self.check_field(&ids, name) { return; }
-        let m = self.model();
-        let caps = |m: &Model, i: usize| m.lists[m.index(m.items[i].task.calendar)].task_capabilities().unwrap();
-        let value = |i: usize| if planned { m.items[i].planned().map(TaskDate::Day) } else { m.items[i].task.deadline.clone() };
-        let mut initial = value(ids[0]);
-        let mut title = name.to_owned();
-        if ids.len() > 1 {
-            title += &format!(" · {} tasks", ids.len());
-            if ids.iter().any(|&i| value(i) != initial) {
-                title += " · mixed";
-                initial = None;
-            }
-        }
-        let timed = !planned && ids.iter().all(|&i| caps(&m, i).timed);
-        if planned && ids.iter().any(|&i| !caps(&m, i).planned) {
-            title += if ids.iter().all(|&i| !caps(&m, i).planned) { " · on this device" } else { " · some plans stay local" };
-        }
-        if !planned && !timed { title += " · dates only"; }
+        if !self.ready() { return; }
+        let picker = match self.model().date_picker(ids, planned) {
+            Ok(picker) => picker,
+            Err(e) => return self.say(&e.to_string()),
+        };
         let weak = Rc::downgrade(self);
-        self.pick(at, &title, initial, timed, move |date| {
-            let Some(w) = weak.upgrade() else { return };
-            if !w.ready() { return; }
-            let mut actions = vec![];
-            for &i in &ids {
-                let row = &m.items[i];
-                let mut flow = row.workflow.clone();
-                let mut edit = TaskEdit::default();
-                if planned {
-                    let day = match date { Some(TaskDate::Day(d)) => Some(d), _ => None };
-                    if row.planned() == day { continue; }
-                    if caps(&m, i).planned {
-                        edit.planned = Some(day);
-                        flow.planned = None;
-                    } else {
-                        flow.planned = day.map(|v| v.to_string());
-                    }
-                } else {
-                    let new = match &date {
-                        Some(TaskDate::Day(day)) if ids.len() > 1 && !timed => Some(planner::deadline_on(&row.task.deadline, *day)),
-                        _ => date.clone(),
-                    };
-                    if new == row.task.deadline { continue; }
-                    edit.deadline = Some(new);
-                }
-                actions.push(TaskAction::Edit(Box::new(row.clone()), edit, flow));
+        self.pick(at, &picker.title.clone(), picker.initial.clone(), picker.timed, move |date| {
+            if let Some(w) = weak.upgrade() && w.ready() {
+                w.submit(picker.actions(date), false);
             }
-            w.submit(actions, false);
         });
     }
 }

@@ -65,6 +65,6 @@ impl Gui {
         } else if let View::Flagged(color) = self.view.get() {
             st.flagged = Some(color);
         }
-        st.save(&self.state_path);
+        self.save_window(&st, &self.state_path);
     }
 }

@@ -21,27 +21,10 @@ impl TaskWindow {
         if !self.ready() {
             return;
         }
-        let m = self.model();
-        let mut actions = Vec::new();
-        for i in self.selected() {
-            let r = &m.items[i];
-            let list = &m.lists[m.index(r.task.calendar)];
-            if let Err(err) = r.task.check_edit(list) {
-                return self.say(&err.to_string());
-            }
-            let mut flow = r.workflow.clone();
-            let mut edit = TaskEdit::default();
-            if deadline {
-                edit.deadline = Some(Some(deadline_on(&r.task.deadline, day)));
-            } else if list.task_capabilities().is_some_and(|c| c.planned) {
-                edit.planned = Some(Some(day));
-                flow.planned = None;
-            } else {
-                flow.planned = Some(day.to_string())
-            }
-            actions.push(TaskAction::Edit(Box::new(r.clone()), edit, flow));
+        match self.model().schedule_actions(&self.selected(), day, deadline) {
+            Ok(actions) => self.submit(actions, false),
+            Err(err) => self.say(&err.to_string()),
         }
-        self.submit(actions, false);
     }
 
     fn day_target(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>, day: Date) {

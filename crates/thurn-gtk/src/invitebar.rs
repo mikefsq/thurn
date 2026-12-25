@@ -1,6 +1,7 @@
 //! Display invitations, responses, and cancellations in the message preview. User
 //! actions send replies from the original recipient address.
 
+use thurn_app::events::invitations::{self, Job, Offer};
 use crate::Gui;
 use crate::preview::{Action, Preview};
 use gtk::glib;
@@ -242,14 +243,14 @@ impl Gui {
                         controls.primary.bind(move |_| {
                             if let Some(g) = g.upgrade() {
                                 let inv3 = inv2.clone();
-                                g.invite_job("Moving the event", move |cfg, paths| thurn_mail::send::block_on(invite::accept_counter(&cfg, &paths, &inv3, calendar)));
+                                g.invite_job(Job::proposal(inv3, calendar, None));
                             }
                         });
                         let (g, inv2) = (Rc::downgrade(self), inv.clone());
                         controls.secondary.bind(move |_| {
                             if let Some(g) = g.upgrade() {
                                 let (inv3, text) = (inv2.clone(), say.text().to_string());
-                                g.invite_job("Declining the proposal", move |cfg, paths| thurn_mail::send::block_on(invite::decline_counter(&cfg, &paths, &inv3, calendar, &text)));
+                                g.invite_job(Job::proposal(inv3, calendar, Some(text)));
                             }
                         });
                     }
@@ -285,8 +286,7 @@ impl Gui {
                             controls.primary.bind(move |_| {
                                 if let Some(g) = g.upgrade() {
                                     let (inv, o) = (inv.clone(), o.clone());
-                                    g.invite_job(if cancel { "Removing the event" } else { "Updating the event" },
-                                        move |cfg, paths| thurn_mail::send::block_on(invite::apply_change(&cfg, &paths, &inv, c.id, Some(&o))));
+                                    g.invite_job(Job::apply(inv, c.id, o));
                                 }
                             });
                         }
@@ -348,14 +348,7 @@ impl Gui {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let which = &bar.which;
         which.set_model(Some(&gtk::StringList::new(&refs)));
-        let for_me = request.me.as_ref().and_then(|(a, m)| self.cfg().account(a).ok()?.identity(&m.email)?.calendar.clone());
-        let pick = targets.iter().position(|(c, _)| Some(c.id) == request.preferred.get())
-            .or_else(|| targets.iter().position(|(c, o)| o.is_some() && c.account == request.account))
-            .or_else(|| targets.iter().position(|(_, o)| o.is_some()))
-            .or_else(|| for_me.and_then(|want| targets.iter().position(|(c, _)| format!("{}/{}", c.account, c.name) == want)
-                .or_else(|| targets.iter().position(|(c, _)| c.name == want))))
-            .or_else(|| targets.iter().position(|(c, _)| c.id == LAST_CAL.with(Cell::get)))
-            .unwrap_or(0);
+        let pick = invitations::select(&self.cfg(), &targets, &request.account, request.me.as_ref(), request.preferred.get(), LAST_CAL.with(Cell::get));
         which.set_selected(pick as u32);
         which.set_visible(true);
         which.set_tooltip_text(Some("Calendar for this invitation"));
@@ -394,11 +387,11 @@ impl Gui {
         {
             lines.push(format!("Adding sends no response. RSVP in the calendar to reply from {} ({}).", m.email, self.account_label(a)));
         }
-        let save = match saved {
-            None => Some((&bar.primary, "Add to Calendar")),
-            Some(o) if invite::can_update(&self.cfg(), inv, cal, o) => Some((&bar.secondary, "Update Event")),
-            Some(o) => {
-                if let Some(reason) = invite::update_refused(&self.cfg(), inv, cal, o) {
+        let save = match invitations::offer(&self.cfg(), inv, cal, saved.as_ref()) {
+            Offer::Add => Some((&bar.primary, "Add to Calendar")),
+            Offer::Update => Some((&bar.secondary, "Update Event")),
+            Offer::Keep(reason) => {
+                if let Some(reason) = reason {
                     lines.push(format!("This message has a newer version of the event, which is not applied. {reason}."));
                 }
                 None
@@ -411,11 +404,7 @@ impl Gui {
                 let Some(g) = gui.upgrade() else { return };
                 button.set_sensitive(false);
                 LAST_CAL.with(|c| c.set(target.id));
-                let (mail, from) = req.me.clone().unwrap_or_else(|| (req.account.clone(), thurn_mail::compose::Addr { name: None, email: String::new() }));
-                let (inv, target) = (req.inv.clone(), target.clone());
-                g.invite_job("Saving to the calendar", move |cfg, paths| {
-                    thurn_mail::send::block_on(invite::save_from_preview(&cfg, &paths, &inv, &mail, &from, &target, id))
-                });
+                g.invite_job(Job::save(req.inv.clone(), &req.account, req.me.clone(), target.clone(), id));
             });
         }
         if people.len() > 1 {
@@ -426,19 +415,10 @@ impl Gui {
     }
 
     /// Run network work off the GTK thread and refresh the preview on completion.
-    pub(crate) fn invite_job(self: &Rc<Self>, what: &str, job: impl FnOnce(std::sync::Arc<thurn_app::config::Config>, thurn_base::Paths) -> anyhow::Result<String> + Send + 'static) {
-        self.set_status(&format!("{what}…"), false);
-        let (cfg, paths) = (self.cfg(), self.paths.clone());
-        let g = Rc::downgrade(self);
-        crate::jobs::run("invitation", move || job(cfg, paths).map_err(|e| format!("{e:#}")), move |r| {
-            let Some(g) = g.upgrade() else { return };
-            match r {
-                Ok(msg) => {
-                    g.set_status(&msg, false);
-                    g.record_activity(&format!("calendar: {msg}"), false);
-                }
-                Err(e) => g.set_status(&e, true),
-            }
+    pub(crate) fn invite_job(self: &Rc<Self>, job: Job) {
+        let weak = Rc::downgrade(self);
+        self.run_invitation(job, move || {
+            let Some(g) = weak.upgrade() else { return };
             g.refresh_invitations();
             if g.preview.invite.get_visible() && g.preview.invite_controls.get().is_some_and(|bar| bar.request.borrow().is_none()) {
                 g.show_selected_again();

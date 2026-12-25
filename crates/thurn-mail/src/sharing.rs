@@ -36,7 +36,7 @@ pub struct Settings {
     pub read_only: bool,
     /// Include the checksum in the recipient-facing shared-file block.
     pub include_sha256: bool,
-    /// Saved preference; task database synchronization is not implemented yet.
+    /// Eligible for private task sync after this device explicitly enrolls.
     pub tasks_database: bool,
     /// None preserves legacy per-mail-account rules until the sharing controls are edited.
     pub sharing: Option<StoragePolicy>,

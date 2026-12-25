@@ -1,36 +1,9 @@
 use super::*;
+use thurn_app::tasks::review;
 
 impl TaskWindow {
     pub(super) fn review_queue(&self, today: Date) -> Vec<usize> {
-        let m = self.model();
-        let mut queue: Vec<_> = m
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| outline::matches_view("Review", r, &m.context[*i], today))
-            .map(|(i, _)| i)
-            .collect();
-        queue.sort_by_key(|&i| &m.items[i].workflow.review);
-        let mut current = self.reviewing.borrow_mut();
-        // Follow the old queue across a save or sync, even if several projects
-        // disappeared or new projects were inserted ahead of the cursor.
-        let order: Vec<_> = queue.iter().map(|&i| m.items[i].id()).collect();
-        let previous = self.positions.review_order.replace(order.clone());
-        if current.as_ref().is_none_or(|id| !order.contains(id)) {
-            let remaining: HashSet<_> = order.iter().collect();
-            *current = previous
-                .iter()
-                .position(|id| Some(id) == current.as_ref())
-                .and_then(|pos| {
-                    previous[pos + 1..]
-                        .iter()
-                        .chain(&previous[..pos])
-                        .find(|id| remaining.contains(id))
-                        .cloned()
-                })
-                .or_else(|| order.first().cloned());
-        }
-        queue
+        review::queue(&self.model(), today, &mut self.reviewing.borrow_mut(), &mut self.positions.review_order.borrow_mut())
     }
 
     pub(super) fn review_panel(self: &Rc<Self>, today: Date) -> Option<usize> {
@@ -102,18 +75,7 @@ impl TaskWindow {
                 if let Some(w) = weak.upgrade()
                     && w.ready()
                 {
-                    let mut flow = item.workflow.clone();
-                    flow.review = match value {
-                        Some(TaskDate::Day(d)) => Some(d.to_string()),
-                        _ => {
-                            flow.review_days = 0;
-                            None
-                        }
-                    };
-                    w.submit(
-                        vec![TaskAction::Edit(Box::new(item.clone()), TaskEdit::default(), flow)],
-                        false,
-                    );
+                    w.submit(vec![review::reschedule(&item, value)], false);
                 }
             });
         });
@@ -145,15 +107,10 @@ impl TaskWindow {
                     if !w.ready() {
                         return;
                     }
-                    let Some(days) = text.trim().parse::<u16>().ok().filter(|d| *d > 0) else {
-                        return w.say("Enter a positive number of days.");
-                    };
-                    let mut flow = item.workflow.clone();
-                    flow.review_days = days;
-                    w.submit(
-                        vec![TaskAction::Edit(Box::new(item.clone()), TaskEdit::default(), flow)],
-                        false,
-                    );
+                    match review::interval(&item, &text) {
+                        Ok(action) => w.submit(vec![action], false),
+                        Err(e) => w.say(&e.to_string()),
+                    }
                 },
             );
         });
@@ -166,25 +123,9 @@ impl TaskWindow {
         if !self.ready() {
             return;
         }
-        let today = jiff::Zoned::now().date();
-        let m = self.model();
-        let mut actions = Vec::new();
-        for &i in ids {
-            let item = &m.items[i];
-            let mut flow = item.workflow.clone();
-            if !flow.project {
-                return self.say("Choose projects to review.");
-            }
-            if flow.review_days == 0 {
-                flow.review_days = 7
-            }
-            let Ok(next) = today.checked_add(i64::from(flow.review_days).days()) else {
-                return self.say("Review date is out of range.");
-            };
-            flow.last_review = Some(today.to_string());
-            flow.review = Some(next.to_string());
-            actions.push(TaskAction::Edit(Box::new(item.clone()), TaskEdit::default(), flow));
+        match review::mark_reviewed(&self.model(), ids, jiff::Zoned::now().date()) {
+            Ok(actions) => self.submit(actions, false),
+            Err(e) => self.say(&e.to_string()),
         }
-        self.submit(actions, false);
     }
 }

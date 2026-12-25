@@ -1,47 +1,53 @@
 //! Opt-in deadline tracking. Keep event identity private and change only the
 //! deadline the user originally linked. A concurrent task edit wins.
-use super::*;
-use thurn_app::{
-    config::Config,
-    tasks::availability::{boundary, by_event},
+use super::{
+    Model, TaskAction, TaskEdit,
+    availability::{boundary, by_event},
+    cal, dates,
 };
-use thurn_store::store::Store;
+use crate::{App, config::Config, jobs, runtime, store::Store};
+use anyhow::Result;
 
-pub(super) fn check(g: &Gui) {
-    if g.tasks.checking.replace(true) {
-        g.tasks.check_again.set(true);
-        return;
+impl App {
+    pub fn checking_linked_deadlines(&self) -> bool {
+        self.checking_deadlines.get()
     }
-    let (paths, cfg, weak) = (g.paths.clone(), g.cfg(), g.weak());
-    thurn_app::runtime::spawn(async move {
-        let result = thurn_app::jobs::work("task-meetings", move || update(&paths, &cfg)).await;
-        let Some(g) = weak.upgrade() else { return };
-        g.tasks.checking.set(false);
-        let again = g.tasks.check_again.take();
-        match result {
-            Ok(Ok(Some(receipt))) => {
-                for (account, _) in receipt.operations {
-                    g.calendar_sync.request_for(account);
+
+    /// Coalesce overlapping notifications without losing an edit during a check.
+    pub fn check_linked_deadlines(&self) {
+        if self.checking_deadlines.replace(true) {
+            self.deadlines_again.set(true);
+            return;
+        }
+        let (paths, cfg, weak) = (self.paths.clone(), self.cfg(), self.weak.clone());
+        runtime::spawn(async move {
+            let result = jobs::work("task-meetings", move || update(&paths, &cfg)).await;
+            let Some(app) = weak.upgrade() else { return };
+            app.checking_deadlines.set(false);
+            let again = app.deadlines_again.take();
+            match result {
+                Ok(Ok(Some(receipt))) => {
+                    for (account, _) in receipt.operations {
+                        app.calendar_sync.request_for(account);
+                    }
+                    app.refresh_reminders();
+                    app.ui(|ui| ui.linked_deadlines_changed());
                 }
-                g.tasks_changed();
-                g.refresh_reminders();
-                #[cfg(not(feature = "calendar"))]
-                refresh(&g);
-                return;
+                Ok(Ok(None)) => {}
+                _ => app.set_status(
+                    "Could not update linked deadlines. Refresh Tasks to retry.",
+                    true,
+                ),
             }
-            Ok(Ok(None)) => {}
-            _ => g.status(
-                "Could not update linked deadlines. Refresh Tasks to retry.",
-                true,
-            ),
-        }
-        if again {
-            check(&g);
-        }
-    });
+            if again && !app.checking_linked_deadlines() {
+                app.check_linked_deadlines();
+            }
+        });
+    }
 }
 
-fn update(paths: &thurn_base::Paths, cfg: &Config) -> Result<Option<cal::TaskReceipt>> {
+/// Apply local calendar changes, even in a client without a Tasks window.
+pub fn update(paths: &thurn_base::Paths, cfg: &Config) -> Result<Option<cal::TaskReceipt>> {
     let store = Store::open_reader(paths)?;
     if !store.has_linked_deadlines()? {
         return Ok(None);

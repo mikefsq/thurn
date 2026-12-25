@@ -214,6 +214,7 @@ impl Frame {
             parent.modals.borrow_mut().retain(|m| m.upgrade().is_some_and(|m| m.open.get()));
             (parent.block)(!parent.modals.borrow().is_empty());
             parent.present();
+            parent.window(crate::system::repaint);
         }
         let owned = {
             let mut all = gui.frames.all.borrow_mut();
@@ -443,7 +444,7 @@ impl Gui {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mail", feature = "settings", feature = "calendar", feature = "tasks"))]
 mod tests {
     use super::*;
 

@@ -7,6 +7,7 @@ pub mod filters;
 pub mod graph_inbox;
 pub mod graph_mail;
 pub mod jmap;
+pub mod rich_doc;
 pub mod rules;
 pub mod send;
 pub mod sharing;

@@ -3,14 +3,52 @@ use crate::compose::Compose;
 mod selection;
 use selection::{Picker, share_controls, upload_button};
 use std::cell::RefCell;
-use thurn_app::stored_files::{Op, change, change_all, count_text, matches_filter, state_name};
-use thurn_mail::send::block_on;
+use thurn_app::stored_files::{Op, renewal_prompt, change_all, count_text, matches_filter, state_name};
 
-#[derive(Clone)]
-pub(super) enum Source {
-    Mail(Link),
-    Bucket(String, Object),
+pub(super) use thurn_app::stored_files::Source;
+
+async fn ask_days(parent: &gtk::Window, obj: &Object) -> Option<u32> {
+    let (message, detail) = renewal_prompt(obj);
+    let dialog = gtk::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(message)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    dialog.set_child(Some(&content));
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.append(
+        &gtk::Label::builder().wrap(true).max_width_chars(50).label(detail).build(),
+    );
+    let n = gtk::SpinButton::with_range(1., 7., 1.);
+    n.set_value(7.);
+    content.append(&n);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    bar.set_halign(gtk::Align::End);
+    content.append(&bar);
+    let (tx, rx) = async_channel::bounded(1);
+    for (label, yes) in [("Cancel", false), ("Create & Copy Link", true)] {
+        let button = gtk::Button::with_label(label);
+        let tx = tx.clone();
+        button.connect_clicked(move |_| {
+            let _ = tx.try_send(yes);
+        });
+        bar.append(&button);
+    }
+    dialog.connect_close_request(move |_| {
+        let _ = tx.try_send(false);
+        glib::Propagation::Proceed
+    });
+    dialog.present();
+    let action = rx.recv().await;
+    let days = n.value_as_int() as u32;
+    dialog.close();
+    matches!(action, Ok(true)).then_some(days)
 }
+
 #[derive(Clone)]
 struct Panel {
     gui: std::rc::Weak<Gui>,
@@ -31,154 +69,24 @@ impl Panel {
         let (Some(g), Some(parent)) = (self.gui.upgrade(), self.parent.upgrade()) else {
             return Ok(());
         };
-        if op == Op::Hash {
-            let hash = match src {
-                Source::Bucket(_, o) => o.sha256,
-                Source::Mail(l) => l.sha256,
-            };
-            parent.clipboard().set_text(&hash);
-            self.say("SHA-256 copied.", false);
-            return Ok(());
-        }
-        self.say("Checking storage…", false);
-        let paths = g.paths.clone();
-        let (id, obj, status) = match src {
-            Source::Bucket(id, o) => (id, o.clone(), o.status()),
-            Source::Mail(l) => {
-                work(move || {
-                    block_on(async move {
-                        let (_, obj) = l.resolve(&paths).await?;
-                        let status = l.status(&obj);
-                        Ok((l.storage().unwrap().to_owned(), obj, status))
-                    })
-                })
-                .await?
-            }
-        };
-        self.say(&status, false);
-        let mut days = None;
-        match op {
-            Op::Check => return Ok(()),
-            Op::Download => {
+        let outcome = src.run(
+            &g, op, |message, error| self.say(message, error),
+            async |name| {
                 let dialog = gtk::FileDialog::builder()
                     .title("Save & Verify")
-                    .initial_name(&obj.name)
+                    .initial_name(name)
                     .modal(true)
                     .build();
                 let Ok(file) = dialog.save_future(Some(&parent)).await else {
-                    return Ok(());
+                    return Ok(None);
                 };
-                let dest = file
-                    .path()
-                    .ok_or_else(|| anyhow::anyhow!("Choose a local file"))?;
-                let (paths, cfg) = (g.paths.clone(), g.cfg());
-                self.say("Downloading and checking SHA-256…", false);
-                let warning = work(move || {
-                    block_on(async move {
-                        Storage::connect(&paths, &id)?
-                            .save(&obj, &paths, &cfg, &dest)
-                            .await
-                    })
-                })
-                .await?;
-                self.say(
-                    warning.unwrap_or("Saved. SHA-256 matches."),
-                    warning.is_some(),
-                );
-                return Ok(());
-            }
-            Op::Renew => {
-                let message = match obj.state() {
-                    State::Revoked => "Share this revoked file again?",
-                    State::Active => "Replace the current link?",
-                    _ => "Create a share link?",
-                };
-                let dialog = gtk::Window::builder()
-                    .transient_for(&parent)
-                    .modal(true)
-                    .title(message)
-                    .build();
-                let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-                dialog.set_child(Some(&content));
-                content.set_margin_start(16);
-                content.set_margin_end(16);
-                content.set_margin_top(12);
-                content.set_margin_bottom(12);
-                let warning = if obj.state() == State::Active {
-                    "The old link will stop working in every email.\n"
-                } else {
-                    ""
-                };
-                content.append(
-                    &gtk::Label::builder()
-                        .wrap(true)
-                        .max_width_chars(50)
-                        .label(format!(
-                            "{}\n{}\n{warning}How many days should the link last?",
-                            obj.name,
-                            obj.status()
-                        ))
-                        .build(),
-                );
-                let n = gtk::SpinButton::with_range(1., 7., 1.);
-                n.set_value(7.);
-                content.append(&n);
-                let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                bar.set_halign(gtk::Align::End);
-                content.append(&bar);
-                let (tx, rx) = async_channel::bounded(1);
-                for (label, yes) in [("Cancel", false), ("Create & Copy Link", true)] {
-                    let button = gtk::Button::with_label(label);
-                    let tx = tx.clone();
-                    button.connect_clicked(move |_| {
-                        let _ = tx.try_send(yes);
-                    });
-                    bar.append(&button);
-                }
-                dialog.connect_close_request(move |_| {
-                    let _ = tx.try_send(false);
-                    glib::Propagation::Proceed
-                });
-                dialog.present();
-                let action = rx.recv().await;
-                days = Some(n.value_as_int() as u32);
-                dialog.close();
-                if !matches!(action, Ok(true)) {
-                    return Ok(());
-                }
-            }
-            Op::Revoke | Op::Delete if !confirm(&parent, op, &obj.name).await => return Ok(()),
-            _ => {}
-        }
-        self.say("Contacting storage…", false);
-        let paths = g.paths.clone();
-        let value = work(move || {
-            change(&paths, &id, &obj, op, days.unwrap_or_default())
-        })
-        .await?;
-        if let Some(url) = value {
-            parent.clipboard().set_text(&url);
-            self.say(
-                if op == Op::Renew {
-                    "New link copied."
-                } else {
-                    "Current link copied."
-                },
-                false,
-            );
-        } else {
-            self.say(
-                if op == Op::Delete {
-                    "Stored file deleted."
-                } else {
-                    "Revoked. File retained."
-                },
-                false,
-            );
-        }
-        if op != Op::Copy {
-            self.reload();
-        }
+                file.path().map(Some).ok_or_else(|| anyhow::anyhow!("Choose a local file"))
+            },
+            async |obj| ask_days(&parent, obj).await,
+            async |op, name| confirm(&parent, op, name).await,
+        ).await?;
+        if let Some(text) = outcome.clipboard { parent.clipboard().set_text(&text); }
+        if outcome.reload { self.reload(); }
         Ok(())
     }
     fn menu(&self, src: Source, readonly: bool) -> gtk::MenuButton {
@@ -664,7 +572,7 @@ fn open(gui: &Rc<Gui>, parent: &gtk::Window, id: &str, picker: Option<Picker>) {
         glib::spawn_future_local(async move {
             let key = id.clone();
             let result = work(move || {
-                block_on(async move { Storage::connect(&paths, &key)?.inventory().await })
+                thurn_app::stored_files::inventory(&paths, &key)
             })
             .await;
             button.set_sensitive(true);

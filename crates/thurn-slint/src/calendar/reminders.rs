@@ -1,10 +1,8 @@
 //! Reminder alerts: watch for calendar changes, open the event of an alert.
 use super::{feed, window};
 use crate::Gui;
-use jiff::SignedDuration;
 use std::rc::Rc;
 use thurn_app::runtime;
-use thurn_pim::calendar as cal;
 
 pub fn start(g: &Rc<Gui>) {
     match thurn_mail::sync::watch_calendar(&g.paths) {
@@ -36,20 +34,14 @@ fn refresh(g: &Gui) {
     g.refresh_reminders();
 }
 
-pub fn open_notification(g: &Gui, id: i64) {
-    let Some(((calendar, url, uid, instance, _, task), start)) = g.reminders.target(id) else {
-        window::show(g);
-        return window::status(g, "This reminder has expired.");
-    };
-    if let Some(task) = task { return g.reveal_task(&task); }
+pub fn expired_alert(g: &Gui) {
     window::show(g);
-    let event = feed::calendar(g, calendar).and_then(|c| {
-        let objects = cal::lookup(&g.store, &[c], cal::Lookup::Url(&url)).ok()?;
-        let from = g.calendar.tz.get().display(start);
-        let to = from.checked_add(SignedDuration::from_secs(1))?;
-        cal::occurrences(&objects, from, to).into_iter()
-            .find(|o| o.uid == uid && o.start.instant == start && o.instance.unwrap_or(start.as_second()) == instance)
-    });
+    window::status(g, "This reminder has expired.");
+}
+
+pub fn open_event_alert(g: &Gui, id: i64) {
+    window::show(g);
+    let event = g.reminders.event(&g.store, id, g.calendar.tz.get(), |key| feed::calendar(g, key));
     match event {
         Some(event) => {
             g.calendar.object_range.set(None);

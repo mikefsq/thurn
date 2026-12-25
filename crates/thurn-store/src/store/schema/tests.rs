@@ -67,7 +67,7 @@ fn schema_revision_tracks_migrations() {
     let migration = source.split_once("fn update_schema(").unwrap().1;
     let hash = sha_hex([SCHEMA, migration, browse::THREAD_SCHEMA, outbox::SCHEMA, event_index::SCHEMA,
         marks::SCHEMA, sent_actions::SCHEMA, contact_index::SCHEMA, include_str!("../sync_work.sql")].join("\n").replace("\r\n", "\n").as_bytes());
-    assert_eq!((SCHEMA_REVISION, hash.as_str()), (11, "8718c2eb9e72743e3cff5bc8d7c7fbf4afba2c244509dc664517de10efaa7594"), "bump SCHEMA_REVISION and record the schema hash");
+    assert_eq!((SCHEMA_REVISION, hash.as_str()), (13, "5ca0cb44ef7a6705de0616b457dd615f2d61209b073edb54ff45b676cbc6999b"), "bump SCHEMA_REVISION and record the schema hash");
 }
 
 #[test]
@@ -124,4 +124,27 @@ fn reopening_keeps_added_columns() {
     assert_eq!(s.count_from_domain("example.com", i64::MAX).unwrap(), 0);
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn private_sync_revision_counters_follow_committed_changes_only()->Result<()>{
+    let (db,_dir)=temp_store("sync-clocks");
+    let clocks=db.private_revisions()?;
+    assert!(db.transaction::<()>(|s| {s.set_vip("v@example.org",true)?; anyhow::bail!("rollback")}).is_err());
+    db.set_state("","private.sync.v1.mock",Some("bookkeeping"))?;
+    assert_eq!(db.private_revisions()?,clocks);
+    db.set_vip("v@example.org",true)?;
+    db.set_state("","tasks.definitions.v1",Some("{}"))?;
+    let changed=db.private_revisions()?;
+    assert_eq!(changed["annotations"],1);
+    assert_eq!(changed["tasks"],1);
+    db.set_state("","tasks.definitions.v1",Some("{}"))?;
+    assert_eq!(db.private_revisions()?,changed);
+    db.db.execute_batch("INSERT INTO calendars(account,url,name) VALUES('provider','test','Calendar')")?;
+    let before=db.private_revisions()?;
+    db.db.execute_batch("UPDATE calendars SET token='new',ctag='new',name='Calendar'")?;
+    assert_eq!(db.private_revisions()?,before);
+    db.db.execute_batch("UPDATE calendars SET visible=0")?;
+    assert_eq!(db.private_revisions()?["collections"],before["collections"]+1);
+    Ok(())
 }

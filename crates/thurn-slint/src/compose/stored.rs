@@ -1,11 +1,11 @@
 //! Share File: upload privately, manage links and include checked files.
 use super::window::Compose;
 use crate::{Gui, shared_files::{Panel, Source, work}, ui::compose as area, windows::Frame};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, path::PathBuf, rc::{Rc, Weak}, time::Duration};
-use thurn_app::{jobs, runtime, sidebar::size_text, stored_files::{count_text, matches_filter, state_name}};
-use thurn_mail::{send::block_on, sharing::{Accounts, Object, Settings, State, Storage, Upload}};
+use thurn_app::{outgoing::attachments::{self, Session}, runtime, sidebar::size_text, stored_files::{count_text, matches_filter, state_name}};
+use thurn_mail::sharing::{Object, Settings, State, Upload};
 
 struct Picker {
     ui: area::StoredPicker,
@@ -86,13 +86,9 @@ impl Picker {
         self.frame.upgrade().is_some_and(|f| f.is_open())
     }
 
-    async fn storage(&self, g: &Gui) -> Result<Storage> {
+    async fn storage(&self, g: &Gui) -> Result<Session> {
         let (paths, account, id, target) = (g.paths.clone(), self.account.clone(), self.storage.clone(), self.target.clone());
-        work(move || {
-            let s = Accounts::load(&paths)?.sending(&account, Some(&id))?.context("Sharing disabled for this sender")?;
-            ensure!(s.target() == target, "Storage location changed. Reopen Share File.");
-            s.open(&paths)
-        }).await
+        work(move || Session::open(paths, &account, &id, &target)).await
     }
 
     fn load(self: &Rc<Self>, g: &Rc<Gui>, local: Vec<PathBuf>) {
@@ -132,11 +128,7 @@ impl Picker {
             timer.start(slint::TimerMode::Repeated, Duration::from_millis(80), move || {
                 ui.set_progress(progress.progress());
             });
-            let (paths, file, task) = (g.paths.clone(), path.clone(), upload.clone());
-            let (store, result) = jobs::work("share-upload", move || {
-                let result = block_on(storage.upload_private_with_progress(&paths, &file, &task));
-                (storage, result)
-            }).await.map_err(anyhow::Error::msg)?;
+            let (store, result) = storage.upload(path.clone(), upload.clone()).await?;
             storage = store;
             timer.stop();
             if upload.cancelled() {
@@ -147,7 +139,7 @@ impl Picker {
                 return Ok(());
             }
             match result {
-                Ok((obj, _)) => {
+                Ok(obj) => {
                     self.originals.borrow_mut().push((obj.clone(), path));
                     if !added.iter().any(|o| o.same_file(&obj)) { added.push(obj); }
                     self.ui.set_progress(1.);
@@ -158,7 +150,7 @@ impl Picker {
         }
         self.ui.set_uploading(false);
         if !self.open() { return Ok(()); }
-        let files = work(move || block_on(storage.inventory())).await?;
+        let files = work(move || storage.inventory()).await?;
         let mut old = self.files.take();
         old.retain(|(_, on)| *on);
         self.files.replace(files.into_iter().map(|o| {
@@ -217,10 +209,9 @@ impl Picker {
     async fn include(&self, g: &Rc<Gui>) -> Result<()> {
         let chosen: Vec<_> = self.files.borrow().iter().enumerate()
             .filter(|(_, (_, on))| *on).map(|(i, (o, _))| (i, o.clone())).collect();
-        ensure!(!chosen.is_empty(), "Select a file first.");
-        ensure!(chosen.len() <= 32, "Choose up to 32 files.");
+        let revoked = attachments::confirm_reissue(chosen.iter().map(|(_, obj)| obj))?;
         let Some(frame) = self.frame.upgrade() else { return Ok(()) };
-        if chosen.iter().any(|(_, o)| o.state() == State::Revoked) && g.choose(Some(&frame), "Share revoked files again?",
+        if revoked && g.choose(Some(&frame), "Share revoked files again?",
             "New links will be created. Previously revoked URLs will stay invalid.", &["Cancel", "Include Files"], None).await != 1 { return Ok(()); }
         let storage = std::sync::Arc::new(self.storage(g).await?);
         let mut files = vec![];
@@ -229,8 +220,8 @@ impl Picker {
             let verb = if obj.state() == State::Active { "Checking link" } else { "Creating link" };
             self.say(&format!("{verb} for {}…", obj.name), false);
             let original = self.originals.borrow().iter().find(|(o, _)| o.same_file(&obj)).map(|(_, p)| p.clone());
-            let (paths, store) = (g.paths.clone(), storage.clone());
-            let (active, pending) = work(move || block_on(store.include(&paths, &obj, original))).await?;
+            let store = storage.clone();
+            let (active, pending) = work(move || store.include(&obj, original)).await?;
             self.files.borrow_mut()[i].0 = active;
             files.push(pending);
             self.show();
@@ -241,7 +232,7 @@ impl Picker {
             if let Err(e) = composer.include_stored(&self.account, files, self.replace) { composer.say(&e.to_string(), true); }
             // On macOS the first frame after the modal closes can precede the
             // new attachment row and body. Schedule a frame with both in place.
-            composer.ui.window().request_redraw();
+            crate::system::repaint(composer.ui.window());
         }
         Ok(())
     }

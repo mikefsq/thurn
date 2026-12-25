@@ -2302,46 +2302,17 @@ impl Settings {
         if self.dirty() { return self.leave(|s| s.test()); }
         if self.data.borrow().storage.is_some() { return self.storage_action(true); }
         let (Some(name), Some(cfg), Some(g)) = (self.account.borrow().clone(), self.on_disk_config(), self.gui.upgrade()) else { return };
-        if cfg.dav.iter().any(|d| d.name == name) {
-            let Ok(acct) = cfg.pim_account(&name) else { return };
-            self.say("testing… (saved settings)", false);
-            let paths = g.paths.clone();
-            let w = Rc::downgrade(self);
-            crate::jobs::run("test-dav", move || {
-                let r = thurn_mail::send::block_on(async {
-                    let (dav, kind) = match (&acct.dav, &acct.cal) {
-                        (Some(d), _) => (d.clone(), thurn_net::dav::Kind::Contacts),
-                        (_, Some(d)) => (d.clone(), thurn_net::dav::Kind::Calendars),
-                        _ => anyhow::bail!("nothing to test"),
-                    };
-                    let c = thurn_pim::addressbook::client_for(&acct, &paths, &dav, kind).await?;
-                    let cols = c.collections(kind).await?;
-                    Ok(format!("OK: {}", cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")))
-                });
-                r.map_err(|e| format!("{e:#}"))
-            }, move |result| {
-                if let Some(s) = w.upgrade() {
-                    match result { Ok(m) => s.say(&m, false), Err(e) => s.say(&e, true) }
-                }
-            });
-            return;
-        }
-        let Some(acct) = cfg.accounts.iter().find(|a| a.name == name).cloned() else {
+        let Ok(check) = accounts::ConnectionTest::saved(&cfg, &name) else {
             return self.say("choose an account to test", false);
         };
         self.say("testing… (saved settings)", false);
         let paths = g.paths.clone();
         let w = Rc::downgrade(self);
-        crate::jobs::run("test-mail", move || {
-            let r = thurn_mail::send::block_on(accounts::test(&acct, &paths));
-            Ok(r.into_iter().map(|(what, r)| (what, r.map_err(|e| format!("{e:#}")))).collect::<Vec<_>>())
-        }, move |result| {
+        crate::jobs::run("test", move || Ok(check.run(&paths)), move |result| {
             let Some(s) = w.upgrade() else { return };
-            let results = match result { Ok(list) => list, Err(e) => return s.say(&e, true) };
-            let ok = results.iter().all(|(_, r)| r.is_ok());
-            let text: Vec<String> =
-                results.iter().map(|(what, r)| format!("{what}: {}", r.as_ref().map(|_| "OK".to_string()).unwrap_or_else(|e| e.clone()))).collect();
-            s.say(&text.join("   ·   "), !ok);
+            if s.account.borrow().as_deref() != Some(&name) { return; }
+            let (text, failed) = result.unwrap_or_else(|e| (e, true));
+            s.say(&text, failed);
         });
     }
 
@@ -2971,127 +2942,61 @@ impl Settings {
             let Some(s) = w.upgrade() else { return };
             feedback.clear();
             crate::dialogs::show_status(&msg, "", false);
-            let apple_only = chosen() == Some(accounts::Preset::ICloud) && !use_mail.is_active();
-            let login = apple_user.text();
-            let addr = if apple_only && !login.trim().is_empty() { login.trim().to_owned() } else { email.text().trim().to_owned() };
-            if selected() == SetupType::Imap && imap.text().trim().is_empty() {
-                return feedback.show(&imap, "Enter the IMAP server.");
-            }
-            if !accounts::valid_mailbox(&addr) {
-                if apple_only { return feedback.show(&apple_user, "Enter your Apple Account email address."); }
-                return feedback.show(&email, "Enter one email address, such as me@example.com.");
-            }
-            if selected() == SetupType::Jmap && jmap_url.text().trim().is_empty() {
-                return feedback.show(&jmap_url, "Enter the JMAP base URL.");
-            }
-            if selected() == SetupType::Jmap && outgoing.selected() != 0 && smtp.text().trim().is_empty() {
-                return feedback.show(&smtp, "Enter the SMTP server or choose JMAP submission.");
-            }
-            if password.text().is_empty() && password.get_visible() && chosen().is_none() {
-                return feedback.show(&password, if selected() == SetupType::Jmap && generic_auth.selected() == 1 {
-                    "Enter your API token."
-                } else { "Enter your password." });
-            }
-            if password.text().is_empty() && password.get_visible() && chosen().is_some() {
-                return feedback.show(&password, match chosen() {
-                    Some(accounts::Preset::Google) => "Enter your Google app password.",
-                    Some(accounts::Preset::ICloud) => "Enter your Apple app-specific password.",
-                    _ => "Enter your Fastmail credential.",
-                });
-            }
-            let mut spec = accounts::Spec {
-                name: if display.text().trim().is_empty() { addr.clone() } else { display.text().trim().to_owned() },
-                email: addr.clone(),
-                enable_clamd: clam.is_active() && use_mail.is_active(),
-                mail_disabled: !use_mail.is_active(),
-                tasks_enabled: Some(use_tasks.get_visible() && use_tasks.is_active()),
-                display_name: Some(name.text().trim().to_string()).filter(|n| !apple_only && !n.is_empty()),
-                imap_host: imap.text().trim().to_string(),
-                smtp_host: smtp.text().trim().to_string(),
-                password: Some(password.text().to_string()).filter(|p| !p.is_empty()),
-                ..Default::default()
+            use accounts::{AccountKind, AccountInput, Preset};
+            use thurn_app::config::Provider;
+            let kind = match selected() {
+                SetupType::Imap => AccountKind::Imap,
+                SetupType::Jmap => AccountKind::Jmap,
+                SetupType::MailPreset(p) => AccountKind::Preset(p),
+                _ => return,
             };
-            let preset = chosen();
-            let result = (|| -> anyhow::Result<()> {
-                let fast = preset == Some(accounts::Preset::Fastmail);
-                let generic_jmap = selected() == SetupType::Jmap;
-                spec.jmap_calendars = (fast || generic_jmap) && native_cal.is_active();
-                if preset.is_none() {
-                    spec.carddav_url = Some(carddav.text().trim().to_owned()).filter(|s| !s.is_empty());
-                    spec.caldav_url = Some(caldav.text().trim().to_owned()).filter(|s| !s.is_empty());
-                }
-                if preset.is_some() {
-                    spec.imap_host.clear();
-                    spec.smtp_host.clear();
-                }
-                if generic_jmap || fast && transport.selected() == 0 {
-                    spec.jmap_url = Some(if fast { "https://api.fastmail.com".into() } else { jmap_url.text().trim().to_string() });
-                    spec.imap_host.clear();
-                    spec.api_token = if fast { fast_auth.selected() == 1 } else { generic_auth.selected() == 1 };
-                    if outgoing.selected() == 0 {
-                        spec.smtp_host.clear();
-                    } else if fast {
-                        spec.smtp_host = "smtp.fastmail.com".into();
-                    }
-                }
-                if fast && fast_auth.selected() == 0 { spec.password = None; }
-                if preset == Some(accounts::Preset::Microsoft) {
-                    spec.preset_services = Some(accounts::PresetServices { contacts: ms_contacts.is_active(), calendars: ms_calendars.is_active() });
-                    spec.graph_send = ms_send.selected() == 0;
-                    spec.graph_receive = ms_receive.selected() == 0;
-                    spec.password = None;
-                }
-                if preset == Some(accounts::Preset::Google) && google_mode.selected() == 0 {
-                    spec.preset_services = Some(accounts::PresetServices { contacts: use_contacts.is_active(), calendars: use_calendars.is_active() });
-                    spec.password = None;
-                }
-                if preset == Some(accounts::Preset::ICloud) {
-                    spec.preset_services = Some(accounts::PresetServices { contacts: apple_contacts.is_active(), calendars: apple_calendars.is_active() });
-                    if !apple_only && (apple_contacts.is_active() || apple_calendars.is_active() || use_tasks.is_active()) && !login.trim().is_empty() {
-                        spec.dav_user = Some(login.trim().to_owned());
-                    }
-                }
-                if gtk::prelude::WidgetExt::is_visible(&sources) && spec.preset_services.is_none_or(|s| s.calendars) {
-                    spec.calendar_mail_accounts = source_checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect();
-                }
-                let own_id = match preset {
-                    Some(accounts::Preset::Microsoft) => {
-                        let [id, tenant] = registration.setup_values(&feedback)?;
-                        spec.microsoft_tenant = tenant;
-                        id
-                    }
-                    Some(accounts::Preset::Google) if google_mode.selected() == 0 => {
-                        let [id, secret] = google_registration.setup_values(&feedback)?;
-                        spec.client_secret = secret;
-                        id
-                    }
-                    Some(accounts::Preset::Fastmail) if fast_auth.selected() == 0 => {
-                        let [id, _] = fast_registration.setup_values(&feedback)?;
-                        id
-                    }
-                    _ => None,
+            let (contacts, calendars) = match chosen() {
+                Some(Preset::Microsoft) => (&ms_contacts, &ms_calendars),
+                Some(Preset::Google) => (&use_contacts, &use_calendars),
+                Some(Preset::ICloud) => (&apple_contacts, &apple_calendars),
+                _ => (&enable_contacts, &enable_calendars),
+            };
+            let input = AccountInput {
+                kind, email: email.text().into(), label: display.text().into(), name: name.text().into(),
+                apple: apple_user.text().into(), password: password.text().into(),
+                mail: use_mail.is_active(), tasks: use_tasks.is_active(), scan: clam.is_active(),
+                imap: imap.text().into(), smtp: smtp.text().into(), jmap_url: jmap_url.text().into(),
+                carddav: carddav.text().into(), caldav: caldav.text().into(),
+                fast_jmap: transport.selected() == 0, fast_oauth: fast_auth.selected() == 0,
+                google_oauth: google_mode.selected() == 0, api_token: generic_auth.selected() == 1,
+                smtp_submission: outgoing.selected() != 0, graph_send: ms_send.selected() == 0,
+                graph_receive: ms_receive.selected() == 0, contacts: contacts.is_active(), calendars: calendars.is_active(),
+                native_contacts: native_contacts.is_active(), native_calendars: native_cal.is_active(),
+                sources: source_checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect(),
+            };
+            let spec = match input.build(|provider| {
+                let r = match provider {
+                    Provider::Microsoft => &registration,
+                    Provider::Google => &google_registration,
+                    Provider::Fastmail => &fast_registration,
                 };
-                if let Some(p) = preset {
-                    spec.apply_preset(p, own_id)?;
-                    if fast {
-                        spec.set_fastmail_services(native_contacts.is_active(), enable_contacts.is_active(), enable_calendars.is_active())?;
+                r.setup_values(&feedback).map_err(|e| (None, e.to_string()))
+            }) {
+                Ok(spec) => spec,
+                Err((field, detail)) => {
+                    match field.as_deref() {
+                        Some("email") => feedback.show(&email, &detail),
+                        Some("apple") => feedback.show(&apple_user, &detail),
+                        Some("password") => feedback.show(&password, &detail),
+                        Some("imap") => feedback.show(&imap, &detail),
+                        Some("smtp") => feedback.show(&smtp, &detail),
+                        Some("jmap_url") => feedback.show(&jmap_url, &detail),
+                        _ if !feedback.visible() => crate::dialogs::show_status(&msg, &detail, true),
+                        _ => {}
                     }
-                } else if generic_jmap {
-                    if !enable_contacts.is_active() { spec.carddav_url = None; }
-                    if !enable_calendars.is_active() { spec.caldav_url = None; }
-                    spec.set_jmap_services(native_contacts.is_active(), enable_contacts.is_active(), enable_calendars.is_active())?;
-
+                    return;
                 }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                if !feedback.visible() { crate::dialogs::show_status(&msg, &format!("{e:#}"), true); }
-                return;
-            }
+            };
+            let addr = &spec.email;
             let Some(gui) = s.gui.upgrade() else { return };
             let (paths, dialog, msg, button) = (gui.paths.clone(), d2.clone(), msg.clone(), button.clone());
             let oauth = spec.oauth.is_some();
-            let check_calendar = spec.jmap_calendars && !spec.calendars_disabled;
+            let check = spec.needs_check();
             let stop = stop.clone();
             // Keep the setup choices intact if the server lacks calendar support.
             let Some(form) = form.upgrade() else { return };
@@ -3099,7 +3004,7 @@ impl Settings {
             let cancellation = thurn_app::oauth::Cancellation::default();
             pending.replace(Some(cancellation.clone()));
             let current = pending.clone();
-            if oauth || check_calendar {
+            if check {
                 stop.set_label(if oauth { "Cancel Sign-In" } else { "Stop Check" });
                 stop.set_visible(true);
                 stop.grab_focus();
@@ -3109,30 +3014,15 @@ impl Settings {
             }
             glib::spawn_future_local(async move {
                 let result = async {
-                    if !dialog.is_visible() || cancellation.is_cancelled() { return Ok(()); }
-                    let token = if oauth || check_calendar {
-                        let (paths, spec) = (paths.clone(), spec.clone());
-                        let cancel = cancellation.clone();
-                        let result = gio::spawn_blocking(move || accounts::check_new_account(&paths, &spec, cancel)).await;
-                        if cancellation.is_cancelled() { return Ok(()); }
-                        result.map_err(|_| anyhow::anyhow!("Account setup interrupted"))??
-                    } else { None };
-                    if !dialog.is_visible() { return Ok(()); }
-                    let cfg = accounts::add(&paths.config_file, &spec)?;
-                    let a = cfg.accounts.last().expect("new mail account");
-                    if matches!(a.auth, thurn_app::config::Auth::Oauth2 { .. }) { s.window.present(); }
+                    let Some(added) = accounts::setup::provision(&paths, spec, &cancellation, || dialog.is_visible()).await? else { return Ok(()) };
+                    if added.oauth { s.window.present(); }
                     dialog.close();
-                    s.fill_list(Some(&a.name));
-                    if let Some(token) = token {
-                        let stored = token.store(a, &paths);
-                        s.account_saved(s.on_disk_config().unwrap_or_else(|| cfg.clone()));
-                        match stored {
-                            Ok(Some(warning)) => { s.fill_list(Some(&a.name)); s.permission_warning(warning); }
-                            Err(e) => s.say(&format!("Account added. Sign in again to save credentials: {e:#}"), true),
-                            _ => {}
-                        }
-                    } else {
-                        s.account_saved(cfg);
+                    s.fill_list(Some(&added.name));
+                    s.account_saved(added.config);
+                    match added.credentials {
+                        Ok(Some(warning)) => { s.fill_list(Some(&added.name)); s.permission_warning(warning); }
+                        Err(e) => s.say(&format!("Account added. Sign in again to save credentials: {e:#}"), true),
+                        _ => {}
                     }
                     Ok::<_, anyhow::Error>(())
                 }.await;
@@ -3142,11 +3032,7 @@ impl Settings {
                     stop.set_visible(false);
                     form.set_sensitive(true);
                     if oauth { button.set_label("Retry Sign-In"); }
-                    let detail = format!("{e:#}");
-                    let reason = if oauth && detail.contains("access_denied") && !detail.contains("AADSTS") {
-                        "Access was declined. Retry sign-in to grant access or choose a different account."
-                    } else { &detail };
-                    crate::dialogs::show_status(&msg, reason, true);
+                    crate::dialogs::show_status(&msg, &accounts::setup::failure(oauth, &e), true);
                     button.grab_focus();
                 }
             });

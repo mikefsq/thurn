@@ -55,6 +55,10 @@ pub struct Bucket {
     pub lose_ack: bool,
     pub fail_copy: bool,
     pub uploads: usize,
+    pub listings: usize,
+    pub conditional: usize,
+    pub hints: usize,
+    pub deletes: usize,
     pub copies: usize,
     pub tamper: bool,
 }
@@ -71,6 +75,7 @@ impl Bucket {
             assert!(headers.contains("authorization: AWS4-HMAC-SHA256 Credential=EXAMPLE/"));
         }
         if method == "GET" && path == "/bucket" {
+            self.listings+=1;
             let pairs = url
                 .query_pairs()
                 .collect::<std::collections::BTreeMap<_, _>>();
@@ -90,6 +95,28 @@ impl Bucket {
             }
             xml += "</ListBucketResult>";
             return ("200 OK", String::new(), xml.into_bytes());
+        }
+        if method=="HEAD" && path.ends_with("/manifests/pulse") && let Some((_,body))=self.data.get(&path) {
+            let etag=format!("\"{}\"",sha_hex(body));
+            if header("if-none-match: ")==Some(&etag){
+                self.conditional+=1;
+                return ("304 Not Modified",String::new(),vec![]);
+            }
+            return ("200 OK",format!("ETag: {etag}\r\n"),vec![]);
+        }
+        if method=="PUT" && (path.contains("/sync/v1/manifests/")||path.contains("/thurn/application/backups/")||path.ends_with(".backup")) {
+            self.hints+=1;
+            self.data.insert(path,(String::new(),bytes));
+            return ok;
+        }
+        if method == "PUT" && path.contains("/thurn/application/sync/v1/") {
+            assert!(!headers.contains("x-amz-meta-thurn-"));
+            assert!(path.ends_with(&sha_hex(&bytes)));
+            if std::mem::take(&mut self.fail_upload) { return ("403 Forbidden", String::new(), vec![]); }
+            self.uploads += 1;
+            self.data.insert(path, (String::new(), bytes));
+            if std::mem::take(&mut self.lose_ack) { return ("", String::new(), vec![]); }
+            return ok;
         }
         if method == "PUT" {
             use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -125,6 +152,7 @@ impl Bucket {
             return ok;
         }
         if method == "DELETE" {
+            self.deletes+=1;
             self.data.remove(&path);
             return ("204 No Content", String::new(), vec![]);
         }
@@ -162,7 +190,8 @@ pub async fn mock(
         if status.is_empty() {
             continue;
         }
-        r.get_mut().write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"tag\"\r\n{meta}Content-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
+        let etag=if meta.contains("ETag:") {""} else {"ETag: \"tag\"\r\n"};
+        r.get_mut().write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{etag}{meta}Content-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
         if !headers.starts_with("HEAD ") {
             r.get_mut().write_all(&body).await?;
         }

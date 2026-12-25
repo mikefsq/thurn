@@ -122,8 +122,10 @@ impl Cmd {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Kick {
-    /// Everything: folder list, all folders.
+    /// Everything, including rediscovery after changes to the folder hierarchy.
     All,
+    /// Get new mail for the account. Providers may reuse verified folder mappings.
+    Mail,
     Folder(String),
     Local,
 }
@@ -366,7 +368,7 @@ impl Engine {
     pub fn check_now(&self, account: Option<&str>, folder: Option<&str>) {
         for (key, h) in &self.accounts {
             if account.is_none_or(|name| name == key) {
-                let _ = h.kick.send(folder.map_or(Kick::All, |f| Kick::Folder(f.into())));
+                let _ = h.kick.send(folder.map_or(Kick::Mail, |f| Kick::Folder(f.into())));
                 let _ = h.manual.send(());
             }
         }

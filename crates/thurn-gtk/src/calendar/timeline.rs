@@ -314,25 +314,8 @@ impl CalendarWin {
         let Some((obj, calendar, acct)) = self.target(occ) else { return };
         let Some(g) = self.gui() else { return };
         let target = save::Target { cfg: (*g.cfg()).clone(), paths: g.paths.clone(), account: acct, calendar };
-        // Preserve the event's zone when translating the drop position into a time.
-        let ez = occ.tzid.clone();
-        let tzv = ez.as_deref().map(cal::zone).unwrap_or(self.tz.get());
-        let (s_n, e_n) = if occ.all_day {
-            (start.date().to_datetime(Time::MIN), last_day(end).max(start.date()).to_datetime(Time::MIN))
-        } else {
-            (start.in_zone(tzv).datetime(), end.in_zone(tzv).datetime())
-        };
-        let edit = Edit {
-            summary: occ.summary.clone(),
-            location: occ.location.clone(),
-            description: occ.description.clone(),
-            all_day: occ.all_day,
-            start: s_n,
-            end: e_n,
-            repeat: Repeat::Keep,
-            tz: ez.or_else(|| self.tz_name()),
-            ..Default::default()
-        };
+        let (edit, tzv) = save::reschedule_edit(occ, start, end, self.tz.get(), self.tz_name());
+        let s_n = edit.start;
         let (w, occ2) = (Rc::downgrade(self), occ.clone());
         let detail = format!("{}\nNew start · {} {}", meeting_notice(&obj, occ, &target.calendar), s_n.strftime(&format!("%a %-d %b %Y {}", hm())), tzv.name());
         let go = move |scope| {
@@ -340,7 +323,7 @@ impl CalendarWin {
             me.run("Saving", move || target.reschedule(&obj, &occ2, &edit, scope, (start, end), tzv));
         };
         if !occ.recurring { return go(None); }
-        choose_scope(&self.window, &occ.summary, &detail, &[Scope::One, Scope::Following, Scope::Series], move |scope| go(Some(scope)));
+        choose_scope(&self.window, &occ.summary, &detail, save::scopes(false, false, false).0, move |scope| go(Some(scope)));
     }
 
     /// The zone name of the view (for new events), if a named one.

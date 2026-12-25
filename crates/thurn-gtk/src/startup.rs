@@ -81,17 +81,7 @@ pub(super) fn register() -> std::io::Result<()> {
 // A failed pre-commit conversion can be reported in the normal window.
 // A committed conversion must be recovered before the engine can start.
 pub(super) fn finish_archive(requested: bool) -> anyhow::Result<Option<anyhow::Result<String>>> {
-    use thurn_store::store::verify;
-    let paths = Paths::discover()?;
-    if requested {
-        let result = verify::Request::read(std::io::stdin().lock())
-            .and_then(|request| thurn_app::accounts::convert_archive(&paths, &request));
-        if result.is_ok() {
-            return Ok(Some(result));
-        }
-        return Ok(verify::recover(&paths)?.map(Ok).or(Some(result)));
-    }
-    Ok(verify::recover(&paths)?.map(Ok))
+    thurn_app::accounts::finish_archive(&Paths::discover()?, requested)
 }
 
 // The old instance owns the profile until shutdown. Wait before opening

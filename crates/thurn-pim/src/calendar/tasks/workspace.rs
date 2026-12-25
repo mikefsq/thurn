@@ -62,7 +62,7 @@ pub struct WorkBlock {
     pub minutes: u16,
 }
 
-/// Only the deadline is shared. The link and offset stay on this device.
+/// The provider only sees the deadline. Private Sync can separately match the meeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingDeadline {
     pub calendar: i64,
@@ -120,6 +120,15 @@ impl MailSource {
                 .is_empty()
                 .then(|| (row.sender.clone(), row.subject.clone())),
         })
+    }
+
+    /// A row number, sender and fallback subject are meaningful only on this device.
+    pub fn portable(&self) -> Option<(&str, &str, i64)> {
+        (!self.message.is_empty()).then_some((&self.account, &self.message, self.date))
+    }
+
+    pub fn from_reference(account: String, message: String, date: i64) -> Self {
+        Self { account, message, date, row: 0, no_id: None, sender: None }
     }
 
     /// A local link is meaningful only within its original account.

@@ -17,7 +17,7 @@ fn launch_all(s: &Session, args: &[&str], first: bool) {
 }
 
 #[test]
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "mail", feature = "tools"))]
 fn mail_runs_without_a_window_in_background_mode() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let g = &s.gui;
@@ -53,9 +53,10 @@ fn mail_runs_without_a_window_in_background_mode() -> anyhow::Result<()> {
 }
 
 #[test]
+#[cfg(any(feature = "mail", feature = "tasks"))]
 fn login_start_can_stay_hidden() -> anyhow::Result<()> {
     let s = Session::new(1)?;
-    let main = s.gui.main_frame().unwrap();
+    let main = s.gui.frames.visible().pop().unwrap();
     s.gui.system.primary.set(true);
     let hidden = |on| s.gui.cfg.replace_with(|c| {
         let mut c = (**c).clone();
@@ -107,7 +108,8 @@ fn second_quit_stops_waiting() -> anyhow::Result<()> {
 }
 
 #[test]
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "mail", feature = "tools", feature = "compose",
+    feature = "calendar", feature = "tasks", feature = "contacts", feature = "settings"))]
 fn desktop_menu_follows_windows_and_unread_mail() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let g = &s.gui;
@@ -225,4 +227,29 @@ fn default_program_gets_paths_and_addresses() {
     assert!(web_address("file:///tmp/a").is_none());
     #[cfg(windows)]
     assert_eq!(local_path("file:///C:/a%20b/c.ics"), Path::new("C:/a b/c.ics"));
+}
+
+#[test]
+#[cfg(all(not(windows), feature = "tasks", not(any(feature = "mail", feature = "calendar",
+    feature = "contacts", feature = "settings", feature = "compose"))))]
+fn standalone_tasks_launch_and_menu() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    let g = &s.gui;
+    let main = g.frames.visible().pop().expect("Tasks opens on launch");
+    g.system.primary.set(true);
+    configure(&s, |c| {
+        c.view.background = true;
+        c.view.tray_events = true;
+    });
+    let actions: Vec<_> = g.system.tray.entries.borrow().iter()
+        .filter(|e| matches!(e.target, Target::Action(_)))
+        .map(|e| e.label.clone()).collect();
+    let mut expected = vec!["Tasks", "New Task…", "Sync Now"];
+    if !cfg!(target_os = "macos") { expected.push("Quit"); }
+    assert_eq!(actions, expected);
+    main.hide();
+    launch_all(&s, &[], false);
+    assert!(main.visible());
+    assert_eq!(g.frames.visible().len(), 1);
+    Ok(())
 }

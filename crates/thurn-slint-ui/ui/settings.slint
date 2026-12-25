@@ -10,7 +10,7 @@ export { Signatures } from "settings/signatures.slint";
 export { Rules } from "settings/rules.slint";
 export { RichText, RichState, RichDownload } from "compose/rich-editor.slint";
 export { Account } from "settings/account-data.slint";
-export { SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, BackupWindow } from "settings/setup.slint";
+export { SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, BackupWindow, JoinWindow, JoinRow } from "settings/setup.slint";
 export { VerifyWindow, ArchiveWindow } from "settings/archive.slint";
 
 export component SettingsWindow inherits AppWindow {
@@ -42,8 +42,8 @@ export component SettingsWindow inherits AppWindow {
     min-width: 560px;
     min-height: 380px;
     VerticalLayout {
-        opacity: root.busy ? 0.6 : 1;
         Rectangle {
+            opacity: root.busy ? 0.6 : 1;
             vertical-stretch: 1;
             HorizontalLayout {
                 Sidebar {
@@ -68,12 +68,14 @@ export component SettingsWindow inherits AppWindow {
             Blocker { active: root.removal-pending && !root.busy; }
         }
         SettingsFooter {
+            busy: root.busy;
             status: root.status;
             status-error: root.status-error;
             retry-visible: root.retry-visible;
             removal-pending: root.removal-pending;
-            test-visible: root.account != "" && !root.local;
-            save-visible: root.account != "" || Form.tab != "Rules";
+            test-visible: root.account != "" && !root.local && Form.tab != "Sync & Backup" && Form.tab != "Shared Files";
+            revert-visible: Form.tab != "Sync & Backup" || root.dirty;
+            save-visible: (root.account != "" || Form.tab != "Rules") && (Form.tab != "Sync & Backup" || root.dirty);
             save => { root.save(); }
             revert => { root.revert(); }
             test => { root.test(); }

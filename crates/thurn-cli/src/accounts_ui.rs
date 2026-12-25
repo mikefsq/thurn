@@ -83,6 +83,30 @@ fn yes(prompt: &str, default_yes: bool) -> bool {
     if a.is_empty() { default_yes } else { a.to_ascii_lowercase().starts_with('y') }
 }
 
+pub fn review_sync(review: &thurn_app::private_sync::JoinReview) -> Result<Option<Vec<usize>>> {
+    let mut choices = review.choices();
+    if !review.joining() { return Ok(Some(choices)); }
+    println!("Join Existing Sync");
+    println!("Available areas · {}", review.areas.join(", "));
+    if review.legacy {
+        println!("Older data has no account list. Sync the original device with the latest Thurn first or use the original login spelling and server.");
+    }
+    for (r, choice) in review.rows.iter().zip(&mut choices) {
+        println!("{} ({}) · {}", r.account, r.login, r.status);
+        for (i, text) in r.choices.iter().enumerate() {
+            println!("  {i}  {text}");
+        }
+        *choice = ask("Sync account number", &choice.to_string()).parse()?;
+    }
+    let unmatched = review.unmatched(&choices)?;
+    if !unmatched.is_empty() { println!("Unmatched in storage · {}", unmatched.join(", ")); }
+    for (r, &i) in review.rows.iter().zip(&choices) {
+        println!("{} → {}", r.account, r.choices[i]);
+    }
+    println!("Stored values take precedence on first sync. New local records will be shared.");
+    Ok(yes("Join existing sync?", false).then_some(choices))
+}
+
 fn security(s: &str) -> Result<Security> {
     Ok(match s {
         "tls" => Security::Tls,

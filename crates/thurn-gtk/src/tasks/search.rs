@@ -137,25 +137,9 @@ impl TaskWindow {
         if !self.ready() {
             return;
         }
-        let m = self.model();
-        let mut actions = Vec::new();
-        for i in self.selected() {
-            let r = &m.items[i];
-            let list = &m.lists[m.index(r.task.calendar)];
-            if !list.task_capabilities().is_some_and(|c| c.categories) || r.task.check_edit(list).is_err() {
-                return self.say("Select editable tasks from lists that support tags.");
-            }
-            let mut tags = r.task.categories.clone();
-            if tags.iter().any(|t| t.to_lowercase() == tag.to_lowercase()) {
-                continue;
-            }
-            tags.push(tag.into());
-            let edit = TaskEdit {
-                categories: Some(tags),
-                ..Default::default()
-            };
-            actions.push(TaskAction::Edit(Box::new(r.clone()), edit, r.workflow.clone()));
+        match self.model().add_tag_actions(&self.selected(), tag) {
+            Ok(actions) => self.submit(actions, false),
+            Err(e) => self.say(&e.to_string()),
         }
-        self.submit(actions, false)
     }
 }

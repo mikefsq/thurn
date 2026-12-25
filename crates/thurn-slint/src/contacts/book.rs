@@ -5,8 +5,8 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::{Cell, RefCell}, collections::{BTreeSet, HashSet}, rc::{Rc, Weak}};
 use thurn_app::{config::LOCAL_PIM, jobs::{self, Serial}, people::{self, Item, MAX_COLLECTED, MemberIndex, Recipients, Review, counted, member_label}, runtime::spawn};
 use thurn_ical::vcard::Card;
-use thurn_pim::addressbook::{self as ab, Book, Entry};
-use thurn_store::{contacts::Contact, store::Store};
+use thurn_pim::addressbook::{Book, Entry};
+use thurn_store::contacts::Contact;
 
 #[derive(Clone)]
 pub enum Editing {
@@ -171,7 +171,7 @@ impl AddressBook {
         let generation = self.next_generation();
         let (paths, query, weak) = (g.paths.clone(), self.global().get_query().to_string(), Rc::downgrade(self));
         spawn(async move {
-            let result = jobs::work("contacts-collected", move || Store::open_reader(&paths)?.collected_contacts(&query, MAX_COLLECTED + 1)).await;
+            let result = jobs::work("contacts-collected", move || thurn_app::people::changes::collected(&paths, &query)).await;
             let Some(me) = weak.upgrade().filter(|me| me.current() && me.generation.get() == generation) else { return };
             match result {
                 Ok(Ok(contacts)) => {
@@ -221,7 +221,7 @@ impl AddressBook {
     pub fn book_label(&self, book: &Book) -> String { format!("{} · {}", book.name, self.owner(book)) }
 
     pub fn supports_lists(&self, book: &Book) -> bool {
-        self.gui.upgrade().and_then(|g| g.cfg().pim_account(&book.account).ok()).is_some_and(|a| !ab::uses_graph(&a))
+        self.gui.upgrade().is_some_and(|g| people::changes::supports_lists(&g.cfg(), book))
     }
 
     pub fn set_destination(&self, index: usize) {

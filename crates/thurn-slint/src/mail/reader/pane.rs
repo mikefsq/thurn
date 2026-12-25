@@ -8,6 +8,9 @@ use thurn_mail::{compose::DraftSchedule, sync::Cmd};
 use thurn_render::Choice;
 use thurn_store::store::{Row, SEEN};
 
+pub(super) type Fallback = (String, Vec<thurn_render::Link>);
+pub(super) type PaintDone = Box<dyn FnOnce(bool, Option<Fallback>) -> bool>;
+
 pub fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> { ModelRc::new(VecModel::from_iter(items)) }
 
 /// Connect a Reader callback. The pane stays free to go.
@@ -214,7 +217,7 @@ impl Pane {
         });
     }
 
-    fn display(self: &Rc<Self>, g: &Rc<Gui>, row: &Row, ready: Ready, drawn: bool, fallback: Option<thurn_blitz::TextBody>) {
+    fn display(self: &Rc<Self>, g: &Rc<Gui>, row: &Row, ready: Ready, drawn: bool, fallback: Option<Fallback>) {
         g.engine.browsed();
         let (ui, report) = (&self.ui, &ready.report);
         let account = g.account_of(row.folder_id);
@@ -237,7 +240,7 @@ impl Pane {
         self.set_unsubscribe(row.folder_id, ready.list);
         self.show_tags(g, row);
         let (text, links) = match fallback {
-            Some(body) => (body.text, body.links),
+            Some(body) => body,
             None => (ready.body.rendered.plain_text(), ready.body.rendered.links),
         };
         self.picked.set((0, 0));

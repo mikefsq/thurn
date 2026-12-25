@@ -178,104 +178,30 @@ impl Gui {
         for w in self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) { w.body_ready(self, id); }
     }
 
-    // Move the original bytes to the worker and back. Never re-read the
-    // message between checking it and exporting an attachment.
-    pub(super) async fn check_attachment_verdict(&self, raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, thurn_mail::filters::AttachmentAccess)> {
-        let paths = self.paths.clone();
-        gio::spawn_blocking(move || {
-            let cfg = Config::load(&paths.config_file)?;
-            let store = Store::open_reader(&paths)?;
-            let access = thurn_mail::filters::attachment_access(&cfg, &paths, &store, &raw)?;
-            Ok((raw, access))
-        }).await.map_err(|_| anyhow::anyhow!("Attachment check interrupted"))?
-    }
-
-    pub(super) fn message_bytes(&self, id: i64, on_server: bool) -> Option<Vec<u8>> {
-        if let Some(raw) = self.files.borrow().get(&id) {
-            return Some(raw.as_ref().clone());
-        }
-        if on_server || (self.cfg().filters.virus != thurn_app::config::ClamMode::Off && self.store.is_partial(id).unwrap_or(false)) {
-            if let Some(acct) = self.store.account_of(id).ok().flatten() {
-                self.engine.send(&acct, Cmd::Complete(id));
-            }
-            self.set_status("downloading the attachment — try again in a moment", false);
-            return None;
-        }
-        let raw = self.store.load_body(id).ok().flatten()?;
-        // Keep decrypted message bytes in memory for display operations.
-        let opened = thurn_mail::crypto::open_quiet(&raw);
-        Some(opened.display.unwrap_or(raw))
-    }
-
-    pub(super) async fn confirm_attachment_access(&self, mut raw: Vec<u8>, parent: &gtk::Window, name: &str, action: &str) -> Option<Vec<u8>> {
-        use thurn_mail::filters::AttachmentAccess;
-        let mut confirmed = false;
-        loop {
-            match self.check_attachment_verdict(raw).await {
-                Ok((bytes, access)) => {
-                    if access == AttachmentAccess::Allowed || confirmed { return Some(bytes); }
-                    if !dialogs::confirm_unscanned(parent, name, action).await { return None; }
-                    // Check again for a detection or a scanner that came online during the prompt.
-                    confirmed = true;
-                    raw = bytes;
-                }
-                Err(e) => {
-                    self.set_status(&format!("{e:#}"), true);
-                    return None;
-                }
-            }
-        }
-    }
-
     pub(super) fn access_attachment(self: &Rc<Self>, parent: &gtk::Window, id: i64, index: usize, name: &str, on_server: bool, save: bool) {
-        let Some(raw) = self.message_bytes(id, on_server) else { return };
+        let Some(raw) = self.attachment_bytes(id, on_server) else { return };
         let (gui, parent, name) = (self.clone(), parent.clone(), name.to_owned());
         glib::spawn_future_local(async move {
             let result: anyhow::Result<()> = async {
-                if save {
+                let (destination, action) = if save {
                     let dialog = gtk::FileDialog::builder().title("Save Attachment").initial_name(&name).modal(true).build();
                     dialog.set_initial_folder(Some(&gio::File::for_path(thurn_store::attachments::download_dir())));
                     let Ok(file) = dialog.save_future(Some(&parent)).await else { return Ok(()) };
                     let path = file.path().ok_or_else(|| anyhow::anyhow!("Choose a local destination for this file."))?;
-                    let Some(raw) = gui.confirm_attachment_access(raw, &parent, &name, "Save").await else { return Ok(()) };
-                    match thurn_store::attachments::save_as(&raw, index, &path)? {
-                        Some(warning) => gui.set_status(warning, true),
-                        None => gui.set_status(&format!("saved {}", path.display()), false),
-                    }
-                } else {
-                    let Some(raw) = gui.confirm_attachment_access(raw, &parent, &name, "Open").await else { return Ok(()) };
-                    let path = thurn_store::attachments::open(&raw, index, &gui.paths.tmp())?;
-                    gui.set_status(&format!("opened {}", path.display()), false);
-                }
-                Ok(())
+                    (Some(path), "Save")
+                } else { (None, "Open") };
+                gui.access_file(raw, index, destination, async || dialogs::confirm_unscanned(&parent, &name, action).await).await
             }.await;
             if let Err(e) = result { gui.set_status(&format!("{e:#}"), true); }
         });
     }
 
     pub(super) fn drag_file(&self, id: i64, index: usize, on_server: bool, hash: String) -> Option<gdk::ContentProvider> {
-        if on_server || (id >= 0 && self.cfg().filters.virus != thurn_app::config::ClamMode::Off &&
-            self.store.is_partial(id).unwrap_or(true)) {
-            if let Ok(Some(account)) = self.store.account_of(id) { self.engine.send(&account, Cmd::Complete(id)); }
-            self.set_status("Downloading the attachment. Try again in a moment.", false);
-            return None;
-        }
+        if self.attachment_pending(id, on_server) { return None; }
         let file = self.files.borrow().get(&id).cloned();
         let paths = self.paths.clone();
         Some(lazy_drag::provider(self, move || {
-            let store = Store::open_reader(&paths)?;
-            let raw = match file {
-                Some(raw) => raw,
-                None => Arc::new(store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?),
-            };
-            let raw = thurn_mail::crypto::for_drag(&raw)?;
-            anyhow::ensure!(store::digest(&raw) == hash, "Message changed. Reopen it before dragging.");
-            let cfg = Config::load(&paths.config_file)?;
-            use thurn_mail::filters::{attachment_access_with, AttachmentAccess};
-            anyhow::ensure!(attachment_access_with(&cfg, &store, &raw, || false)? == AttachmentAccess::Allowed,
-                            "Scan the message before dragging an attachment.");
-            // Dragging never decrypts. Save As is the explicit path for decrypted files.
-            Ok(vec![thurn_store::attachments::drag(&raw, index, &paths.tmp())?])
+            Ok(vec![thurn_app::reader::attachments::drag_copy(&paths, id, index, file, &hash)?])
         }))
     }
 }

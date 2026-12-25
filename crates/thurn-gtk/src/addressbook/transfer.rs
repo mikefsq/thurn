@@ -181,8 +181,7 @@ impl AddressBook {
                 let (cfg, paths) = (g.cfg(), g.paths.clone());
                 let target = picker.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
                 me.run("Importing contacts", move || {
-                    thurn_mail::send::block_on(plan.apply(&paths, &cfg))
-                        .map(|n| format!("Imported {n} into {target}")).map_err(|e| format!("{e:#}"))
+                    thurn_app::people::changes::import(&paths, &cfg, plan, &target)
                 }, |_, _| {});
             });
             dialog.present();

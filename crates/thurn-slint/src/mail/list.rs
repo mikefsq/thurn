@@ -22,7 +22,7 @@ mod view;
 pub use commands::layout_changed;
 #[cfg(test)]
 pub use commands::select_all;
-pub use load::{folders_changed, moves_finished, prefetch as prefetch_folder, refresh as refresh_rows, reload as reload_rows, stale as rows_stale, tick};
+pub use load::{threading_changed, folders_changed, moves_finished, prefetch as prefetch_folder, refresh as refresh_rows, reload as reload_rows, stale as rows_stale, tick};
 
 screen!(crate::ui::mail => FolderSourceWindow);
 

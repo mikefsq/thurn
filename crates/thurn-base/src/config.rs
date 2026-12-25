@@ -74,7 +74,7 @@ pub struct LocalMailbox {
 }
 
 /// `[[subscription]]`: an iCalendar feed (webcal:// or https://), read only.
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Subscription {
     pub name: String,
@@ -144,7 +144,7 @@ impl Rule {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Signature {
     pub name: String,
@@ -155,7 +155,7 @@ pub struct Signature {
     pub html: Option<String>,
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Tag {
     pub name: String,
@@ -171,7 +171,7 @@ impl Tag {
     }
 }
 
-#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SavedSearch {
     pub name: String,

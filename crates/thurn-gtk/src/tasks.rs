@@ -8,9 +8,11 @@ use std::{
     collections::HashSet,
     rc::{Rc, Weak},
 };
-use thurn_pim::calendar::{self as cal, Calendar, MailSource, TaskAction, TaskChange, TaskDate, TaskEdit, TaskItem};
+use thurn_pim::calendar::{self as cal, Calendar, MailSource, TaskAction, TaskChange, TaskDate, TaskItem};
+#[cfg(test)]
+use thurn_pim::calendar::TaskEdit;
 use thurn_store::store::Row;
-use thurn_app::tasks::{Model, PREFS, Prefs, VIEWS, dates};
+use thurn_app::tasks::{Model, Prefs, VIEWS, dates, inline};
 
 mod capture;
 mod changes;
@@ -61,6 +63,7 @@ pub(crate) struct TaskWindow {
     scroll: gtk::ScrolledWindow,
     targets: RefCell<std::collections::HashMap<i32, (String, Option<usize>)>>,
     prefs: RefCell<Prefs>,
+    prefs_loaded: bool,
     model: RefCell<Rc<Model>>,
     positions: position::Positions,
     drag_state: dragging::State,
@@ -73,7 +76,7 @@ pub(crate) struct TaskWindow {
     dirty: Cell<bool>,
     narrow: Cell<bool>,
     detail_page: Cell<bool>,
-    undo: RefCell<Vec<changes::Undo>>,
+    undo: thurn_app::tasks::persistence::History,
     clear_done: gtk::Button,
     save: gtk::Button,
     form: gtk::Box,
@@ -122,6 +125,7 @@ fn button(text: &str, tip: &str) -> gtk::Button {
 }
 impl Gui {
     pub(crate) fn refresh_tasks(&self) {
+        self.check_linked_deadlines();
         self.refresh_sidebar(crate::sidebar::Tab::Tasks);
         if let Some(w) = self.windows.tasks.borrow().clone() {
             w.refresh();
@@ -138,16 +142,14 @@ impl Gui {
             }
             return w;
         }
-        let mut p: Prefs = self
-            .store
-            .state("", PREFS)
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if p.view.is_empty() {
-            p.view = "All Tasks".into();
-        }
+        let loaded = Prefs::load(&self.store);
+        let prefs_loaded = loaded.is_ok();
+        let p = loaded.unwrap_or_else(|e| {
+            self.set_status(&format!("{e:#}"), true);
+            let mut prefs = Prefs::default();
+            prefs.view = "All Tasks".into();
+            prefs
+        });
         let window = gtk::Window::builder()
             .title("Tasks — Thurn")
             .default_width(if p.width > 0 { p.width } else { 1130 })
@@ -343,6 +345,7 @@ impl Gui {
             back,
             targets: Default::default(),
             prefs: RefCell::new(p),
+            prefs_loaded,
             model: Default::default(),
             positions: Default::default(),
             visible: Default::default(),
@@ -401,7 +404,8 @@ impl Gui {
         if present {
             me.window.present();
         }
-        self.calendar_sync.request();
+        self.check_linked_deadlines();
+        self.calendar_sync.request_view();
         me
     }
 }
@@ -598,6 +602,8 @@ impl TaskWindow {
             .set_visible(compact && detail || !self.positions.history.borrow().is_empty());
     }
     fn persist(&self) {
+        // Never replace unreadable settings with the fallback window defaults.
+        if !self.prefs_loaded { return; }
         let Some(g) = self.gui.upgrade() else { return };
         let mut p = self.prefs.borrow_mut();
         if self.window.width() > 0 && !self.window.is_maximized() {
@@ -614,8 +620,8 @@ impl TaskWindow {
             p.hide_inspector = !self.details.is_active();
         }
         p.hide_nav = !self.nav_button.is_active();
-        if let Ok(json) = serde_json::to_string(&*p) {
-            let _ = g.store.set_state("", PREFS, Some(&json));
+        if let Err(e) = p.save(&g.store) {
+            g.set_status(&format!("Could not save task preferences. {e}"), true);
         }
     }
     pub(crate) fn prevent_quit(&self) -> bool {
@@ -651,6 +657,9 @@ impl TaskWindow {
         self.refresh_deferred.set(self.editing_now());
         if self.refresh_deferred.get() {
             return;
+        }
+        if let Err(e) = self.prefs.borrow_mut().refresh_definitions(&g.store) {
+            g.set_status(&format!("Could not reload task definitions: {e}"), true);
         }
         let generation = self.refresh_generation.get().wrapping_add(1);
         self.refresh_generation.set(generation);

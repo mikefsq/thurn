@@ -3,39 +3,18 @@
 use super::{Gui, RowLoad, list::{PreparedRows, SavedView}};
 use gtk::{gio, glib};
 use std::{
-    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
 };
 pub(super) use thurn_app::mailbox::loading::*;
 use thurn_store::store::{Store, browse::Opening};
 
-const MAX_VIEWS: usize = 8;
+pub(super) type Cache = Views<SavedView>;
 
-#[derive(Default)]
-pub(super) struct Cache {
-    views: VecDeque<(Key, SavedView, Stamp)>,
-}
-
-impl Cache {
-    pub fn take(&mut self, key: &Key) -> Option<(SavedView, Stamp)> {
-        let i = self.views.iter().position(|(k, _, _)| k == key)?;
-        let (_, view, stamp) = self.views.remove(i)?;
-        view.available().then_some((view, stamp))
-    }
-
-    pub fn put(&mut self, key: Key, view: SavedView, stamp: Stamp) {
-        self.remove_if(|k| k == &key);
-        self.views.push_front((key, view, stamp));
-        self.views.truncate(MAX_VIEWS);
-    }
-
-    pub fn remove_if(&mut self, predicate: impl Fn(&Key) -> bool) {
-        self.views.retain(|(key, _, _)| !predicate(key));
-    }
+impl Parked for SavedView {
+    fn available(&self) -> bool { self.available() }
 }
 
 impl Gui {
@@ -55,21 +34,13 @@ impl Gui {
             self.rows.warm_queue.take();
             return;
         };
-        let cfg = self.cfg();
-        let enabled: HashSet<_> = cfg.mailbox_names().collect();
-        let inboxes = self.folder_state.list.borrow().iter()
-            .filter(|f| f.special.as_deref() == Some("inbox") && f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))
-            .map(|f| f.id).collect();
-        self.rows.warm_queue.borrow_mut().plan(ascending, inboxes);
+        self.rows.warm_queue.borrow_mut().plan_inboxes(ascending, &self.cfg(), &self.folder_state.list.borrow());
         self.warm_next();
     }
 
     pub(super) fn prefetch_folder(&self, id: i64) {
         if date_order(self.list.sort_order()).is_none() || self.view_folders().contains(&id) { return; }
-        let cfg = self.cfg();
-        if self.folder_state.list.borrow().iter().any(|f| f.id == id && f.selectable && f.total > 0
-            && cfg.mailbox_names().any(|name| name == f.account)) {
-            self.rows.warm_queue.borrow_mut().hovered = Some(id);
+        if self.rows.warm_queue.borrow_mut().hover(id, &self.cfg(), &self.folder_state.list.borrow()) {
             self.warm_next();
         }
     }
@@ -79,28 +50,13 @@ impl Gui {
         let Some(ascending) = date_order(self.list.sort_order()) else { return };
         // A foreground opening already read these folders into the same cache.
         let active = self.view_folders();
-        let folders = loop {
-            let mut queued = self.rows.warm_queue.borrow_mut().next_folders();
-            if queued.is_empty() { return; }
-            queued.retain(|id| !active.contains(id));
-            if !queued.is_empty() { break queued; }
-        };
+        let Some(folders) = self.rows.warm_queue.borrow_mut().next_inactive(&active) else { return };
         let cache = self.rows.opening_cache.clone();
         let paths = self.paths.clone();
         let weak = self.weak.clone();
         self.rows.warm_load.set(true);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
-                let store = Store::open_reader(&paths)?;
-                let timer = crate::profile::Timer::start();
-                let count = folders.len();
-                for id in folders {
-                    cache.warm(&store, id, ascending)?;
-                }
-                timer.record("folder_prefetch",count);
-                Ok(())
-            })
-            .await;
+            let result = gio::spawn_blocking(move || warm(&paths, &cache, folders, ascending)).await;
             if let Some(g) = weak.upgrade() {
                 g.rows.warm_load.set(false);
                 if let Ok(Err(e)) = result {
@@ -213,7 +169,7 @@ impl Gui {
         let timer = crate::profile::Timer::start();
         let Loaded { rows, stamp } = data;
         let Stamp { count, seq, .. } = stamp;
-        self.rows.last_reload.set(Instant::now());
+        self.rows.timing.loaded();
         let keep = self.list.selection_ids(false).unwrap_or_default();
         self.rows.refilling.set(true);
         let top = self.list.near_top();

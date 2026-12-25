@@ -21,6 +21,7 @@ pub struct AlertItem {
 pub struct Reminders {
     /// A watcher reports changes, so the queue can look further ahead.
     pub watched: Cell<bool>,
+    owner: RefCell<Option<crate::store::AccountLock>>,
     timer: RefCell<Option<runtime::Timer>>,
     pub running: Cell<bool>,
     pub(crate) invalidated: Cell<bool>,
@@ -156,6 +157,15 @@ impl App {
             if !r.fired.borrow_mut().insert(key.clone()) {
                 continue;
             }
+            // A Tasks-only sync owner may have no calendar alert surface. Elect
+            // the notification owner separately, and take over after it exits.
+            if r.owner.borrow().is_none() {
+                match crate::coordination::claim(&self.paths, "reminders") {
+                    Ok(Some(lock)) => { r.owner.replace(Some(lock)); }
+                    Ok(None) => continue,
+                    Err(e) => log::warn!("Calendar notification ownership unavailable: {e}"),
+                }
+            }
             let (title, body) = o.message(now, self.cfg().calendar.private_reminders);
             let id = r.register(&o);
             self.ui(|ui| ui.event_alert(id, &title, &body));
@@ -194,6 +204,26 @@ impl AlertItem {
 }
 
 impl Reminders {
+    /// Resolve the exact occurrence again. A moved or deleted event must
+    /// never open a different occurrence of the same recurring series.
+    pub fn event(
+        &self,
+        store: &Store,
+        id: i64,
+        zone: Tz,
+        lookup: impl FnOnce(i64) -> Option<cal::Calendar>,
+    ) -> Option<cal::Occurrence> {
+        let ((calendar, url, uid, instance, _, _), start) = self.target(id)?;
+        let objects = cal::lookup(store, &[lookup(calendar)?], cal::Lookup::Url(&url)).ok()?;
+        let from = zone.display(start);
+        let to = from.checked_add(SignedDuration::from_secs(1))?;
+        cal::occurrences(&objects, from, to).into_iter().find(|o| {
+            o.uid == uid
+                && o.start.instant == start
+                && o.instance.unwrap_or(start.as_second()) == instance
+        })
+    }
+
     /// What a notification with this ID was about.
     pub fn target(&self, id: i64) -> Option<(Key, Timestamp)> {
         self.targets.borrow().iter().find(|t| t.0 == id).map(|(_, key, start)| (key.clone(), *start))
@@ -301,4 +331,28 @@ fn alert_times_follow_the_time_format_setting() -> anyhow::Result<()> {
     s.app.replace_settings(cfg.into(), false);
     assert!(body().ends_with(&start.strftime("%-I:%M %p").to_string()));
     Ok(())
+}
+
+/// Native alert identifiers carry no account or calendar information.
+pub enum Notification {
+    Message(i64),
+    Task(String),
+    Event(i64),
+    Expired,
+}
+
+impl App {
+    pub fn notification(&self, id: i64) -> Notification {
+        if id >= 0 { return Notification::Message(id); }
+        match self.reminders.target(id) {
+            Some(((.., Some(task)), _)) => Notification::Task(task),
+            Some(_) => Notification::Event(id),
+            None => Notification::Expired,
+        }
+    }
+
+    /// Resolve at activation time because a rule may have moved the message.
+    pub fn message_folder(&self, id: i64) -> Result<i64, &'static str> {
+        self.store.folder_of(id).ok().flatten().ok_or("This message is no longer available.")
+    }
 }

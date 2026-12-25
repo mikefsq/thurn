@@ -144,7 +144,7 @@ pub(super) async fn run_syncer(
 }
 
 fn full_check_due(once: bool, next_poll: Instant, wanted: &[Kick]) -> bool {
-    !once && (Instant::now() >= next_poll || wanted.contains(&Kick::All))
+    !once && (Instant::now() >= next_poll || wanted.iter().any(|k| matches!(k, Kick::Mail | Kick::All)))
 }
 
 #[tokio::test(start_paused = true)]
@@ -152,6 +152,7 @@ async fn slow_backfill_does_not_restart_a_one_shot_check() {
     let deadline = Instant::now() + Duration::from_secs(1);
     assert!(!full_check_due(false, deadline, &[]));
     assert!(full_check_due(false, deadline, &[Kick::All]));
+    assert!(full_check_due(false, deadline, &[Kick::Mail]));
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(full_check_due(false, deadline, &[]));
     assert!(!full_check_due(true, deadline, &[]));

@@ -95,6 +95,62 @@ pub struct UiState {
     pub order: Vec<String>,
 }
 
+/// Mail settings that can follow a user without copying window layout, account
+/// identifiers, selected folders or database row IDs.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MailPreferences {
+    pub threads: bool,
+    pub compose_headers: Vec<String>,
+}
+
+impl UiState {
+    pub fn mail_preferences(&self) -> MailPreferences {
+        MailPreferences { threads: self.threads, compose_headers: self.compose_headers.clone() }
+    }
+
+    pub fn apply_mail_preferences(&mut self, prefs: MailPreferences) {
+        self.threads = prefs.threads;
+        self.compose_headers = prefs.compose_headers;
+    }
+}
+
+pub(crate) const MAIL: &str = "mail.preferences.v1";
+
+impl crate::App {
+    /// Migrate the first mail client's legacy values once. A layout-only save must
+    /// never restore preferences changed by another device since the window opened.
+    pub fn load_mail_preferences(&self, state: &mut UiState) -> anyhow::Result<()> {
+        if !self.services.mail { return Ok(()); }
+        if let Some(text) = self.store.state("", MAIL)? {
+            state.apply_mail_preferences(serde_json::from_str(&text)?);
+        } else {
+            self.store.set_state("", MAIL, Some(&serde_json::to_string(&state.mail_preferences())?))?;
+        }
+        self.threaded.set(state.threads);
+        self.mail_snapshot.replace(Some(state.mail_preferences()));
+        Ok(())
+    }
+
+    pub fn save_window(&self, state: &UiState, path: &std::path::Path) {
+        if self.services.mail {
+            let prefs = state.mail_preferences();
+            let mut snapshot = self.mail_snapshot.borrow_mut();
+            if let Some(previous) = snapshot.as_ref() && previous != &prefs {
+                let saved = self.store.transaction(|db| {
+                    let mut current: MailPreferences = serde_json::from_str(&db.state("", MAIL)?
+                        .ok_or_else(|| anyhow::anyhow!("Missing mail preferences"))?)?;
+                    if prefs.threads != previous.threads { current.threads = prefs.threads; }
+                    if prefs.compose_headers != previous.compose_headers { current.compose_headers.clone_from(&prefs.compose_headers); }
+                    db.set_state("", MAIL, Some(&serde_json::to_string(&current)?))
+                });
+                if saved.is_ok() { *snapshot = Some(prefs); }
+                else { log::warn!("Could not save mail preferences"); }
+            }
+        }
+        state.write(path, false);
+    }
+}
+
 pub const OPTIONAL_COLUMNS: [&str; 5] = ["to", "size", "tags", "account", "account-color"];
 
 impl UiState {
@@ -148,7 +204,9 @@ impl UiState {
         s
     }
 
-    pub fn save(&self, path: &std::path::Path) {
+    pub fn save(&self, path: &std::path::Path) { self.write(path, true); }
+
+    fn write(&self, path: &std::path::Path, include_mail: bool) {
         let mut t = String::new();
         for (k, w) in &self.widths {
             t.push_str(&format!("width.{k} = {w}\n"));
@@ -192,7 +250,7 @@ impl UiState {
         if let Some((a, n)) = &self.view {
             t.push_str(&format!("view = {a}\u{1f}{n}\n"));
         }
-        t.push_str(&format!("threads = {}\n", if self.threads { "on" } else { "off" }));
+        if include_mail { t.push_str(&format!("threads = {}\n", if self.threads { "on" } else { "off" })); }
         t.push_str(&format!("hidden = {}\n", self.hidden.join(",")));
         t.push_str(&format!("zoom = {:.2}\n", self.zoom));
         t.push_str(&format!("icon_set = {}\n", self.icon_set.name()));
@@ -209,13 +267,13 @@ impl UiState {
         for key in excluded {
             t.push_str(&format!("unified.exclude = {key}\n"));
         }
-        t.push_str(&format!("compose.headers = {}\n", self.compose_headers.join(",")));
+        if include_mail { t.push_str(&format!("compose.headers = {}\n", self.compose_headers.join(","))); }
         t.push_str(&format!("columns = {}\n", self.extra.join(",")));
         if !self.order.is_empty() {
             t.push_str(&format!("order = {}\n", self.order.join(",")));
         }
         if crate::save_ui_state(path, &t).is_err() {
-            log::warn!(path:% = path.display(); "Cannot save UI state");
+            log::warn!("Cannot save UI state");
         }
     }
 }
@@ -281,4 +339,19 @@ fn icon_set_round_trips_and_unknown_values_use_default() -> std::io::Result<()> 
     std::fs::write(&path, "icon_set = future-icons\n")?;
     assert_eq!(UiState::load(&path).icon_set, IconSet::PhosphorDuotone);
     std::fs::remove_file(path)
+}
+
+#[test]
+fn mail_preferences_leave_device_state_alone() {
+    let source = UiState {
+        threads: true, compose_headers: vec!["cc".into()],
+        size: Some((1400, 900)), vip: Some(83), view: Some(("personal".into(), "Inbox".into())),
+        ..Default::default()
+    };
+    let data = serde_json::to_string(&source.mail_preferences()).unwrap();
+    assert!(!data.contains("personal") && !data.contains("size") && !data.contains("vip"));
+    let mut target = UiState { size: Some((400, 800)), ..Default::default() };
+    target.apply_mail_preferences(serde_json::from_str(&data).unwrap());
+    assert_eq!(target.size, Some((400, 800)));
+    assert!(target.threads && target.compose_headers == ["cc"]);
 }

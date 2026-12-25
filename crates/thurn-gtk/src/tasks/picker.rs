@@ -3,11 +3,7 @@
 use super::*;
 use thurn_app::tasks::organize::Edits;
 
-#[derive(Clone)]
-pub(super) enum Destination {
-    Existing(Option<cal::TaskBinding>),
-    Create(String),
-}
+pub(super) use thurn_app::tasks::editor::Destination;
 
 #[derive(Clone)]
 enum Choice {

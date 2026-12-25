@@ -24,6 +24,16 @@ pub struct Link {
     pub warnings: Vec<String>,
 }
 
+impl Link {
+    /// Only offer a web destination that still matches the inspected host.
+    pub fn is_web_target(&self) -> bool {
+        let Some((scheme, _)) = self.target.split_once("://") else { return false };
+        !self.host.is_empty()
+            && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && Url::parse(&self.target).is_ok_and(|url| url.host_str() == Some(self.host.as_str()))
+    }
+}
+
 fn query_param(u: &Url, name: &str) -> Option<String> {
     u.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
 }

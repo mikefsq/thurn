@@ -1,5 +1,9 @@
 use super::*;
 
+pub fn move_target(from: &Calendar, to: &Calendar) -> bool {
+    to.account == from.account && to.can_create_task() && to.details.service == from.details.service && to.id != from.id
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Zone {
     Before,

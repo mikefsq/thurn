@@ -21,6 +21,18 @@ pub use exit::{Exit, begin_exit, cancel_exit, flags_saved, request_quit, resume_
 /// Must match name of packaged desktop file.
 pub const APP_ID: &str = "dev.thurn.Mail";
 
+// Keep desktop integration IDs stable while routing each standalone build
+// to a process that actually contains the requested windows.
+#[cfg(any(target_os = "linux", windows))]
+fn instance_name() -> &'static str {
+    if cfg!(feature = "mail") { APP_ID }
+    else if cfg!(all(feature = "calendar", feature = "tasks")) { "dev.thurn.Planner" }
+    else if cfg!(feature = "tasks") { "dev.thurn.Tasks" }
+    else if cfg!(feature = "calendar") { "dev.thurn.Calendar" }
+    else if cfg!(feature = "contacts") { "dev.thurn.Contacts" }
+    else { APP_ID }
+}
+
 /// What the desktop reports. Any thread may `post` one, also before the first window.
 pub enum Event {
     /// Arguments of another start, or files and links to open.
@@ -156,7 +168,7 @@ pub fn background_enabled(gui: &Gui) -> bool {
 pub fn start_primary(gui: &Rc<Gui>) {
     gui.system.primary.set(true);
     #[cfg(all(unix, not(target_os = "macos")))]
-    linux::serve_calendar(&gui.paths);
+    if gui.services.mail || gui.services.calendar { linux::serve_calendar(&gui.paths); }
     show_badge(gui);
     tray::configure(gui);
 }
@@ -211,9 +223,7 @@ fn act(gui: &Rc<Gui>, action: Action) {
         Action::Contact => gui.add_contact("", ""),
         Action::Settings => gui.open_settings(""),
         Action::Sync => {
-            gui.engine.sync_now();
-            gui.calendar_sync.request_manual();
-            gui.contact_sync.request();
+            Gui::SERVICES.sync_now(gui);
             gui.tick();
         }
         Action::Quit => request_quit(gui),
@@ -282,13 +292,7 @@ fn network_changed(gui: &Rc<Gui>) {
 }
 
 fn apply_network(gui: &Rc<Gui>, online: bool) {
-    if !gui.network.set_online(online) { return; }
-    gui.record_activity(if online { "Network connected" } else { "Network disconnected" }, false);
-    if online {
-        gui.invite_check_due.set(true);
-        gui.contact_sync.request();
-        gui.calendar_sync.request();
-    }
+    if !gui.set_online(online) { return; }
     gui.network_changed();
     gui.wake_at(Instant::now());
 }
@@ -342,6 +346,15 @@ pub fn screen_width() -> i32 {
     // shortcut: Linux counts as wide, ask winit when small screens need the other first layout.
     #[cfg(all(unix, not(target_os = "macos")))]
     return 1280;
+}
+
+/// A redraw requested while a modal covers its parent can remain pending in
+/// Slint on macOS. Also enqueue a native frame so later updates are presented
+/// even when Slint coalesces them with that earlier request.
+pub fn repaint(window: &slint::Window) {
+    window.request_redraw();
+    #[cfg(target_os = "macos")]
+    window.with_winit_window(|native| native.request_redraw());
 }
 
 pub fn focus_window(window: &slint::Window) {
@@ -415,7 +428,7 @@ pub fn refresh_settings(gui: &Gui, cfg: Config, reconnect: bool) {
     if old.searches != cfg.searches || old.search_folders != cfg.search_folders
         || changed.accounts && mailbox_styles(&old).ne(mailbox_styles(&cfg))
     {
-        gui.reload_folders();
+        if gui.services.mail { gui.reload_folders(); }
         gui.refresh_compose_titles();
     }
     let collections = changed.calendars || old.subscriptions != cfg.subscriptions;

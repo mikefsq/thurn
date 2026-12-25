@@ -4,8 +4,8 @@ use crate::Gui;
 use jiff::{SignedDuration, ToSpan, civil::{Date, Time}};
 use slint::{ComponentHandle, DataTransfer, ModelRc, SharedString, VecModel};
 use std::{collections::HashSet, rc::Rc};
-use thurn_app::events::{layout::{self, last_day}, text::hm};
-use thurn_pim::calendar::{self as cal, Alert, Calendar, CalendarTime, Edit, Object, Occurrence, Repeat};
+use thurn_app::events::{layout, text::hm};
+use thurn_pim::calendar::{self as cal, Calendar, CalendarTime, Object, Occurrence};
 
 const MAX_FOUND: usize = 400;
 
@@ -114,10 +114,9 @@ fn drop_target(g: &Gui, data: &DataTransfer, index: i32) -> Option<(Occurrence, 
 /// Same clock time on another day, in the event's own zone.
 fn drop_on(g: &Gui, data: &DataTransfer, index: i32) {
     let Some((occ, day)) = drop_target(g, data, index) else { return };
-    let by = day - occ.start.date();
-    let zone = occ.tzid.as_deref().map_or(occ.start.zone, cal::zone);
-    let moved = |t: CalendarTime| cal::at_local(zone, t.in_zone(zone).datetime() + by);
-    if let (Some(start), Some(end)) = (moved(occ.start), moved(occ.end)) { timeline::reschedule(g, occ, start, end); }
+    if let Some((start, end)) = thurn_app::events::save::shifted(&occ, day) {
+        timeline::reschedule(g, occ, start, end);
+    }
 }
 
 /// Copy an event. A timed one starts at `at`, an all-day one takes its day.
@@ -125,34 +124,8 @@ fn paste(g: &Gui, o: &Occurrence, at: CalendarTime) {
     let Some(calendar) = feed::calendar(g, o.calendar).filter(|c: &Calendar| c.can_add() && c.has_events()) else {
         return super::status(g, "Choose a calendar where you can add events.");
     };
-    let Ok(account) = g.cfg().pim_account(&calendar.account) else { return };
-    let zone = o.tzid.as_deref().map_or(g.calendar.tz.get(), cal::zone);
-    let (start, end) = if o.all_day {
-        let day = at.date();
-        (day.to_datetime(Time::MIN), (day + (last_day(o.end) - o.start.date())).to_datetime(Time::MIN))
-    } else {
-        (at.in_zone(zone).datetime(), (at + (o.end - o.start)).in_zone(zone).datetime())
-    };
-    let edit = Edit {
-        summary: o.summary.clone(),
-        location: o.location.clone(),
-        description: o.description.clone(),
-        all_day: o.all_day,
-        start,
-        end,
-        repeat: Repeat::Never,
-        tz: o.tzid.clone().or_else(|| feed::tz_name(g)),
-        alert: o.alert.map(Alert::Before).unwrap_or(Alert::None),
-        url: Some(o.link.clone()),
-        busy: Some(o.busy),
-        private: Some(o.private),
-        ..Default::default()
-    };
-    let (paths, name) = (g.paths.clone(), o.summary.clone());
-    super::jobs::run(g, "Copying", move || {
-        thurn_mail::send::block_on(cal::create(&account, &paths, &calendar, &edit))
-            .map(|_| format!("Added a copy of {name}")).map_err(|e| format!("{e:#}"))
-    });
+    let job = thurn_app::events::lifecycle::copy_at(&g.cfg(), &g.paths, calendar, o, at, g.calendar.tz.get(), feed::tz_name(g));
+    super::jobs::run(g, "Copying", job);
 }
 
 pub fn bind(g: &Gui, window: &ui::CalendarWindow) {

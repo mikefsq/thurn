@@ -13,6 +13,8 @@ pub struct Refresh {
 }
 
 impl Refresh {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending(&self) -> bool { self.due.get().is_some() }
     pub fn running(&self) -> bool { self.running.get() }
     // Empty means a full refresh. Push must never narrow a pending manual
     // refresh or periodic reconciliation.
@@ -28,6 +30,7 @@ impl Refresh {
         self.manual.set(true);
         self.request();
     }
+    pub(crate) fn restore_manual(&self) { self.manual.set(true); }
     pub(crate) fn take_manual(&self) -> bool { self.manual.take() }
     // Opening another view doesn't imply a change on the server. Keep explicit
     // refreshes, reconnects, timers, edits and push notifications independent.

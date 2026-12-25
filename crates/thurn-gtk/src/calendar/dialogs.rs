@@ -1,3 +1,4 @@
+use thurn_app::events::{collections, invitations};
 use super::*;
 use cal::{DAY_CODES, NTH};
 
@@ -196,23 +197,14 @@ impl CalendarWin {
         let (w, d2) = (Rc::downgrade(self), dlg.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
-            let parse = |e: &gtk::Entry| {
-                DateTime::strptime("%Y-%m-%d %H:%M", e.text().trim()).ok().and_then(|n| Tz::LOCAL.strict(n))
+            let proposal = match invitations::Proposal::parse(&start.text(), &end.text()) {
+                Ok(proposal) => proposal,
+                Err(e) => return gtk::AlertDialog::builder().message(e).build().show(Some(&d2)),
             };
-            let (Some(a), Some(b)) = (parse(&start), parse(&end)) else {
-                gtk::AlertDialog::builder().message("Use times like 2026-12-10 15:00").build().show(Some(&d2));
-                return;
-            };
-            if b <= a {
-                return gtk::AlertDialog::builder().message("Choose an end after the start.").build().show(Some(&d2));
-            }
             let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
             let (cfg, paths, obj, occ, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), occ.clone(), say.text().to_string());
             d2.close();
-            let instance = if occ.recurring { occ.instance } else { None };
-            me.run("Proposing", move || {
-                thurn_mail::send::block_on(invite::propose(&cfg, &paths, &obj, &c, &occ.uid, instance, occ.end - occ.start, a, b, &text)).map_err(|e| format!("{e:#}"))
-            });
+            me.run("Proposing", move || proposal.send(&cfg, &paths, &obj, &c, &occ, &text));
         });
         dlg.present();
     }
@@ -236,16 +228,14 @@ impl CalendarWin {
         ok.connect_clicked(move |_| {
             let _keep = &completion;
             let Some(me) = w.upgrade() else { return };
-            let addresses = thurn_mail::compose::parse_addrs(&to.text());
-            let [addr] = addresses.as_slice() else {
-                gtk::AlertDialog::builder().message("Enter one recipient address.").build().show(Some(&d2));
-                return;
+            let addr = match invitations::recipient(&to.text()) {
+                Ok(addr) => addr,
+                Err(e) => return gtk::AlertDialog::builder().message(e).build().show(Some(&d2)),
             };
             let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
-            let addr = addr.clone();
             let (cfg, paths, obj, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), say.text().to_string());
             d2.close();
-            me.run("Delegating", move || thurn_mail::send::block_on(invite::delegate(&cfg, &paths, &obj, &c, &addr, &text)).map_err(|e| format!("{e:#}")));
+            me.run("Delegating", move || invitations::delegate(&cfg, &paths, &obj, &c, &addr, &text));
         });
         dlg.present();
     }
@@ -307,24 +297,10 @@ impl CalendarWin {
             }
             let Some(g) = me.gui() else { return };
             let (paths, c3) = (g.paths.clone(), c2.clone());
-            if c3.is_subscription() {
-                let cfg = g.cfg();
-                let Some(s) = cal::subscription(&cfg, &c3).cloned() else { return };
-                me.run_config("Saving", move || {
-                    let cfg = thurn_app::accounts::set_subscription(&paths.config_file, &s.name, &name_change, &color_change).map_err(|e| format!("{e:#}"))?;
-                    // Update the cache immediately after a successful rename or color change.
-                    let store = thurn_store::store::Store::open(&paths).map_err(|e| format!("{e:#}"))?;
-                    if let Some(s) = cfg.subscriptions.iter().find(|x| x.url == s.url) {
-                        store.upsert_calendar(cal::SUBSCRIPTIONS, &c3.url, &s.name, s.color.as_deref().unwrap_or(""), true, false).map_err(|e| format!("{e:#}"))?;
-                    }
-                    Ok("Saved".into())
-                });
-            } else {
-                let Ok(acct) = g.cfg().pim_account(&c3.account) else { return };
-                me.run("Saving", move || {
-                    thurn_mail::send::block_on(cal::set_calendar(&acct, &paths, &c3, &name_change, &color_change)).map(|_| "Saved".into()).map_err(|e| format!("{e:#}"))
-                });
-            }
+            let cfg = g.cfg();
+            let config = c3.is_subscription();
+            let job = move || collections::update(&cfg, &paths, &c3, &name_change, &color_change).map_err(|e| format!("{e:#}"));
+            if config { me.run_config("Saving", job); } else { me.run("Saving", job); }
         });
         dlg.present();
     }
@@ -345,20 +321,10 @@ impl CalendarWin {
             let (Some(me), Ok(1)) = (w.upgrade(), r) else { return };
             let Some(g) = me.gui() else { return };
             let paths = g.paths.clone();
-            if c2.is_subscription() {
-                let cfg = g.cfg();
-                let Some(s) = cal::subscription(&cfg, &c2).cloned() else { return };
-                me.run_config("Unsubscribing", move || {
-                    let cfg = thurn_app::accounts::remove_subscription(&paths.config_file, &s.name).map_err(|e| format!("{e:#}"))?;
-                    let _ = thurn_mail::send::block_on(cal::sync_subscriptions(&cfg, &paths, false));
-                    Ok(format!("Unsubscribed from {}", s.name))
-                });
-            } else {
-                let Ok(acct) = g.cfg().pim_account(&c2.account) else { return };
-                me.run("Deleting", move || {
-                    thurn_mail::send::block_on(cal::delete_calendar(&acct, &paths, &c2, true)).map(|_| format!("Deleted {}", c2.name)).map_err(|e| format!("{e:#}"))
-                });
-            }
+            let cfg = g.cfg();
+            let config = c2.is_subscription();
+            let job = move || collections::remove(&cfg, &paths, &c2).map_err(|e| format!("{e:#}"));
+            if config { me.run_config("Unsubscribing", job); } else { me.run("Deleting", job); }
         });
     }
 
@@ -402,8 +368,7 @@ impl CalendarWin {
                 crate::dialogs::clear_box(&targets);
                 let Some(key) = accts.get(which.selected() as usize) else { return };
                 let Ok(account) = cfg.pim_account(key) else { return };
-                if key == thurn_app::config::LOCAL_PIM || graph_calendar::uses_graph(&account) || cal::google_dav(&account)
-                    || (kind==cal::CollectionKind::Tasks && cal::task_service(&account).is_some_and(cal::Service::native_tasks)) {
+                if !collections::needs_location(&account, kind) {
                     selected.replace(Some(None));
                     ready();
                     return;
@@ -412,7 +377,7 @@ impl CalendarWin {
                 targets.append(&status);
                 let (paths, ready, selected, status) = (paths.clone(), ready.clone(), selected.clone(), status.downgrade());
                 glib::spawn_future_local(async move {
-                    let result = gio::spawn_blocking(move || thurn_mail::send::block_on(cal::creation_targets_for(&account, &paths,kind))).await;
+                    let result = gio::spawn_blocking(move || collections::creation_targets(&account, &paths, kind)).await;
                     let Some(status) = status.upgrade() else { return };
                     let Some(targets) = status.parent().and_downcast::<gtk::Box>() else { return };
                     let choices = match result {
@@ -454,10 +419,9 @@ impl CalendarWin {
                 }
             }));
             me.run_job("Creating collection", None, after, false, move || {
-                let result = thurn_mail::send::block_on(cal::create_collection(&acct, &paths, kind, target.as_deref(), &n, &c));
-                result.map(|cal| {
-                    let _ = created.set(cal.task_list_id());
-                    format!("Created {} · {}", cal.name, cal.contents())
+                collections::create(&acct, &paths, kind, target.as_deref(), &n, &c).map(|(id, message)| {
+                    let _ = created.set(id);
+                    message
                 }).map_err(|e| format!("{e:#}"))
             });
         });
@@ -494,8 +458,7 @@ impl CalendarWin {
             let (paths, c) = (paths.clone(), hex(&color.rgba()));
             d2.close();
             me.run_config("Subscribing", move || {
-                let cfg = thurn_app::accounts::add_subscription(&paths.config_file, &n, &u, Some(&c), Some(&r)).map_err(|e| format!("{e:#}"))?;
-                thurn_mail::send::block_on(cal::sync_subscriptions(&cfg, &paths, true)).map(|_| format!("Subscribed to {n}")).map_err(|e| format!("{e:#}"))
+                collections::subscribe(&paths, &n, &u, &c, &r).map_err(|e| format!("{e:#}"))
             });
         });
         dlg.present();

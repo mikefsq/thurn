@@ -1,23 +1,28 @@
 //! Manage Calendars and Lists, and changes to one calendar.
+use thurn_app::events::collections::{self, Action};
 use super::{dialogs::{self, on, parent}, editor::{fields, hex, leave}, feed, jobs, sharing, ui, window};
 use crate::{Gui, addresses::strings, windows::Frame};
 use slint::{ModelRc, VecModel};
 use std::rc::Rc;
-use thurn_app::{accounts, runtime};
-use thurn_mail::send::block_on;
+use thurn_app::runtime;
 use thurn_pim::calendar::{self as cal, Calendar, CollectionKind::{self, Events, Tasks}, Service};
-use thurn_store::store::Store;
 
 crate::screen!(crate::ui::calendar => ManageWindow, CalendarInfo);
 
-const INFO: &str = "Info…";
-const SHARING: &str = "Sharing…";
-const PAUSE: &str = "Pause Sync…";
-const RESUME: &str = "Resume Sync";
-const JOIN: &str = "Subscribe…";
-const LEAVE: &str = "Unsubscribe…";
-const LEAVE_GOOGLE: &str = "Remove from Google Calendar…";
-const DEFAULT: &str = "Set Provider Default…";
+fn label(action: Action) -> &'static str {
+    match action {
+        Action::Info => "Info…",
+        Action::Sharing => "Sharing…",
+        Action::Pause => "Pause Sync…",
+        Action::Resume => "Resume Sync",
+        Action::Join => "Subscribe…",
+        Action::Leave | Action::RemoveSubscription => "Unsubscribe…",
+        Action::LeaveGoogle => "Remove from Google Calendar…",
+        Action::ProviderDefault => "Set Provider Default…",
+        Action::DeleteList => "Delete List…",
+        Action::DeleteCalendar => "Delete Calendar…",
+    }
+}
 
 pub fn manage(g: &Gui) {
     let Ok(d) = ui::ManageWindow::new() else { return };
@@ -82,7 +87,7 @@ pub fn manage(g: &Gui) {
             let Ok(a) = g.cfg().pim_account(&account) else { return };
             if let Some(panel) = panel.upgrade() { panel.close(); }
             let paths = g.paths.clone();
-            jobs::run(&g, "Undoing task change", move || block_on(cal::undo_task_change(&a, &paths, &id)).map(|_| "Task change undone".to_owned()).map_err(|e| format!("{e:#}")));
+            jobs::run(&g, "Undoing task change", move || thurn_app::events::tasks::undo(&a, &paths, &id));
         });
     }));
     let cals: Rc<Vec<_>> = Rc::new(shown.into_iter().map(|(_, c)| c).collect());
@@ -109,16 +114,16 @@ pub fn manage(g: &Gui) {
     d.on_default_tasks(default(Tasks));
     let (weak, panel) = (g.weak(), Rc::downgrade(&frame));
     d.on_act(move |i, action| if let (Some(g), Some(panel), Some(c)) = (weak.upgrade(), panel.upgrade(), cals.get(i as usize)) {
+        let (primary, more) = collections::actions(&g.cfg(), c);
+        let Some(selected) = primary.into_iter().chain(more).find(|&a| label(a) == action.as_str()) else { return };
         panel.close();
-        match action.as_str() {
-            INFO => info(&g, c),
-            SHARING => sharing::sharing(&g, c),
-            PAUSE | RESUME => toggle_sync(&g, c),
-            // A subscription by address has its own Unsubscribe.
-            LEAVE if c.is_subscription() => delete(&g, c),
-            JOIN | LEAVE | LEAVE_GOOGLE => toggle_membership(&g, c),
-            DEFAULT => provider_default(&g, c),
-            _ => delete(&g, c),
+        match selected {
+            Action::Info => info(&g, c),
+            Action::Sharing => sharing::sharing(&g, c),
+            Action::Pause | Action::Resume => toggle_sync(&g, c),
+            Action::Join | Action::Leave | Action::LeaveGoogle => toggle_membership(&g, c, selected == Action::Join),
+            Action::ProviderDefault => provider_default(&g, c),
+            Action::RemoveSubscription | Action::DeleteList | Action::DeleteCalendar => delete(&g, c),
         }
     });
 }
@@ -136,17 +141,7 @@ fn row(g: &Gui, heading: &str, c: &Calendar) -> ui::CollectionRow {
         else if c.details.rights.read == Some(false) { "No access" } else { "Sync enabled" };
     let owner = if c.details.owned == Some(true) { "You" } else { c.details.owner.as_deref().or(c.remote_label()).unwrap_or("Unknown") };
     let remote = !c.is_local() && !c.is_subscription();
-    let mut actions = vec![INFO];
-    if remote && !c.details.service.native_tasks() { actions.push(SHARING); }
-    if c.is_subscription() { actions.push(LEAVE); }
-    else if c.can_delete() { actions.push(if c.has_tasks() && !c.has_events() { "Delete List…" } else { "Delete Calendar…" }); }
-    let mut more = vec![];
-    if remote {
-        more.push(if c.sync_enabled { PAUSE } else { RESUME });
-        if c.details.service == Service::Jmap && c.details.subscribed.is_some() { more.push(if c.details.subscribed == Some(true) { LEAVE } else { JOIN }); }
-        else if (c.delegated || c.details.owned == Some(false)) && cfg.pim_account(&c.account).is_ok_and(|a| cal::google_dav(&a)) { more.push(LEAVE_GOOGLE); }
-    }
-    if c.details.service == Service::Jmap && c.can_add() && c.details.default_calendar != Some(true) { more.push(DEFAULT); }
+    let (actions, more) = collections::actions(&cfg, c);
     let kind = |kind: CollectionKind, used: bool, shown: bool, saved: &Option<String>, title: &str| {
         let active = saved.as_deref() == Some(&c.preference_key());
         ui::ShowRow {
@@ -155,7 +150,7 @@ fn row(g: &Gui, heading: &str, c: &Calendar) -> ui::CollectionRow {
             can_default: !active,
         }
     };
-    let texts = |list: Vec<&str>| strings(list.into_iter().map(str::to_owned));
+    let texts = |list: Vec<Action>| strings(list.into_iter().map(|a| label(a).to_owned()));
     ui::CollectionRow {
         heading: heading.into(),
         name: feed::calendar_label(g, c).into(),
@@ -210,19 +205,9 @@ pub fn info(g: &Gui, c: &Calendar) {
         if c.color.eq_ignore_ascii_case(&colour) { colour.clear(); }
         if name.is_empty() && colour.is_empty() { return; }
         let (cfg, paths, c) = (g.cfg(), g.paths.clone(), c.clone());
-        if c.is_subscription() {
-            let Some(s) = cal::subscription(&cfg, &c).cloned() else { return };
-            return jobs::run_config(g, "Saving", move || (|| {
-                let cfg = accounts::set_subscription(&paths.config_file, &s.name, &name, &colour)?;
-                // The cache follows at once, without a new download.
-                if let Some(s) = cfg.subscriptions.iter().find(|x| x.url == s.url) {
-                    Store::open(&paths)?.upsert_calendar(cal::SUBSCRIPTIONS, &c.url, &s.name, s.color.as_deref().unwrap_or(""), true, false)?;
-                }
-                anyhow::Ok("Saved".to_owned())
-            })().map_err(|e| format!("{e:#}")));
-        }
-        let Ok(account) = cfg.pim_account(&c.account) else { return };
-        jobs::run(g, "Saving", move || block_on(cal::set_calendar(&account, &paths, &c, &name, &colour)).map(|_| "Saved".into()).map_err(|e| format!("{e:#}")));
+        let config = c.is_subscription();
+        let job = move || collections::update(&cfg, &paths, &c, &name, &colour).map_err(|e| format!("{e:#}"));
+        if config { jobs::run_config(g, "Saving", job); } else { jobs::run(g, "Saving", job); }
     }));
 }
 
@@ -240,16 +225,9 @@ pub fn delete(g: &Gui, c: &Calendar) {
     g.confirm_in(parent(g).as_ref(), &title, &detail, button, move || {
         let Some(g) = weak.upgrade() else { return };
         let (cfg, paths) = (g.cfg(), g.paths.clone());
-        if c.is_subscription() {
-            let Some(s) = cal::subscription(&cfg, &c).cloned() else { return };
-            return jobs::run_config(&g, "Unsubscribing", move || {
-                let cfg = accounts::remove_subscription(&paths.config_file, &s.name).map_err(|e| format!("{e:#}"))?;
-                let _ = block_on(cal::sync_subscriptions(&cfg, &paths, false));
-                Ok(format!("Unsubscribed from {}", s.name))
-            });
-        }
-        let Ok(account) = cfg.pim_account(&c.account) else { return };
-        jobs::run(&g, "Deleting", move || block_on(cal::delete_calendar(&account, &paths, &c, true)).map(|_| format!("Deleted {}", c.name)).map_err(|e| format!("{e:#}")));
+        let config = c.is_subscription();
+        let job = move || collections::remove(&cfg, &paths, &c).map_err(|e| format!("{e:#}"));
+        if config { jobs::run_config(&g, "Unsubscribing", job); } else { jobs::run(&g, "Deleting", job); }
     });
 }
 
@@ -260,7 +238,7 @@ fn provider_default(g: &Gui, c: &Calendar) {
             let Some(g) = weak.upgrade() else { return };
             let Ok(a) = g.cfg().pim_account(&c.account) else { return };
             let paths = g.paths.clone();
-            jobs::run(&g, "Changing provider default", move || block_on(cal::set_provider_default(&a, &paths, &c)).map(|_| format!("Provider default · {}", c.name)).map_err(|e| format!("{e:#}")));
+            jobs::run(&g, "Changing provider default", move || collections::provider_default(&a, &paths, &c).map_err(|e| format!("{e:#}")));
         });
 }
 
@@ -273,21 +251,15 @@ fn toggle_sync(g: &Gui, c: &Calendar) {
             if pause && g.choose(parent(&g).as_ref(), "Pause sync on this device?",
                 "Hide this collection and stop reminders here. Your subscription, shared access and other devices stay unchanged.", &["Cancel", "Pause Sync"], None).await != 1 { return; }
             let paths = g.paths.clone();
-            jobs::run(&g, "Updating sync", move || {
-                Store::open(&paths).and_then(|s| s.set_calendar_sync(&c, !pause)).map_err(|e| e.to_string())?;
-                if pause { return Ok(format!("Sync paused · {}", c.name)); }
-                block_on(cal::sync(&a, &paths)).map_err(|e| format!("Sync enabled. Refresh failed. {e:#}"))?;
-                Ok(format!("Sync resumed · {}", c.name))
-            });
+            jobs::run(&g, "Updating sync", move || collections::set_sync(&a, &paths, &c, !pause).map_err(|e| format!("{e:#}")));
         });
     });
 }
 
-fn toggle_membership(g: &Gui, c: &Calendar) {
+fn toggle_membership(g: &Gui, c: &Calendar, join: bool) {
     let Ok(a) = g.cfg().pim_account(&c.account) else { return };
     let (paths, name, c) = (g.paths.clone(), feed::calendar_label(g, c), c.clone());
-    let join = c.details.subscribed == Some(false);
-    confirm_membership(g, name, join, move || block_on(cal::change_membership(&a, &paths, &c, join)));
+    confirm_membership(g, name, join, move || collections::membership(&a, &paths, collections::Membership::Calendar(&c), join));
 }
 
 pub fn confirm_membership(g: &Gui, name: String, join: bool, change: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {

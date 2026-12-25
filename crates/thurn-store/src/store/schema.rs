@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 11;
+pub(super) const SCHEMA_REVISION: i64 = 13;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -650,6 +650,52 @@ pub(super) fn update_schema(db: &Connection) -> Result<()> {
     db.execute_batch(outbox::SCHEMA)?;
     if !has("outbox", "retry_at")? {
         db.execute_batch("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // Persistent triggers cover writes from every client, including imports
+    // and CLI changes. Rollback also rolls back the corresponding counters.
+    for (table, area, condition) in [
+        ("message_marks", "annotations", "1"),
+        ("vip_senders", "annotations", "1"),
+        ("blocked", "annotations", "1"),
+        ("muted", "annotations", "1"),
+        ("books", "contacts", "r.account='#local-pim'"),
+        ("cards", "contacts", "EXISTS(SELECT 1 FROM books WHERE id=r.book AND account='#local-pim')"),
+        ("calendars", "collections", "1"),
+        ("events", "tasks", "instr(upper(r.data),'BEGIN:VTODO')>0"),
+        ("task_bindings", "tasks", "1"),
+        ("account_state", "mail", "r.key='mail.preferences.v1'"),
+        ("account_state", "tasks", "r.key GLOB 'task.workflow.v1.*' OR r.key IN ('tasks.definitions.v1','tasks.window.v1')"),
+    ] {
+        for op in ["INSERT","UPDATE","DELETE"] {
+            let test=match op {
+                "INSERT"=>condition.replace("r.","NEW."),
+                "DELETE"=>condition.replace("r.","OLD."),
+                _=>{
+                    // A provider refresh often writes the same row or only updates
+                    // its ETag, CTag or sync token. Those writes cannot change a snapshot.
+                    let columns: &[&str]=match table {
+                        "calendars"=>&["id","account","url","name","color","readonly","delegated","components","details","visible","sync_enabled"],
+                        "account_state"=>&["account","key","value"],
+                        "events"=>&["calendar","url","data"],
+                        "cards"=>&["book","url","data"],
+                        "books"=>&["id","account","url","name"],
+                        "task_bindings"=>&["list_id","address","uid","task_id","account"],
+                        _=>&[],
+                    };
+                    let changed=columns.iter().map(|c|format!("OLD.{c} IS NOT NEW.{c}")).collect::<Vec<_>>().join(" OR ");
+                    let relevant=format!("({}) OR ({})",condition.replace("r.","NEW."),condition.replace("r.","OLD."));
+                    if changed.is_empty(){ relevant }else{format!("({changed}) AND ({relevant})")}
+                },
+            };
+            db.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS private_{area}_{table}_{op};
+                 CREATE TRIGGER private_{area}_{table}_{op} AFTER {op} ON {table}
+                 WHEN {test} BEGIN
+                     INSERT INTO meta(key,value) VALUES('private.revision.{area}',1)
+                     ON CONFLICT(key) DO UPDATE SET value=value+1;
+                 END;"
+            ))?;
+        }
     }
     Ok(())
 }

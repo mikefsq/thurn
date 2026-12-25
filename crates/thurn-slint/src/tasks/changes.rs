@@ -1,16 +1,9 @@
 //! Save, undo, complete, delete and move. One worker at a time.
 use super::*;
 
-pub struct Undo {
-    receipt: cal::TaskReceipt,
-    pub tag: Option<organize::TagUndo>,
-    review: Option<String>,
-    today: Vec<(String, bool)>,
-}
+use thurn_app::tasks::persistence::{self, Batch, Saved};
 
-pub(super) fn move_target(from: &Calendar, to: &Calendar) -> bool {
-    to.account == from.account && to.can_create_task() && to.details.service == from.details.service && to.id != from.id
-}
+pub(super) use thurn_app::tasks::moving::move_target;
 
 impl TaskWindow {
     pub(super) fn ready(&self) -> bool {
@@ -58,47 +51,28 @@ impl TaskWindow {
         if actions.is_empty() { return self.say("No changes to save."); }
         let Some(g) = self.gui.upgrade() else { return };
         if self.busy.get() { return; }
-        let folder = if matches!(actions.first(), Some(TaskAction::Create(_, _, flow)) if flow.project) {
-            self.prefs.borrow().view.strip_prefix("folder:").map(str::to_owned)
-        } else { None };
+        let batch = Batch::new(actions, project, destination, &self.prefs.borrow().view, self.reviewing.borrow().as_deref());
         let from_outline = self.outline_focused();
         // Remember the position among matches, not the absolute row. Filing can
         // also remove a parent that was shown only to give this task context.
         let position = self.window.global::<TaskEditor>().get_form().inbox_position;
-        let filing = (position > 0 && matches!(actions.as_slice(), [TaskAction::Edit(row, _, flow)]
-            if row.workflow.inbox && !flow.inbox)).then_some(position);
-        let review = self.reviewing.borrow().clone().filter(|id| {
-            self.prefs.borrow().view == "Review" && actions.iter().any(|a| {
-                matches!(a, TaskAction::Edit(r, _, flow) if r.id() == *id && r.workflow.review != flow.review)
-            })
-        });
-        let today: Vec<_> = if self.prefs.borrow().view == "Today" {
-            actions.iter().filter_map(|a| match a {
-                TaskAction::Change(row, TaskChange::SetDone(done)) => Some((row.id(), *done)),
-                _ => None,
-            }).collect()
-        } else { vec![] };
+        let filing = (position > 0 && batch.filing).then_some(position);
         self.working(true);
         // Show the check mark as soon as the write starts.
-        for (id, done) in &today { self.show_done(id, *done); }
+        for (id, done) in &batch.today { self.show_done(id, *done); }
         self.say("Saving…");
-        let (paths, cfg, weak) = (g.paths.clone(), g.cfg(), Rc::downgrade(self));
-        thurn_app::runtime::spawn(async move {
-            let result = thurn_app::jobs::work("task-save", move || {
-                cal::save_task_batch(&paths, &cfg, &actions, project.as_deref(), destination.as_ref()).map_err(|e| format!("{e:#}"))
-            }).await.and_then(|r| r);
+        let weak = Rc::downgrade(self);
+        g.save_task_edit(batch, self.undo.clone(), move |result| {
             let Some(w) = weak.upgrade() else { return };
             w.working(false);
             match result {
-                Ok(receipt) => w.saved(receipt, another, folder, review, today, from_outline, filing, after),
+                Ok(saved) => w.saved(saved, another, from_outline, filing, after),
                 Err(error) => w.save_failed(&error, from_outline),
             }
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn saved(self: &Rc<Self>, receipt: cal::TaskReceipt, another: bool, folder: Option<String>, review: Option<String>,
-        today: Vec<(String, bool)>, from_outline: bool, filing: Option<i32>, after: impl FnOnce(&Rc<Self>))
+    fn saved(self: &Rc<Self>, saved: Option<Saved>, another: bool, from_outline: bool, filing: Option<i32>, after: impl FnOnce(&Rc<Self>))
     {
         let Some(g) = self.gui.upgrade() else { return };
         let mail = self.mail_origin.borrow().is_some();
@@ -106,20 +80,12 @@ impl TaskWindow {
         self.end_capture();
         self.inline_edit.set(false);
         self.dirty.set(false);
-        if receipt.is_empty() {
+        let Some(Saved {created, remote, today, folder}) = saved else {
             self.reload();
             return self.say("No changes to save.");
-        }
-        let created = receipt.selected.clone();
-        let remote = !receipt.operations.is_empty();
-        for (account, _) in &receipt.operations { g.calendar_sync.request_for(account.clone()); }
+        };
         let completing = !today.is_empty();
         self.acknowledge(&today, false);
-        {
-            let mut history = self.undo.borrow_mut();
-            history.push(Undo { receipt, tag: None, review, today });
-            if history.len() > 50 { history.remove(0); }
-        }
         self.window.global::<TaskShell>().set_can_undo(true);
         after(self);
         if let (Some(id), Some(folder)) = (&created, folder) {
@@ -184,67 +150,45 @@ impl TaskWindow {
     fn updated(self: &Rc<Self>, g: &Gui) {
         g.tasks_changed();
         self.reload();
-        g.refresh_reminders();
-        thurn_app::runtime::wake();
     }
 
     pub(super) fn undo(self: &Rc<Self>) {
         if !self.ready() { return; }
         let Some(g) = self.gui.upgrade() else { return };
-        let Some(Undo { receipt, tag, review, today }) = self.undo.borrow_mut().pop() else {
+        if self.undo.is_empty() {
             return self.say("No more changes here. Manage Lists shows recent synced changes.");
-        };
+        }
         self.working(true);
         self.say("Undoing change…");
-        let (paths, cfg, weak) = (g.paths.clone(), g.cfg(), Rc::downgrade(self));
-        thurn_app::runtime::spawn(async move {
-            let done = thurn_app::jobs::work("task-undo", move || {
-                let result = receipt.undo(&paths, &cfg).map_err(|e| format!("{e:#}"));
-                (receipt, result)
-            }).await;
+        let weak = Rc::downgrade(self);
+        g.clone().undo_task_edit(self.undo.clone(), move |result| {
             let Some(w) = weak.upgrade() else { return };
             w.working(false);
-            let success = matches!(done, Ok((_, Ok(_))));
-            if success {
-                if let Some(delta) = &tag { w.restore_tag(delta); }
-                if review.is_some() && w.prefs.borrow().view == "Review" { w.reviewing.replace(review.clone()); }
-                w.acknowledge(&today, true);
+            if let Ok(restored) = &result {
+                if let Some(delta) = &restored.tag { w.restore_tag(delta); }
+                if restored.review.is_some() && w.prefs.borrow().view == "Review" {
+                    w.reviewing.replace(restored.review.clone());
+                }
+                w.acknowledge(&restored.today, true);
             }
             w.updated(&g);
-            if success && !today.is_empty() && w.prefs.borrow().view == "Today" {
-                w.redraw(&today.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
-                w.focus_selection();
-            }
-            match done {
-                Ok((receipt, Ok(reversed))) => {
-                    for (account, _) in &receipt.operations { g.calendar_sync.request_for(account.clone()); }
-                    if reversed.is_empty() {
-                        w.say("Change undone");
-                    } else {
-                        // Coalesced drafts have one confirmed server edit. Its reversal
-                        // also covers earlier receipts for that ID.
-                        w.undo.borrow_mut().retain_mut(|entry| {
-                            entry.receipt.operations.retain(|(_, id)| !reversed.contains(id));
-                            !entry.receipt.is_empty()
-                        });
-                        w.say("Change undone on this device · queued for sync");
+            match result {
+                Ok(restored) => {
+                    if !restored.today.is_empty() && w.prefs.borrow().view == "Today" {
+                        w.redraw(&restored.today.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
+                        w.focus_selection();
                     }
-                }
-                Ok((receipt, Err(e))) => {
-                    w.undo.borrow_mut().push(Undo { receipt, tag, review, today });
-                    w.say(&e);
+                    w.say(if restored.remote { "Change undone on this device · queued for sync" } else { "Change undone" });
                 }
                 Err(e) => w.say(&e),
             }
-            w.window.global::<TaskShell>().set_can_undo(!w.undo.borrow().is_empty());
+            w.window.global::<TaskShell>().set_can_undo(!w.undo.is_empty());
         });
     }
 
     fn acknowledge(&self, changes: &[(String, bool)], undo: bool) {
-        if self.prefs.borrow().view != "Today" { return; }
-        let mut held = self.acknowledged.borrow_mut();
-        for (id, done) in changes {
-            if *done != undo { held.insert(id.clone()); } else { held.remove(id); }
+        if self.prefs.borrow().view == "Today" {
+            persistence::acknowledge(&mut self.acknowledged.borrow_mut(), changes, undo);
         }
     }
 
@@ -284,24 +228,10 @@ impl TaskWindow {
         if !self.ready() { return; }
         let ids = self.selected();
         if ids.is_empty() { return self.say("Select a task to delete."); }
-        let m = self.model();
-        let remove = if tree { m.branch(&ids) } else { ids };
-        let set: HashSet<_> = remove.iter().copied().collect();
-        let mut actions = Vec::new();
-        if !tree {
-            for (i, ctx) in m.context.iter().enumerate() {
-                if set.contains(&i) || !ctx.parent.is_some_and(|p| set.contains(&p)) { continue; }
-                let mut parent = ctx.parent;
-                while let Some(p) = parent.filter(|p| set.contains(p)) { parent = m.context[p].parent; }
-                let row = &m.items[i];
-                let edit = TaskEdit { parent: Some(parent.map(|p| m.items[p].task.binding.clone())), ..Default::default() };
-                actions.push(TaskAction::Edit(Box::new(row.clone()), edit, row.workflow.clone()));
-            }
-        }
+        let (count, actions) = self.model().delete_actions(ids, tree);
         let detail = if tree { "All descendants will also be removed." } else { "Surviving children will move up to the nearest remaining parent." };
-        actions.extend(remove.iter().rev().map(|&i| TaskAction::Change(Box::new(m.items[i].clone()), TaskChange::Delete)));
         let weak = Rc::downgrade(self);
-        self.confirm(&format!("Delete {} task(s)?", remove.len()), &format!("{detail} Some providers cannot undo deletion."), "Delete",
+        self.confirm(&format!("Delete {} task(s)?", count), &format!("{detail} Some providers cannot undo deletion."), "Delete",
             move || if let Some(w) = weak.upgrade() && w.ready() { w.submit(actions, false); });
     }
 
@@ -309,21 +239,12 @@ impl TaskWindow {
         if !self.ready() { return; }
         let ids = self.selected();
         let m = self.model();
-        let Some(&first) = ids.first() else { return };
-        let c = &m.lists[m.index(m.items[first].task.calendar)];
-        let (names, lists): (Vec<_>, Vec<_>) = m.lists.iter().enumerate()
-            .filter(|(_, l)| move_target(c, l))
-            .map(|(i, l)| (m.labels[i].clone(), l.task_list_id())).unzip();
+        let (names, lists): (Vec<_>, Vec<_>) = m.move_targets(&ids).into_iter().unzip();
         if names.is_empty() { return self.say("No other writable list on this account."); }
         self.choose_place("Move to List", "Move selected tasks and their descendants to", names, "Move selected branches", move |w, n| {
             if !w.ready() { return; }
             let Some(&list) = lists.get(n) else { return };
-            let mut end = 0;
-            let actions = ids.iter().filter_map(|&i| {
-                if i < end { return None; }
-                end = m.context[i].end;
-                Some(TaskAction::Move(Box::new(m.items[i].clone()), list))
-            }).collect();
+            let actions = m.move_list_actions(&ids, list);
             w.submit(actions, false);
         });
     }
@@ -335,27 +256,9 @@ impl TaskWindow {
     }
 
     pub(super) fn check_field(&self, ids: &[usize], field: &str) -> bool {
-        if ids.is_empty() {
-            self.say("Select at least one task.");
+        if let Err(err) = self.model().check_field(ids, field) {
+            self.say(&err.to_string());
             return false;
-        }
-        let m = self.model();
-        for &i in ids {
-            let t = &m.items[i].task;
-            let index = m.index(t.calendar);
-            let list = &m.lists[index];
-            if let Err(err) = t.check_edit(list) {
-                self.say(&format!("{field} · {} · {err}", m.labels[index]));
-                return false;
-            }
-            if !list.task_capabilities().is_some_and(|cap| match field {
-                "Tags" => cap.categories,
-                "Project" => cap.hierarchy,
-                _ => true,
-            }) {
-                self.say(&format!("{field} unavailable in {}. Select tasks from supported lists.", m.labels[index]));
-                return false;
-            }
         }
         true
     }
@@ -369,18 +272,7 @@ impl TaskWindow {
             _ => {}
         }
         if !self.ready() { return; }
-        let m = self.model();
-        let actions = self.selected().into_iter().filter_map(|i| {
-            let row = &m.items[i];
-            let mut w = row.workflow.clone();
-            match kind {
-                "inbox" => w.inbox = true,
-                "flag" => w.flagged = true,
-                "unflag" => w.flagged = false,
-                _ => w.inbox = false,
-            }
-            (w != row.workflow).then(|| TaskAction::Edit(Box::new(row.clone()), TaskEdit::default(), w))
-        }).collect();
+        let actions = self.model().adjust_actions(&self.selected(), kind);
         self.submit(actions, false);
     }
 }

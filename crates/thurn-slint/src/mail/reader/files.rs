@@ -3,9 +3,9 @@ use super::pane::{Pane, model, on};
 use crate::{Gui, shared_files, ui::mail::{File, Scan, SharedFile, Tone}, windows::Frame};
 use slint::Model;
 use std::{cell::{Cell, RefCell}, rc::Rc, time::{Duration, SystemTime}};
-use thurn_app::{config::{ClamMode, Config}, jobs, mailbox::scans::Target, reader::ScanBanner, runtime, sidebar::size_text};
-use thurn_mail::{filters::{AttachmentAccess, attachment_access, UNSCANNED_WARNING, malware_warning}, sharing::Link, sync::Cmd};
-use thurn_store::{attachments::{self, Attachment, save_only}, store::Store};
+use thurn_app::{config::ClamMode, mailbox::scans::Target, reader::ScanBanner, runtime, sidebar::size_text};
+use thurn_mail::{filters::{UNSCANNED_WARNING, malware_warning}, sharing::Link};
+use thurn_store::{attachments::{Attachment, save_only}, store::Store};
 
 #[derive(Default)]
 pub struct State {
@@ -188,7 +188,7 @@ impl Pane {
     fn access(&self, index: usize, save: bool) {
         let item = self.files.items.borrow().get(index).cloned();
         let (Some(a), Some(g), Some(frame)) = (item, self.gui.upgrade(), self.frame.upgrade()) else { return };
-        let Some(raw) = message_bytes(&g, self.files.id.get(), a.on_server) else { return };
+        let Some(raw) = g.attachment_bytes(self.files.id.get(), a.on_server) else { return };
         runtime::spawn(async move {
             if let Err(e) = access(&g, &frame, raw, &a, save).await { g.status(&format!("{e:#}"), true); }
         });
@@ -200,13 +200,10 @@ impl Pane {
         let (Some(a), Some(g)) = (item, self.gui.upgrade()) else { return };
         let (id, hash) = (self.files.id.get(), self.files.hash.borrow().clone());
         if self.files.decrypted.get() { return g.status("decrypted attachments aren't written to disk for dragging; use Save As", true); }
-        if a.on_server || id >= 0 && g.cfg().filters.virus != ClamMode::Off && g.store.is_partial(id).unwrap_or(true) {
-            if let Ok(Some(account)) = g.store.account_of(id) { g.engine.send(&account, Cmd::Complete(id)); }
-            return g.status("Downloading the attachment. Try again in a moment.", false);
-        }
+        if g.attachment_pending(id, a.on_server) { return; }
         let (file, paths) = (g.files.borrow().get(&id).cloned(), g.paths.clone());
         runtime::spawn(async move {
-            let result = jobs::work("drag", move || drag_copy(&paths, id, a.index, file, &hash)).await;
+            let result = thurn_app::jobs::work("drag", move || drag_copy(&paths, id, a.index, file, &hash)).await;
             match result {
                 // The button may be up again by now.
                 Ok(Ok(path)) => { crate::system::macos::drag_files(&[path]); }
@@ -240,92 +237,27 @@ impl Pane {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-pub fn drag_copy(paths: &thurn_base::Paths, id: i64, index: usize, file: Option<std::sync::Arc<Vec<u8>>>, hash: &str) -> anyhow::Result<std::path::PathBuf> {
-    use {std::sync::Arc, thurn_mail::filters::attachment_access_with, thurn_store::store::digest};
-    let store = Store::open_reader(paths)?;
-    let raw = match file {
-        Some(raw) => raw,
-        None => Arc::new(store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?),
-    };
-    let raw = thurn_mail::crypto::for_drag(&raw)?;
-    anyhow::ensure!(digest(&raw) == hash, "Message changed. Reopen it before dragging.");
-    let cfg = Config::load(&paths.config_file)?;
-    anyhow::ensure!(attachment_access_with(&cfg, &store, &raw, || false)? == AttachmentAccess::Allowed, "Scan the message before dragging an attachment.");
-    attachments::drag(&raw, index, &paths.tmp())
-}
+pub use thurn_app::reader::attachments::drag_copy;
 
-/// Bytes for display. Decrypted ones stay in memory.
-fn message_bytes(g: &Gui, id: i64, on_server: bool) -> Option<Vec<u8>> {
-    if let Some(raw) = g.files.borrow().get(&id) { return Some(raw.as_ref().clone()); }
-    if on_server || g.cfg().filters.virus != ClamMode::Off && g.store.is_partial(id).unwrap_or(false) {
-        if let Ok(Some(account)) = g.store.account_of(id) { g.engine.send(&account, Cmd::Complete(id)); }
-        g.status("downloading the attachment — try again in a moment", false);
-        return None;
-    }
-    let raw = g.store.load_body(id).ok().flatten()?;
-    Some(thurn_mail::crypto::open_quiet(&raw).display.unwrap_or(raw))
-}
-
-/// The same bytes are checked and exported. None after Cancel or an error.
-async fn confirm(g: &Gui, frame: &Rc<Frame>, mut raw: Vec<u8>, name: &str, action: &str) -> Option<Vec<u8>> {
-    let mut confirmed = false;
-    loop {
-        let paths = g.paths.clone();
-        let checked = jobs::work("attachment", move || {
-            let cfg = Config::load(&paths.config_file)?;
-            let access = attachment_access(&cfg, &paths, &Store::open_reader(&paths)?, &raw)?;
-            anyhow::Ok((raw, access))
-        }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Attachment check interrupted")));
-        match checked {
-            Ok((bytes, access)) => {
-                if access == AttachmentAccess::Allowed || confirmed { return Some(bytes); }
-                let yes = format!("{action} Anyway");
-                if g.choose(Some(frame), &format!("{action} {name}?"), UNSCANNED_WARNING, &["Cancel", &yes], None).await != 1 { return None; }
-                // A detection can arrive while the question is open.
-                confirmed = true;
-                raw = bytes;
-            }
-            Err(e) => {
-                g.status(&format!("{e:#}"), true);
-                return None;
-            }
-        }
-    }
+async fn confirm(g: &Gui, frame: &Rc<Frame>, name: &str, action: &str) -> bool {
+    let yes = format!("{action} Anyway");
+    g.choose(Some(frame), &format!("{action} {name}?"), UNSCANNED_WARNING, &["Cancel", &yes], None).await == 1
 }
 
 async fn access(g: &Gui, frame: &Rc<Frame>, raw: Vec<u8>, a: &Attachment, save: bool) -> anyhow::Result<()> {
-    if !save {
-        let Some(raw) = confirm(g, frame, raw, &a.name, "Open").await else { return Ok(()) };
-        let path = attachments::open(&raw, a.index, &g.paths.tmp())?;
-        g.status(&format!("opened {}", path.display()), false);
-        return Ok(());
-    }
-    let Some(path) = g.save_download(Some(frame), "Save Attachment", &a.name).await else { return Ok(()) };
-    let Some(raw) = confirm(g, frame, raw, &a.name, "Save").await else { return Ok(()) };
-    match attachments::save_as(&raw, a.index, &path)? {
-        Some(warning) => g.status(warning, true),
-        None => g.status(&format!("saved {}", path.display()), false),
-    }
-    Ok(())
+    let (destination, action) = if save {
+        let Some(path) = g.save_download(Some(frame), "Save Attachment", &a.name).await else { return Ok(()) };
+        (Some(path), "Save")
+    } else { (None, "Open") };
+    g.access_file(raw, a.index, destination, async || confirm(g, frame, &a.name, action).await).await
 }
 
-/// Every attachment of the message into one folder.
 pub fn save_all(g: &Rc<Gui>, frame: &Rc<Frame>, id: i64) {
-    let Some(raw) = message_bytes(g, id, false) else { return };
-    let items = attachments::list(&raw);
-    if items.is_empty() { return g.status("this message has no attachments", false); }
-    if items.iter().any(|a| a.on_server) {
-        message_bytes(g, id, true);
-        return;
-    }
+    let Some(batch) = g.attachment_batch(id) else { return };
     let (g, frame) = (g.clone(), frame.clone());
     runtime::spawn(async move {
         let Some(dir) = g.pick_folder(Some(&frame), "Save Attachments Into", None).await else { return };
-        let Some(raw) = confirm(&g, &frame, raw, &format!("all {} attachments from this message", items.len()), "Save").await else { return };
-        for a in &items {
-            if let Err(e) = attachments::save(&raw, a.index, &dir) { return g.status(&format!("{}: {e}", a.name), true); }
-        }
-        let n = items.len();
-        g.status(&format!("saved {n} attachment{} in {}", if n == 1 { "" } else { "s" }, dir.display()), false);
+        let selection = batch.description();
+        g.export_attachments(batch, dir, async || confirm(&g, &frame, &selection, "Save").await).await;
     });
 }

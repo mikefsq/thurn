@@ -2,37 +2,71 @@ use super::*;
 use super::test_support::*;
 
 #[test]
-fn backup_preserves_legacy_dav_scope() -> Result<()> {
-    for legacy in [true, false] {
-        restore_secret("dav", "home", "saved", legacy, &mut Vec::new())?;
-        assert_eq!(crate::secrets::lookup_entry("dav", "home")?, Some(("saved".into(), legacy)));
+fn old_backups_never_replace_a_local_sign_in() -> Result<()> {
+    let p = tmp("restore-stale-token");
+    let spec = Spec { name: "home".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some("old-password".into()), ..Default::default() };
+    let config = legacy_account(&spec);
+    crate::secrets::set("password", "home", "current-password")?;
+    let current = TEST_TOKEN.replace("replacement", "refreshed");
+    let path = p.tokens().join("home.json");
+    write_private(&path, crate::oauth::encode_token(current.as_bytes())?.as_ref())?;
+    let before = std::fs::read(&path)?;
+    let key = store_key::Key::primary("home");
+    store_key::lock(&p)?.save(&key, serde_json::from_str(&current)?)?;
+    for version in 1..=3 {
+        let mut legacy = serde_json::json!({
+            "version": version, "config": config,
+            "tokens": {"home": TEST_TOKEN, "../escape": "stale"},
+            "secrets": {"password:home": "older-password", "dav:home": "old-dav"},
+            "scoped_contacts": ["home"]
+        });
+        if version == 3 { legacy["sharing"] = serde_json::to_value(crate::sharing::Accounts::load(&p)?)?; }
+        let file = p.data_dir.join("legacy.backup");
+        write_private(&file, &crate::secrets::seal_backup("legacy pass", &serde_json::to_vec(&legacy)?)?)?;
+        let (cfg, _) = import(&p, &file, "legacy pass", true)?;
+        assert!(cfg.plain_passwords().is_empty());
+        assert_eq!(crate::secrets::get("password", "home").as_deref(), Some("current-password"));
+        assert!(!crate::secrets::contains("dav", "home"));
+        assert_eq!(std::fs::read(&path)?, before);
+        assert_eq!(store_key::read(&p, &key)?.unwrap().token.bearer(), "refreshed");
+        assert!(!p.tokens().join("../escape.json").exists());
     }
     Ok(())
 }
+
 #[test]
-fn restore_skips_tokens_the_backup_has_no_account_for() {
-    let p = tmp("restore-stale-token");
-    let spec = Spec { name: "home".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some("test".into()), ..Default::default() };
-    check_and_write(&p.config_file, &legacy_account(&spec)).unwrap();
-    let config = std::fs::read_to_string(&p.config_file).unwrap();
-    // Legacy exports may include tokens for accounts already removed.
-    let bundle = Bundle {
-        version: 1,
-        config,
-        tokens: BTreeMap::from([("home".into(), TEST_TOKEN.into()), ("old".into(), "stale".into()), ("../escape".into(), "x".into())]),
-        secrets: BTreeMap::new(),
-        scoped_contacts: Vec::new(), sharing: None, storage_keys: BTreeMap::new(),
-    };
-    let (_, warnings) = restore_bundle(&p, bundle, true).unwrap();
-    assert_eq!(warnings.iter().filter(|w| w.starts_with("Skipped the sign-in token")).count(), 2, "{warnings:?}");
-    assert!(!p.tokens().join("home.json").exists());
-    assert_eq!(store_key::read(&p,&Key::primary("home")).unwrap().unwrap().token.bearer(), "replacement");
-    assert!(!p.tokens().join("old.json").exists());
-    assert!(!p.tokens().join("../escape.json").exists());
-    {
-        assert!(!std::fs::read_to_string(&p.config_file).unwrap().contains("password ="));
-        assert_eq!(crate::secrets::get("password", "home").as_deref(), Some("test"));
-    }
+fn export_removes_inline_and_command_credentials_in_every_account_section() -> Result<()> {
+    let p = tmp("inline-credentials-export");
+    let config = r#"
+# password = "sensitive-comment"
+[[account]]
+name = "mail"
+identity = [{address="user@example.org"}]
+imap = {host="imap.example.org", user="me"}
+auth = {method="password", password="sensitive-mail"}
+dav = {url="https://example.org/contacts", password="sensitive-dav"}
+cal = {url="https://example.org/calendar", password_cmd="sensitive-command"}
+[[account]]
+name = "api"
+identity = [{address="api@example.org"}]
+jmap = {url="https://api.example.org", user="api"}
+auth = {method="token", token="sensitive-token"}
+[[dav]]
+name = "other"
+kind = "caldav"
+url = "https://other.example.org"
+user = "me"
+password = "sensitive-other"
+"#;
+    check_and_write(&p.config_file, config)?;
+    let file = p.data_dir.join("test.backup");
+    export(&p, &file, "fixture-password")?;
+    let encrypted = std::fs::read(&file)?;
+    let plain = crate::secrets::open_backup("fixture-password", &encrypted)?;
+    assert!(!String::from_utf8_lossy(&plain).contains("sensitive-"));
+    assert_eq!(prepare_import(&file, "fixture-password")?.account_count(), 3);
+    assert_eq!(std::fs::read_to_string(&p.config_file)?, config);
+    Ok(())
 }
 
 #[test]
@@ -43,11 +77,9 @@ fn restore_validates_the_bundle_before_replacing_live_files() {
     let original = std::fs::read_to_string(&p.config_file).unwrap();
     write_private(&p.tokens().join("home.json"), b"existing").unwrap();
     let bundle = || Bundle {
-        version: 1,
+        version: 1, device: None,
         config: format!("# restored\n{original}"),
-        tokens: BTreeMap::from([("home".into(), TEST_TOKEN.into())]),
-        secrets: BTreeMap::new(),
-        scoped_contacts: Vec::new(), sharing: None, storage_keys: BTreeMap::new(),
+        sharing: None, storage_keys: BTreeMap::new(),
     };
     let mut invalid = bundle();
     invalid.version = 3;
@@ -72,24 +104,7 @@ imap={host="foreign.example.org",user="me"}
     assert!(error.to_string().contains("unsafe account key"));
     assert_eq!(std::fs::read_to_string(&p.config_file).unwrap(), original);
     assert_eq!(std::fs::read(p.tokens().join("home.json")).unwrap(), b"existing");
-    let mut ambiguous = bundle();
-    ambiguous.config += &legacy_account(&Spec { name: "home.graph-s".into(), ..spec });
-    ambiguous.tokens.insert("home.graph-s".into(), String::new());
-    assert!(restore_bundle(&p, ambiguous, true).is_err());
-    let mut blocked = bundle();
-    blocked.tokens.insert("home.graph-s".into(), TEST_TOKEN.into());
-    let destination = Key::primary("home").graph("s").unwrap().name();
-    let foreign = Entry::fresh(&Key::primary("other"), serde_json::from_str(TEST_TOKEN).unwrap());
-    let data = serde_json::to_string(&foreign).unwrap();
-    #[cfg(unix)]
-    crate::secrets::set(store_key::KIND, &destination, &data).unwrap();
-    #[cfg(windows)]
-    write_private(&p.credentials().join(format!("{destination}.json")), &crate::oauth::encode_token(data.as_bytes()).unwrap()).unwrap();
-    let error = restore_bundle(&p, blocked, true).err().unwrap();
-    assert!(error.to_string().contains("another account or purpose"));
-    assert!(store_key::read(&p, &Key::primary("home")).unwrap().is_none());
-    assert_eq!(std::fs::read_to_string(&p.config_file).unwrap(), original);
-    assert_eq!(std::fs::read(p.tokens().join("home.json")).unwrap(), b"existing");
+
 }
 
 #[test]
@@ -101,7 +116,12 @@ fn export_import_roundtrip() {
     let key = add(&p.config_file, &s).unwrap().accounts[0].name.clone();
     write_private(&p.tokens().join(format!("{key}.json")), crate::oauth::encode_token(TEST_TOKEN.as_bytes()).unwrap().as_ref()).unwrap();
     let file = p.data_dir.join("bundle.backup");
-    assert_eq!(export(&p, &file, "correct horse").unwrap(), 2);
+    assert_eq!(export(&p, &file, "correct horse").unwrap(), 0);
+    let plain = crate::secrets::open_backup("correct horse", &std::fs::read(&file).unwrap()).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(data["version"], 4);
+    assert!(data.get("tokens").is_none() && data.get("secrets").is_none());
+    assert!(!data.to_string().contains(secret) && !data.to_string().contains("replacement"));
     assert!(!std::fs::read(&file).unwrap().windows(secret.len()).any(|w| w == secret.as_bytes()), "encrypted");
 
     let q = tmp("import");
@@ -110,7 +130,7 @@ fn export_import_roundtrip() {
     assert_eq!(cfg.accounts[0].name, key);
     assert_eq!(cfg.accounts[0].label(), "a");
     assert!(!q.tokens().join(format!("{key}.json")).exists());
-    assert_eq!(store_key::read(&q,&Key::primary(&key)).unwrap().unwrap().token.bearer(), "replacement");
+    assert!(store_key::read(&q, &store_key::Key::primary(&key)).unwrap().is_none());
     assert!(import(&q, &file, "correct horse", false).is_err(), "no silent overwrite");
     #[cfg(unix)]
     {
@@ -163,8 +183,7 @@ fn storage_backup_rebinds_only_opted_in_keys_and_preserves_rules() -> Result<()>
     assert_eq!(&**s.secret(&target)?, secret);
     assert!(!String::from_utf8(previous)?.contains(secret));
     assert_ne!(s.key(&source), s.key(&target));
-    let legacy = Bundle { version: 2, config: std::fs::read_to_string(&source.config_file)?, tokens: BTreeMap::new(),
-        scoped_contacts: vec![], secrets: BTreeMap::new(), sharing: None, storage_keys: BTreeMap::new() };
+    let legacy = Bundle { version: 2, device: None, config: std::fs::read_to_string(&source.config_file)?, sharing: None, storage_keys: BTreeMap::new() };
     restore_bundle(&target, legacy, true)?;
     assert_eq!(Accounts::load(&target)?.rule(&mail), rule);
     Ok(())
@@ -188,7 +207,11 @@ fn settings_restore_preserves_local_storage_and_its_credentials() -> Result<()> 
     let before = std::fs::read(Settings::file(&target))?;
     let file = source.data_dir.join("settings.backup");
     export_with_storage(&source, &file, "fixture-passphrase", true)?;
-    let snapshot = prepare_import(&file, "fixture-passphrase")?.preserving_file_storage();
+    let setup = review_backup(&target, &file, "fixture-passphrase", RestoreMode::Setup, false)?;
+    setup.install(&target, true)?;
+    assert_eq!(std::fs::read(Settings::file(&target))?, before);
+    assert_eq!(&**local.secret(&target)?, "local-key");
+    let snapshot = review_backup(&target, &file, "fixture-passphrase", RestoreMode::Recovery, true)?;
     assert!(snapshot.summary().contains("remain unchanged"));
     let (restored, notes) = snapshot.install(&target, true)?;
     assert_eq!(restored.accounts.len(), 1);
@@ -196,5 +219,168 @@ fn settings_restore_preserves_local_storage_and_its_credentials() -> Result<()> 
     assert_eq!(std::fs::read(Settings::file(&target))?, before);
     assert_eq!(&**local.secret(&target)?, "local-key");
     assert!(remote.secret(&target).is_err());
+    Ok(())
+}
+
+const DESKTOP: &str = r#"
+[view]
+notify = true
+gpu_rendering = true
+[calendar]
+sync_minutes = 5
+day_start = 9
+reminders = true
+[compose]
+format = "rich"
+undo_send_seconds = 20
+[[account]]
+id = "desktop"
+display_name = "Work"
+identity = [{address="a@example.org", name="Updated", calendar="office/Work"}]
+imap = {host="imap.example.org", user="user"}
+auth = {method="password"}
+sync = {bodies="2y", attachments="all", poll_interval="3m"}
+mail_dir = "desktop-mail"
+cal = {url="https://example.org/cal", enabled=true, mail_accounts=["desktop"]}
+dav = {url="https://example.org/contacts"}
+[[dav]]
+id = "office"
+kind = "caldav"
+url = "https://server.example.org/cal"
+user = "user"
+mail_accounts = ["desktop"]
+[[rule]]
+name = "Example"
+account = "desktop"
+when = "from:someone"
+flag = true
+"#;
+
+const LAPTOP: &str = r#"
+[view]
+notify = false
+gpu_rendering = false
+[calendar]
+sync_minutes = 45
+reminders = false
+[compose]
+undo_send_seconds = 5
+[[account]]
+name = "laptop"
+identity = [{address="a@example.org"}]
+imap = {host="IMAP.example.org", user="user"}
+auth = {method="password"}
+sync = {bodies="7d", attachments="none", poll_interval="1h", exclude=["Archive"]}
+mail_dir = "laptop-mail"
+enabled = false
+tasks_enabled = false
+cal = {url="https://example.org/cal", enabled=false}
+[[dav]]
+name = "local-office"
+kind = "caldav"
+url = "https://server.example.org/cal/"
+user = "user"
+enabled = false
+"#;
+
+#[test]
+fn setup_keeps_local_preferences_and_rebinds_shared_settings() -> Result<()> {
+    let source = tmp("desktop-settings");
+    let target = tmp("laptop-settings");
+    check_and_write(&source.config_file, DESKTOP)?;
+    let laptop = format!("{LAPTOP}\n[[local]]\nname='archive'\npath='{}'\n", target.data_dir.display());
+    check_and_write(&target.config_file, &laptop)?;
+    let before = validate_text(&laptop)?;
+    let file = source.data_dir.join("desktop.backup");
+    export(&source, &file, "passphrase")?;
+    let review = review_backup(&target, &file, "passphrase", RestoreMode::default(), true)?;
+    assert_ne!(review.source_device(), "Unknown device");
+    assert_eq!(review.account_count(), 2);
+    assert!(review.summary().contains("Set up another device"));
+    let (cfg, _) = review.install(&target, true)?;
+    let a = &cfg.accounts[0];
+    assert_eq!(a.name, "laptop");
+    assert_eq!(a.label(), "Work");
+    assert_eq!(a.identities[0].name.as_deref(), Some("Updated"));
+    assert_eq!(a.identities[0].calendar.as_deref(), Some("local-office/Work"));
+    assert_eq!(a.sync, before.accounts[0].sync);
+    assert_eq!(a.mail_dir, before.accounts[0].mail_dir);
+    assert!(!a.enabled && !a.tasks_enabled() && !a.calendars_enabled());
+    assert_eq!(a.dav.as_ref().unwrap().enabled, Some(false));
+    assert_eq!(a.cal.as_ref().unwrap().mail_accounts, ["laptop"]);
+    assert_eq!(cfg.rules[0].account.as_deref(), Some("laptop"));
+    assert_eq!(cfg.dav[0].name, "local-office");
+    assert_eq!(cfg.dav[0].enabled, Some(false));
+    assert_eq!(cfg.dav[0].mail_accounts.as_ref().unwrap(), &["laptop"]);
+    assert!(!cfg.view.notify && !cfg.view.gpu_rendering);
+    assert_eq!(cfg.calendar.sync_minutes, Some(45));
+    assert_eq!(cfg.calendar.reminders, Some(false));
+    assert_eq!(cfg.calendar.day_start, Some(9));
+    assert_eq!(cfg.compose.undo_send_seconds, Some(5));
+    assert_eq!(cfg.compose.format, validate_text(DESKTOP)?.compose.format);
+    assert_eq!(cfg.local, before.local);
+    assert_eq!(std::fs::read_to_string(target.config_file.with_extension("toml.bak"))?, laptop);
+    Ok(())
+}
+
+#[test]
+fn new_device_uses_defaults_while_recovery_restores_saved_limits_and_paths() -> Result<()> {
+    let source = tmp("source-with-limits");
+    let target = tmp("fresh-settings");
+    check_and_write(&source.config_file, DESKTOP)?;
+    let file = source.data_dir.join("desktop.backup");
+    export(&source, &file, "passphrase")?;
+    let setup = review_backup(&target, &file, "passphrase", RestoreMode::Setup, false)?;
+    let (fresh, _) = setup.install(&target, false)?;
+    assert_eq!(fresh.accounts[0].sync, Default::default());
+    assert_eq!(fresh.accounts[0].mail_dir, None);
+    assert_eq!(fresh.calendar.sync_minutes, None);
+    assert_eq!(fresh.calendar.day_start, Some(9));
+    assert!(fresh.accounts[0].calendars_enabled());
+    let recovery = review_backup(&target, &file, "passphrase", RestoreMode::Recovery, true)?;
+    assert!(recovery.summary().contains("Recover this device"));
+    let (restored, _) = recovery.install(&target, true)?;
+    assert_eq!(restored.accounts, validate_text(DESKTOP)?.accounts);
+    assert_eq!(restored.calendar.sync_minutes, Some(5));
+    assert!(restored.view.gpu_rendering);
+    Ok(())
+}
+
+#[test]
+fn setup_refuses_changed_settings_and_conflicting_account_ids() -> Result<()> {
+    let source = tmp("setup-changes-source");
+    let target = tmp("setup-changes-target");
+    check_and_write(&source.config_file, DESKTOP)?;
+    let file = source.data_dir.join("test.backup");
+    export(&source, &file, "passphrase")?;
+    let review = || review_backup(&target, &file, "passphrase", RestoreMode::Setup, false);
+    let first = review()?;
+    check_and_write(&target.config_file, LAPTOP)?;
+    assert!(first.install(&target, true).unwrap_err().to_string().contains("changed after preview"));
+    let second = review()?;
+    let conflict = LAPTOP.replace("laptop", "desktop").replace("IMAP.example.org", "other.example.org");
+    check_and_write(&target.config_file, &conflict)?;
+    assert!(second.install(&target, true).unwrap_err().to_string().contains("changed after preview"));
+    assert!(review().err().unwrap().to_string().contains("different servers or logins"));
+    assert_eq!(std::fs::read_to_string(&target.config_file)?, conflict);
+    Ok(())
+}
+
+#[test]
+fn setup_keeps_a_local_calendar_and_refuses_ambiguous_mailboxes() -> Result<()> {
+    let source = tmp("setup-services-source");
+    let target = tmp("setup-services-target");
+    let mail = DESKTOP.split("cal = {").next().unwrap();
+    check_and_write(&source.config_file, mail)?;
+    let file = source.data_dir.join("test.backup");
+    export(&source, &file, "passphrase")?;
+    let review = || review_backup(&target, &file, "passphrase", RestoreMode::Setup, false);
+    let local = LAPTOP.split("[[dav]]").next().unwrap().replace("enabled=false", "enabled=true");
+    check_and_write(&target.config_file, &local)?;
+    let (cfg, _) = review()?.install(&target, true)?;
+    assert_eq!(cfg.accounts[0].cal, validate_text(&local)?.accounts[0].cal);
+    let other = local[local.find("[[account]]").unwrap()..].replace("laptop", "duplicate");
+    check_and_write(&target.config_file, &format!("{local}\n{other}"))?;
+    assert!(review().err().unwrap().to_string().contains("More than one local account"));
     Ok(())
 }

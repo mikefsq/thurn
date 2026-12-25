@@ -1,5 +1,4 @@
-//! Editable paragraphs around a protected draft line. The actual link is
-//! generated only after Undo Send, in the same place in both MIME parts.
+//! Keep shared-file cards protected while surrounding paragraphs remain editable.
 use super::*;
 use thurn_mail::sharing::Pending;
 

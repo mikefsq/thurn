@@ -46,13 +46,15 @@ impl App {
         let calendars = service_changed(DavKind::Caldav)
             || old.accounts.iter().filter(|a| a.enabled && a.tasks_enabled()).map(|a| &a.name)
                 .ne(cfg.accounts.iter().filter(|a| a.enabled && a.tasks_enabled()).map(|a| &a.name));
-        if books || reconnect { self.contact_sync.request(); }
-        if books || identities { self.reload_contacts(); }
+        if self.services.contacts && (books || reconnect) { self.contact_sync.request(); }
+        if (self.services.mail || self.services.contacts) && (books || identities) { self.reload_contacts(); }
         let apply_invitations = !old.calendar.auto_apply && cfg.calendar.auto_apply;
-        if apply_invitations { self.invite_check_due.set(true); }
-        if calendars { self.calendar_sync.request_manual(); }
-        else if apply_invitations || reconnect { self.calendar_sync.request(); }
-        if old.calendar.sync_minutes != cfg.calendar.sync_minutes { self.start_calendar_sync(); }
+        if self.services.calendar {
+            if apply_invitations { self.invite_check_due.set(true); }
+            if calendars { self.calendar_sync.request_manual(); }
+            else if apply_invitations || reconnect { self.calendar_sync.request(); }
+            if old.calendar.sync_minutes != cfg.calendar.sync_minutes { self.start_calendar_sync(); }
+        }
 
         let virus = old.filters.virus != cfg.filters.virus;
         let authentication = accounts && old.accounts.iter().any(|a| {
@@ -64,7 +66,7 @@ impl App {
         }
         let changed = Changed {
             accounts, mailboxes, identities, calendars,
-            workers: (accounts && mail_changed(&old, &cfg)) || old.filters.scan_incoming() != cfg.filters.scan_incoming(),
+            workers: self.services.mail && ((accounts && mail_changed(&old, &cfg)) || old.filters.scan_incoming() != cfg.filters.scan_incoming()),
             reminders: calendars || identities || old.calendar.reminders != cfg.calendar.reminders
                 || old.calendar.notify_minutes != cfg.calendar.notify_minutes,
             verdicts: virus || authentication,

@@ -288,36 +288,13 @@ impl CalendarWin {
 
     fn change_task(self: &Rc<Self>, task: cal::Task, change: cal::TaskChange) {
         let (Some(g), Some(calendar)) = (self.gui(), self.calendar(task.calendar)) else { return };
-        let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
-        let paths = g.paths.clone();
-        let cfg = g.cfg();
-        let (action, result) = match change {
-            cal::TaskChange::SetDone(true) => ("Saving", "Done:"),
-            cal::TaskChange::SetDone(false) => ("Saving", "Reopened"),
-            cal::TaskChange::Delete => ("Deleting", "Deleted"),
-        };
-        self.run(action, move || {
-            if calendar.is_local() {
-                let store = thurn_store::store::Store::open_reader(&paths).map_err(|e| e.to_string())?;
-                let workflow = cal::Workflow::read(&store, &calendar, &task).map_err(|e| e.to_string())?;
-                let item = cal::TaskItem { task: task.clone(), workflow };
-                cal::save_tasks(&paths, &cfg, &[cal::TaskAction::Change(Box::new(item), change)]).map(drop)
-            } else {
-                thurn_mail::send::block_on(cal::change_task(&acct, &paths, &calendar, &task, change))
-            }
-                .map(|_| format!("{result} {}", task.summary)).map_err(|e| format!("{e:#}"))
-        });
+        let (cfg, paths) = (g.cfg(), g.paths.clone());
+        let action = if matches!(change, cal::TaskChange::Delete) { "Deleting" } else { "Saving" };
+        self.run(action, move || thurn_app::events::tasks::change(&paths, &cfg, &calendar, task, change));
     }
 
     fn task_target<'a>(&self, g: &Gui, cals: &'a [Calendar]) -> anyhow::Result<&'a Calendar> {
-        let c = if let Some(id) = self.task_scope.get() {
-            let c = cals.iter().find(|c| c.task_list_id() == id)
-                .ok_or_else(|| anyhow::anyhow!("List unavailable. Choose another list."))?;
-            anyhow::ensure!(c.can_create_task(), "Read only. Choose a writable list to add tasks.");
-            c
-        } else { cal::CollectionKind::Tasks.destination(&g.cfg(), cals)? };
-        anyhow::ensure!(c.tasks_visible(&g.store)?, "List hidden. Show it or choose another list.");
-        Ok(c)
+        thurn_app::events::tasks::target(&g.cfg(), &g.store, cals, self.task_scope.get())
     }
 
     pub(super) fn add_task(self: &Rc<Self>, title: &str) {
@@ -329,10 +306,7 @@ impl CalendarWin {
             Err(e) => return self.status.set_text(&e.to_string()),
         };
         self.new_task.set_text("");
-        let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
-        let paths = g.paths.clone();
-        self.run("Adding the task", move || {
-            thurn_mail::send::block_on(cal::create_task(&acct, &paths, &calendar, &title, None)).map(|_| format!("Added {title}")).map_err(|e| format!("{e:#}"))
-        });
+        let job = thurn_app::events::tasks::Write::inbox(&calendar, title).prepare(&g);
+        self.run("Adding the task", job);
     }
 }

@@ -527,6 +527,11 @@ pub struct Background {
 }
 
 impl Background {
+    /// A disconnected queue for clients that do not handle mail.
+    pub fn disabled() -> Self {
+        Self { changed: Default::default(), work: std::sync::mpsc::sync_channel(0).0 }
+    }
+
     /// A single pending pass covers all messages committed before it starts.
     pub fn notify(&self) {
         let _ = self.work.try_send(());

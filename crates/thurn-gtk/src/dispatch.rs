@@ -43,20 +43,14 @@ impl Gui {
         let mut next = None;
         let mut include = |t: Instant| next = Some(next.map_or(t, |old: Instant| old.min(t)));
         if let Some(at) = self.next_deadline() { include(at); }
-        if self.rows.dirty.get() && self.rows.load.borrow().is_none() {
-            include(self.row_refresh_due());
-        }
-        if self.checks_dirty.load(Ordering::Acquire) {
-            include(self.rows.last_reload.get() + Duration::from_secs(5));
+        if let Some(at) = self.rows.timing.deadline(self.rows.dirty.get(), self.rows.load.borrow().is_some(), &self.checks_dirty) {
+            include(at);
         }
         if let Some(at) = self.shown_at.get() {
             include(at + self.cfg().view.mark_read_delay());
         }
         if !self.status.text().is_empty() {
             include(self.status_at.get() + status_lifetime);
-        }
-        if let Some(due) = self.outbox.pending.borrow().iter().map(|p| p.due).min() {
-            include(due.min(Instant::now() + Duration::from_secs(1)));
         }
         if let Some(at) = next {
             self.wake_at(at);
@@ -66,24 +60,21 @@ impl Gui {
 
 impl Gui {
     /// Not while an open window saves edits.
-    pub(super) fn sync_pim_if_due(&self) {
-        if !self.windows.address_book.borrow().as_ref().is_some_and(|w| w.jobs.busy()) { self.refresh_contacts_if_due(); }
-        if !self.windows.calendar.borrow().as_ref().is_some_and(|w| w.jobs.busy()) { self.refresh_calendar_if_due(); }
+    fn ready_services(&self) -> (bool, bool) {
+        let contacts = !self.windows.address_book.borrow().as_ref().is_some_and(|w| w.jobs.busy());
+        let calendar = !self.windows.calendar.borrow().as_ref().is_some_and(|w| w.jobs.busy());
+        (contacts, calendar)
     }
 
-    /// Engine events and timers (called every 100 ms).
+    pub(super) fn sync_pim_if_due(&self) {
+        let (contacts, calendar) = self.ready_services();
+        self.poll_pim(contacts, calendar);
+    }
+
     pub(super) fn tick(self: &Rc<Self>) {
-        if self.engine.available() && !self.engine.applying.get() && self.network.online() {
-            self.sync_pim_if_due();
-        }
-        self.flush_sends(Instant::now());
-        self.handle_events(Duration::from_millis(6));
-        if self.rows.last_reload.get().elapsed() >= Duration::from_secs(5)
-            && self.checks_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            self.rows.dirty.set(true);
-        }
-        self.reload_stale_folders();
-        if self.rows.dirty.get() && Instant::now() >= self.row_refresh_due() {
+        let (contacts, calendar) = self.ready_services();
+        self.process_pending(contacts, calendar);
+        if self.rows.timing.ready(&self.rows.dirty, self.rows.load.borrow().is_some(), &self.checks_dirty) {
             self.refresh_rows();
         }
         // Give errors a longer display time than routine status messages.
@@ -91,7 +82,6 @@ impl Gui {
         if !self.status.text().is_empty() && self.status_at.get().elapsed() > keep {
             dialogs::show_status(&self.status, "", false);
         }
-        self.expire_undo();
         // Delay marking a message read until it has been displayed briefly.
         if self.shown_at.get().is_some_and(|at| at.elapsed() >= self.cfg().view.mark_read_delay()) {
             self.shown_at.set(None);

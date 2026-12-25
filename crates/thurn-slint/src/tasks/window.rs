@@ -8,9 +8,7 @@ pub(super) fn is(text: &str, key: Key) -> bool { text == SharedString::from(key)
 impl TaskWindow {
     pub(super) fn open(gui: &Gui) -> Result<Rc<Self>> {
         let window = TasksWindow::new()?;
-        let mut p: Prefs = gui.store.state("", PREFS).ok().flatten()
-            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        if p.view.is_empty() { p.view = "All Tasks".into(); }
+        let p = Prefs::load(&gui.store)?;
         let size = |saved: i32, usual: i32| if saved > 0 { saved } else { usual } as f32;
         let (width, left) = (size(p.width, 1130), size(p.left, 214));
         window.window().set_size(LogicalSize::new(width, size(p.height, 730)));
@@ -58,7 +56,7 @@ impl TaskWindow {
             quick: RefCell::default(),
             mail_origin: RefCell::default(),
             agenda: RefCell::default(),
-            undo: RefCell::default(),
+            undo: Default::default(),
             picks: RefCell::default(),
         });
         let frame = gui.adopt(&me.window, None, false);
@@ -74,7 +72,7 @@ impl TaskWindow {
         me.reload();
         me.layout();
         me.watch();
-        meetings::check(gui);
+        gui.check_linked_deadlines();
         gui.calendar_sync.request_view();
         Ok(me)
     }
@@ -281,8 +279,8 @@ impl TaskWindow {
             p.hide_inspector = !shell.get_details_on();
         }
         p.hide_nav = !shell.get_nav_on();
-        if let Ok(json) = serde_json::to_string(&*p) {
-            let _ = g.store.set_state("", PREFS, Some(&json));
+        if let Err(e) = p.save(&g.store) {
+            g.status(&format!("Could not save task preferences. {e}"), true);
         }
     }
 
@@ -325,6 +323,9 @@ impl TaskWindow {
         let Some(g) = self.gui.upgrade() else { return };
         self.refresh_deferred.set(self.editing_now());
         if self.refresh_deferred.get() { return; }
+        if let Err(e) = self.prefs.borrow_mut().refresh_definitions(&g.store) {
+            g.set_status(&format!("Could not reload task definitions: {e}"), true);
+        }
         let generation = self.next_generation();
         let (paths, cfg, weak) = (g.paths.clone(), g.cfg(), Rc::downgrade(self));
         thurn_app::runtime::spawn(async move {

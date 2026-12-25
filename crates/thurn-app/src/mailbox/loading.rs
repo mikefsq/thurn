@@ -22,6 +22,9 @@ pub struct Stamp {
     pub revision: i64,
 }
 
+mod cache;
+pub use cache::{Refresh, Update, Views, Parked, Patch, reconcile_moves, stale, warm};
+
 pub enum LoadMode {
     Folder { publish: bool },
     Search { query: String, everywhere: bool },

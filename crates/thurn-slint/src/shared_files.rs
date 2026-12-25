@@ -2,8 +2,8 @@
 //! Messages show them with `SharedLinks` from ui/common/shared-links.slint.
 use crate::{Gui, clipboard::copy_text, ui::dialogs::LinkDialog, windows::Frame};
 use std::rc::{Rc, Weak};
-use thurn_app::{jobs, stored_files::{Op, change}};
-use thurn_mail::{send::block_on, sharing::{Accounts, Link, Object, State, Storage}};
+use thurn_app::stored_files::{Op, renewal_prompt};
+use thurn_mail::sharing::{Accounts, Link, Object};
 
 crate::screen!(crate::ui::dialogs => LinkDialog);
 
@@ -49,24 +49,14 @@ async fn save_link(g: &Gui, parent: &Rc<Frame>, link: Link) {
     let Some(path) = g.save_file(Some(parent), &format!("Download from {}", link.host()), &link.name, &[]).await else { return };
     let (paths, cfg) = (g.paths.clone(), g.cfg());
     g.status("Downloading and checking SHA-256…", false);
-    match work(move || block_on(link.save(&paths, &cfg, &path))).await {
+    match work(move || Source::Mail(link).download(&paths, &cfg, &path)).await {
         Ok(None) => g.status("Saved. SHA-256 matches the email.", false),
         Ok(Some(warning)) => g.status(warning, true),
         Err(e) => g.status(&format!("{e:#}"), true),
     }
 }
 
-pub async fn work<T: Send + 'static>(task: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
-    // Test credentials exist only on the thread of the test.
-    if cfg!(test) { return task(); }
-    jobs::work("storage", task).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Storage operation interrupted")))
-}
-
-pub enum Source {
-    Mail(Link),
-    /// Storage account and file.
-    Bucket(String, Object),
-}
+pub use thurn_app::stored_files::{Source, work};
 
 /// Shows a status text. True for an error.
 pub type Say = Rc<dyn Fn(&str, bool)>;
@@ -105,51 +95,14 @@ impl Panel {
 
     async fn execute(&self, source: Source, op: Op) -> anyhow::Result<()> {
         let (Some(g), Some(parent)) = (self.gui.upgrade(), self.parent.upgrade()) else { return Ok(()) };
-        if op == Op::Hash {
-            copy_text(match &source { Source::Bucket(_, o) => &o.sha256, Source::Mail(l) => &l.sha256 });
-            self.say("SHA-256 copied.", false);
-            return Ok(());
-        }
-        self.say("Checking storage…", false);
-        let paths = g.paths.clone();
-        let (id, obj, status) = match source {
-            Source::Bucket(id, o) => { let status = o.status(); (id, o, status) }
-            Source::Mail(link) => work(move || block_on(async move {
-                let (_, obj) = link.resolve(&paths).await?;
-                let status = link.status(&obj);
-                Ok((link.storage().unwrap_or_default().to_owned(), obj, status))
-            })).await?,
-        };
-        self.say(&status, false);
-        let mut days = 0;
-        match op {
-            Op::Check => return Ok(()),
-            Op::Download => {
-                let Some(dest) = g.save_file(Some(&parent), "Save & Verify", &obj.name, &[]).await else { return Ok(()) };
-                let (paths, cfg) = (g.paths.clone(), g.cfg());
-                self.say("Downloading and checking SHA-256…", false);
-                let warning = work(move || block_on(async move { Storage::connect(&paths, &id)?.save(&obj, &paths, &cfg, &dest).await })).await?;
-                self.say(warning.unwrap_or("Saved. SHA-256 matches."), warning.is_some());
-                return Ok(());
-            }
-            Op::Renew => match ask_days(&g, &parent, &obj).await {
-                Some(n) => days = n,
-                None => return Ok(()),
-            },
-            Op::Revoke | Op::Delete if !confirm(&g, &parent, op, &obj.name).await => return Ok(()),
-            _ => {}
-        }
-        self.say("Contacting storage…", false);
-        let paths = g.paths.clone();
-        let link = work(move || change(&paths, &id, &obj, op, days)).await?;
-        if let Some(url) = &link { copy_text(url); }
-        self.say(match op {
-            Op::Renew => "New link copied.",
-            Op::Copy => "Current link copied.",
-            Op::Delete => "Stored file deleted.",
-            _ => "Revoked. File retained.",
-        }, false);
-        if op != Op::Copy && let Some(reload) = &self.reload { reload(); }
+        let outcome = source.run(
+            &g, op, |message, error| self.say(message, error),
+            async |name| Ok(g.save_file(Some(&parent), "Save & Verify", name, &[]).await),
+            async |obj| ask_days(&g, &parent, obj).await,
+            async |op, name| confirm(&g, &parent, op, name).await,
+        ).await?;
+        if let Some(text) = outcome.clipboard { copy_text(&text); }
+        if outcome.reload && let Some(reload) = &self.reload { reload(); }
         Ok(())
     }
 }
@@ -157,13 +110,9 @@ impl Panel {
 /// Lifetime of a new link in days. None after Cancel.
 async fn ask_days(g: &Gui, parent: &Rc<Frame>, obj: &Object) -> Option<u32> {
     let dialog = LinkDialog::new().ok()?;
-    dialog.set_heading(match obj.state() {
-        State::Revoked => "Share this revoked file again?",
-        State::Active => "Replace the current link?",
-        _ => "Create a share link?",
-    }.into());
-    let warning = if obj.state() == State::Active { "The old link will stop working in every email.\n" } else { "" };
-    dialog.set_detail(format!("{}\n{}\n{warning}How many days should the link last?", obj.name, obj.status()).into());
+    let (heading, detail) = renewal_prompt(obj);
+    dialog.set_heading(heading.into());
+    dialog.set_detail(detail.into());
     let (tx, rx) = async_channel::bounded(1);
     let frame = g.open_modal(&dialog, Some(parent));
     let f = Rc::downgrade(&frame);

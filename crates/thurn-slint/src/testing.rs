@@ -64,7 +64,7 @@ impl Session {
         let first = db.upsert_folder("first", "INBOX", None, Some("inbox"), true)?;
         let second = db.upsert_folder("second", "INBOX", None, Some("inbox"), true)?;
         for folder in [first, second] { seed(&db, folder)?; }
-        let app = App::start(paths.clone(), Config::load(&paths.config_file)?, Network::new(false))?;
+        let app = App::start_with_services(paths.clone(), Config::load(&paths.config_file)?, Network::new(false), Gui::SERVICES)?;
         app.set_folders(db.folders()?);
         let gui = Gui::new(app)?;
         gui.show_main();

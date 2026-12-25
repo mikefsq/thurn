@@ -1,5 +1,32 @@
 //! What the Keys window shows about a key and the identities that use it.
-use crate::{config::Config, crypto::KeyInfo};
+use crate::{
+    config::Config,
+    crypto::{KeyInfo, Protocol},
+};
+use std::path::Path;
+
+pub use crate::crypto::{delete_key, list_keys};
+
+pub fn import_file(protocol: Protocol, file: &Path) -> anyhow::Result<(u32, u32)> {
+    crate::crypto::import_keys(protocol, &std::fs::read(file)?)
+}
+
+pub fn export_public(protocol: Protocol, fingerprint: &str, file: &Path) -> anyhow::Result<()> {
+    let data = crate::crypto::export_key(protocol, fingerprint)?;
+    Ok(std::fs::write(file, data)?)
+}
+
+pub fn lookup(query: String, server: &str) -> Vec<(String, anyhow::Result<Vec<String>>)> {
+    crate::crypto::fetch_keys(&[query], server)
+}
+
+pub async fn work<T: Send + 'static>(
+    task: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    crate::jobs::work("keys", task)
+        .await
+        .map_err(anyhow::Error::msg)?
+}
 
 pub fn when(t: i64) -> String {
     crate::format_local(t, "%Y-%m-%d")

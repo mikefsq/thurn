@@ -4,7 +4,6 @@ use crate::{Gui, addresses::strings};
 use jiff::{Timestamp, ToSpan, civil::Date};
 use std::{cell::{Cell, RefCell}, path::Path, rc::Rc, sync::Arc};
 use thurn_app::{events::{layout::week_start, text::hm}, jobs::work, runtime};
-use thurn_mail::send::block_on;
 use thurn_pim::calendar::{self as cal, Calendar, CollectionKind};
 use thurn_store::store::Store;
 
@@ -113,10 +112,9 @@ fn show(g: &Rc<Gui>, name: &str, root: thurn_ical::ical::Component, list: Vec<St
     d.on_accepted(on(g, &d, &frame, move |g, d, frame| {
         let Some(review) = plan.take() else { return };
         let name = names.get(d.get_calendar() as usize - blank).cloned().unwrap_or_default();
-        let (cfg, paths, skipped) = (g.cfg(), g.paths.clone(), review.skipped.len());
+        let (cfg, paths) = (g.cfg(), g.paths.clone());
         frame.close();
-        jobs::run(g, "Importing", move || block_on(review.apply(&cfg, &paths))
-            .map(|n| format!("Imported {n} items into {name} · {skipped} skipped")).map_err(|e| format!("{e:#}")));
+        jobs::run(g, "Importing", move || thurn_app::events::collections::import(review, &cfg, &paths, &name));
     }));
 }
 

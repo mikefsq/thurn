@@ -3,27 +3,22 @@ use super::{editor::Form, feed, ui, window};
 use crate::{Gui, windows::Frame};
 use slint::{Model, ModelRc, VecModel};
 use std::rc::Rc;
-use thurn_app::{config::ClamMode, jobs, runtime};
-use thurn_mail::{filters::{Filters, UNSCANNED_WARNING}, send::block_on};
+use thurn_app::{events::exchange, jobs, runtime};
+use thurn_mail::filters::UNSCANNED_WARNING;
 use thurn_pim::{calendar::Object, graph_calendar::{self, EventAttachment}};
 use thurn_store::attachments::save_only;
 
 /// Imported duplicates of a Microsoft 365 meeting, listed in the editor.
 pub fn copies(g: &Gui, w: &ui::EventData<'_>, native: &Object) -> Vec<(Object, String, bool)> {
     let Some(calendar) = feed::calendar(g, native.calendar).filter(graph_calendar::is_graph) else { return vec![] };
-    let found = match graph_calendar::imported_copies(&g.store, native) {
+    let list = match exchange::copies(&g.store, native) {
         Ok(found) => found,
         Err(e) => {
             w.set_status(format!("Could not check for duplicate invitations: {e}").into());
             return vec![];
         }
     };
-    let list: Vec<_> = found.into_iter().filter_map(|copy| {
-        let master = copy.ical.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none())?;
-        let (title, series) = (master.text("SUMMARY"), master.get("RRULE").is_some());
-        Some((copy, title, series))
-    }).collect();
-    let removable = calendar.can_edit() && !calendar.delegated;
+    let removable = exchange::removable(&calendar);
     w.set_copies(ModelRc::new(VecModel::from_iter(list.iter().map(|(_, title, _)| ui::EventCopy { title: title.into(), removable }))));
     list
 }
@@ -37,8 +32,7 @@ pub fn remove_copy(form: &Rc<Form>, i: usize) {
     let (me, paths) = (form.clone(), g.paths.clone());
     g.confirm_in(Some(&form.frame), &format!("Remove the imported copy of “{title}”?"), &detail, "Remove Imported Copy", move || {
         me.run("Removing imported copy", None, move || {
-            block_on(graph_calendar::remove_imported_copy(&account, &paths, &calendar, &native, &copy))
-                .map(|_| "Removed imported copy".to_owned()).map_err(|e| format!("{e:#}"))
+            exchange::remove(&account, &paths, &calendar, &native, &copy)
         });
     });
 }
@@ -84,8 +78,7 @@ pub fn load(form: &Rc<Form>) {
     if let Some(form) = form.upgrade() { form.data().set_exchange_loading(true); }
     runtime::spawn(async move {
         let result = jobs::work("attachments", move || {
-            let account = cfg.pim_account(&account)?;
-            block_on(graph_calendar::event_attachments(&account, &paths, &event))
+            exchange::files(&cfg, &paths, &account, &event)
         }).await;
         let Some(form) = form.upgrade().filter(|form| form.is_open()) else { return };
         form.data().set_exchange_loading(false);
@@ -130,7 +123,7 @@ async fn fetch(g: &Rc<Gui>, form: &Form, account: String, event: String, file: E
     } else { None };
     let (cfg, paths) = (g.cfg(), g.paths.clone());
     let (probe, home) = (cfg.clone(), paths.clone());
-    let check = jobs::work("scanner", move || probe.filters.virus != ClamMode::Off && !Filters::detect(&probe, &home).has_scanner()).await;
+    let check = jobs::work("scanner", move || exchange::needs_confirmation(&probe, &home)).await;
     let Some(frame) = parent(g, form) else {
         return match check {
             Ok(true) => g.set_status("Attachment cancelled. ClamAV is unavailable.", true),
@@ -147,8 +140,7 @@ async fn fetch(g: &Rc<Gui>, form: &Form, account: String, event: String, file: E
     if parent(g, form).is_none() || g.cfg().filters.virus != cfg.filters.virus { return; }
     say(&format!("Downloading {name}…"), false);
     let result = jobs::work("attachment", move || {
-        let account = cfg.pim_account(&account)?;
-        block_on(graph_calendar::fetch_file(&account, &cfg, &paths, &event, &file, destination.as_deref(), unscanned))
+        exchange::fetch(&cfg, &paths, &account, &event, &file, destination.as_deref(), unscanned)
     }).await;
     match result {
         Ok(Ok(Some(warning))) => say(warning, true),

@@ -1,8 +1,8 @@
 use crate::{Gui, ui::tools::{AssignKeyWindow, KeyAction, KeyRow, KeysWindow}, windows::Frame};
 use slint::ComponentHandle;
 use std::{cell::RefCell, path::PathBuf, rc::{Rc, Weak}};
-use thurn_app::{jobs, keys::{can_assign, grouped, identities, key_state, when}};
-use thurn_mail::crypto::{self, KeyInfo, Protocol};
+use thurn_app::keys::{self, can_assign, grouped, identities, key_state, when, work as gpg};
+use thurn_mail::crypto::{KeyInfo, Protocol};
 
 struct Keys {
     gui: Weak<Gui>,
@@ -21,12 +21,7 @@ thread_local! {
 async fn list(p: Protocol) -> anyhow::Result<Vec<KeyInfo>> {
     #[cfg(test)]
     if let Some(keys) = KEYRING.with_borrow(Clone::clone) { return Ok(keys.into_iter().filter(|k| k.protocol == p).collect()); }
-    gpg(move || crypto::list_keys(p)).await
-}
-
-/// GnuPG can wait for a passphrase or a server.
-async fn gpg<T: Send + 'static>(task: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
-    jobs::work("keys", task).await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
+    gpg(move || keys::list_keys(p)).await
 }
 
 pub fn open(gui: &Gui) {
@@ -107,7 +102,7 @@ impl Keys {
             let (Some(g), frame) = (this.gui.upgrade(), this.frame.upgrade()) else { return };
             let Some(path) = g.pick_file(frame.as_ref(), "Import into GnuPG", &[]).await else { return };
             let file: PathBuf = path.clone();
-            match gpg(move || crypto::import_keys(p, &std::fs::read(&file)?)).await {
+            match gpg(move || keys::import_file(p, &file)).await {
                 Ok((new, same)) => this.say(&format!("{}: {new} new, {same} already here", path.display()), false),
                 Err(e) => this.say(&format!("{e:#}"), true),
             }
@@ -123,7 +118,7 @@ impl Keys {
             let name = format!("{}.{}", k.fingerprint, if p == Protocol::Pgp { "asc" } else { "pem" });
             let Some(path) = g.save_file(frame.as_ref(), "Export Public Material Only", &name, &[]).await else { return };
             let file = path.clone();
-            match gpg(move || Ok(std::fs::write(&file, crypto::export_key(p, &k.fingerprint)?)?)).await {
+            match gpg(move || keys::export_public(p, &k.fingerprint, &file)).await {
                 Ok(()) => this.say(&format!("saved {} (the public part only)", path.display()), false),
                 Err(e) => this.say(&format!("{e:#}"), true),
             }
@@ -137,7 +132,7 @@ impl Keys {
         g.confirm_in(self.frame.upgrade().as_ref(), &format!("Delete the key for {who}?"),
             "Import the key again to encrypt mail to this recipient or verify their signatures.", "Delete Key", move || {
             thurn_app::runtime::spawn(async move {
-                match gpg(move || crypto::delete_key(p, &k.fingerprint)).await {
+                match gpg(move || keys::delete_key(p, &k.fingerprint)).await {
                     Ok(()) => this.say("deleted", false),
                     Err(e) => this.say(&format!("{e:#}"), true),
                 }
@@ -155,7 +150,7 @@ impl Keys {
             this.say(&format!("asking for {what}…"), false);
             let (this, server) = (this.clone(), server.clone());
             thurn_app::runtime::spawn(async move {
-                let results = match gpg(move || Ok(crypto::fetch_keys(&[what], &server))).await {
+                let results = match gpg(move || Ok(keys::lookup(what, &server))).await {
                     Ok(results) => results,
                     Err(e) => return this.say(&format!("{e:#}"), true),
                 };

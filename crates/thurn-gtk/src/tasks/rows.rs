@@ -265,12 +265,7 @@ impl TaskWindow {
             if w.ready() {
                 let m = w.model();
                 let row = &m.items[i];
-                let mut workflow = row.workflow.clone();
-                workflow.flagged = !flagged;
-                w.submit(
-                    vec![TaskAction::Edit(Box::new(row.clone()), TaskEdit::default(), workflow)],
-                    false,
-                );
+                w.submit(vec![inline::toggle_flag(row)], false);
             }
         });
         b.append(&star);
@@ -300,83 +295,15 @@ impl TaskWindow {
         self.date_popup(vec![i], button, planned);
     }
     fn date_popup(self: &Rc<Self>, ids: Vec<usize>, anchor: &impl IsA<gtk::Widget>, planned: bool) {
-        let name = if planned { "Planned" } else { "Deadline" };
-        if !self.check_field(&ids, name) {
-            return;
-        }
-        let m = self.model();
-        let model = m.clone();
-        let caps = move |i: usize| {
-            model.lists[model.index(model.items[i].task.calendar)]
-                .task_capabilities()
-                .unwrap()
+        if !self.ready() { return; }
+        let picker = match self.model().date_picker(ids, planned) {
+            Ok(picker) => picker,
+            Err(e) => return self.say(&e.to_string()),
         };
-        let value = |i: usize| {
-            if planned {
-                m.items[i].planned().map(TaskDate::Day)
-            } else {
-                m.items[i].task.deadline.clone()
-            }
-        };
-        let mut initial = value(ids[0]);
-        let mut title = name.to_owned();
-        if ids.len() > 1 {
-            title += &format!(" · {} tasks", ids.len());
-            if ids.iter().any(|&i| value(i) != initial) {
-                title += " · mixed";
-                initial = None;
-            }
-        }
-        let timed = !planned && ids.iter().all(|&i| caps(i).timed);
-        if planned && ids.iter().any(|&i| !caps(i).planned) {
-            title += if ids.iter().all(|&i| !caps(i).planned) {
-                " · on this device"
-            } else {
-                " · some plans stay local"
-            };
-        }
-        if !planned && !timed {
-            title += " · dates only";
-        }
         let weak = Rc::downgrade(self);
-        let popup = widgets::pick(anchor, &title, initial, timed, move |date| {
-            if let Some(w) = weak.upgrade()
-                && w.ready()
-            {
-                let mut actions = vec![];
-                for &i in &ids {
-                    let row = &m.items[i];
-                    let mut flow = row.workflow.clone();
-                    let mut edit = TaskEdit::default();
-                    if planned {
-                        let day = match date {
-                            Some(TaskDate::Day(d)) => Some(d),
-                            _ => None,
-                        };
-                        if row.planned() == day {
-                            continue;
-                        }
-                        if caps(i).planned {
-                            edit.planned = Some(day);
-                            flow.planned = None;
-                        } else {
-                            flow.planned = day.map(|v| v.to_string());
-                        }
-                    } else {
-                        let new = match &date {
-                            Some(TaskDate::Day(day)) if ids.len() > 1 && !timed => {
-                                Some(planner::deadline_on(&row.task.deadline, *day))
-                            }
-                            _ => date.clone(),
-                        };
-                        if new == row.task.deadline {
-                            continue;
-                        }
-                        edit.deadline = Some(new);
-                    }
-                    actions.push(TaskAction::Edit(Box::new(row.clone()), edit, flow));
-                }
-                w.submit(actions, false);
+        let popup = widgets::pick(anchor, &picker.title.clone(), picker.initial.clone(), picker.timed, move |date| {
+            if let Some(w) = weak.upgrade() && w.ready() {
+                w.submit(picker.actions(date), false);
             }
         });
         self.track_picker(&popup);

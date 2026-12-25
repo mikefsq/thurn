@@ -21,21 +21,22 @@ pub struct VipAlerts {
 impl Store {
     pub fn set_vip(&self, address: &str, on: bool) -> Result<()> {
         let address = address.trim();
-        let tx = self.db.unchecked_transaction()?;
-        let changed = if on {
-            ensure!(crate::config::valid_mailbox(address) && !address.contains('"'), "Enter one email address.");
-            tx.execute("INSERT OR IGNORE INTO vip_senders(address) VALUES(?1)", [address])?
-        } else {
-            tx.execute("DELETE FROM vip_senders WHERE address=?1", [address])?
-        };
-        if changed != 0 {
-            // Invalidate cached row decorations once per folder, even for prolific senders.
-            tx.execute("INSERT INTO folder_revisions(folder,revision)
-                SELECT DISTINCT folder_id,1 FROM messages WHERE sender_addr=?1 COLLATE NOCASE
-                ON CONFLICT(folder) DO UPDATE SET revision=revision+1", [address])?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.transaction(|store| {
+            let tx = &store.db;
+            let changed = if on {
+                ensure!(crate::config::valid_mailbox(address) && !address.contains('"'), "Enter one email address.");
+                tx.execute("INSERT OR IGNORE INTO vip_senders(address) VALUES(?1)", [address])?
+            } else {
+                tx.execute("DELETE FROM vip_senders WHERE address=?1", [address])?
+            };
+            if changed != 0 {
+                // Invalidate cached row decorations once per folder, even for prolific senders.
+                tx.execute("INSERT INTO folder_revisions(folder,revision)
+                    SELECT DISTINCT folder_id,1 FROM messages WHERE sender_addr=?1 COLLATE NOCASE
+                    ON CONFLICT(folder) DO UPDATE SET revision=revision+1", [address])?;
+            }
+            Ok(())
+        })
     }
 
     pub fn is_vip(&self, address: &str) -> Result<bool> {

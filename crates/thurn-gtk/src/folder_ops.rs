@@ -154,25 +154,7 @@ impl Gui {
 
     pub(crate) fn folder_mark_read(self: &Rc<Self>, node: Option<&Node>) {
         let Some(f) = self.resolve_folder(node) else { return self.set_status("choose a folder first", false) };
-        let (weak, paths, cfg) = (Rc::downgrade(self), self.paths.clone(), self.cfg());
-        self.set_status("Marking folder read…", false);
-        glib::spawn_future_local(async move {
-            let name = f.name.clone();
-            let result = gio::spawn_blocking(move || {
-                let store = store::Store::open(&paths)?;
-                thurn_mail::actions::mark_folder_read(&store, &paths, &cfg, &f.account, &name)
-            }).await;
-            let Some(g) = weak.upgrade() else { return };
-            match result {
-                Ok(Ok(n)) => {
-                    g.set_status(&format!("{}: {n} marked read", f.name), false);
-                    g.engine.sync_now();
-                }
-                Ok(Err(e)) => g.set_status(&format!("{e:#}"), true),
-                Err(_) => g.set_status("Could not mark the folder read", true),
-            }
-            g.reload_folders();
-            g.refresh_rows();
-        });
+        let weak = Rc::downgrade(self);
+        self.mark_folder_read(f, move || if let Some(g) = weak.upgrade() { g.refresh_rows(); });
     }
 }

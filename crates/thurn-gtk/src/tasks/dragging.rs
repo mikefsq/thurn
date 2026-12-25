@@ -1,6 +1,6 @@
 // Use the same destination checks for motion, release and keyboard moves.
 use super::*;
-use thurn_app::tasks::moving::Zone;
+use thurn_app::tasks::{drag::{self, Action}, moving::Zone};
 use std::time::Duration;
 
 pub(super) enum Target {
@@ -14,17 +14,6 @@ struct DropPlan {
     zone: Zone,
     indent: i32,
     action: Action,
-}
-
-enum Action {
-    Branches(usize, Vec<usize>),
-    List(usize, Vec<usize>),
-    OrderTag,
-    Tag(String),
-    Adjust(&'static str),
-    Complete,
-    Date(Date, bool),
-    Review,
 }
 
 #[derive(Default)]
@@ -70,62 +59,14 @@ impl TaskWindow {
         if !self.manual() {
             return self.say("Choose manual order outside a filtered outline to reorder tasks.");
         }
-        let m = self.model();
-        let roots = m.roots(&self.selected());
-        let Some(&i) = roots.first() else {
-            return self.say("Select a task.");
-        };
-        let parent = m.context[i].parent;
-        let siblings = m.siblings(i, parent);
-        let pos = siblings.iter().position(|&j| i == j).unwrap();
-        if !siblings[pos..].starts_with(&roots) {
-            return self.say("Select adjacent siblings to move together.");
+        match self.model().arrange(&self.selected(), direction) {
+            Ok((actions, j, zone)) => self.save_move(actions, j, zone),
+            Err(e) => self.say(&e.to_string()),
         }
-        let (j, zone) = match direction {
-            "in" if pos > 0 => (siblings[pos - 1], Zone::Inside),
-            "out" if parent.is_some() => (parent.unwrap(), Zone::After),
-            "up" if pos > 0 => (siblings[pos - 1], Zone::Before),
-            "down" if pos + roots.len() < siblings.len() => (siblings[pos + roots.len()], Zone::After),
-            _ => return self.say("Cannot move farther in this direction."),
-        };
-        // Some lists support nesting but have no concept of sibling order.
-        if direction == "out"
-            && m.lists[m.index(m.items[i].task.calendar)]
-                .task_capabilities()
-                .is_some_and(|c| c.hierarchy && !c.order)
-        {
-            let new_parent = m.context[j].parent.map(|p| m.items[p].task.binding.clone());
-            self.save_at(
-                roots
-                    .iter()
-                    .map(|&k| {
-                        let item = &m.items[k];
-                        TaskAction::Edit(
-                            Box::new(item.clone()),
-                            TaskEdit {
-                                parent: Some(new_parent.clone()),
-                                ..Default::default()
-                            },
-                            item.workflow.clone(),
-                        )
-                    })
-                    .collect(),
-                false,
-                None,
-                Some(m.items[j].clone()),
-                |_| {},
-            );
-            return;
-        }
-        self.move_branches(&roots, j, zone);
     }
 
-    fn move_branches(self: &Rc<Self>, roots: &[usize], j: usize, zone: Zone) {
+    fn save_move(self: &Rc<Self>, actions: Vec<TaskAction>, j: usize, zone: Zone) {
         let m = self.model();
-        let actions = match m.move_actions(roots, j, zone) {
-            Ok(a) => a,
-            Err(e) => return self.say(&e.to_string()),
-        };
         let open = (zone == Zone::Inside).then(|| m.items[j].id());
         self.save_at(actions, false, None, Some(m.items[j].clone()), move |w| {
             if let Some(id) = open {
@@ -145,25 +86,13 @@ impl TaskWindow {
         let m = self.model();
         let mut zone = Zone::Inside;
         let mut indent = 4;
-        let roots = m.roots(&ids);
-        let n = roots.len();
         let fraction = y / f64::from(widget.height().max(1));
-        let day = |date: Date, deadline: bool| {
-            let verb = if deadline { "Set deadline" } else { "Plan" };
-            (
-                format!("{verb} {} · {}", date.strftime("%a %b %-d"), ids.len()),
-                Action::Date(date, deadline),
-            )
-        };
         let tag_order = matches!(target, Target::Row(_)) && self.tag_ordering();
         if !tag_order {
-            for &i in &ids {
-                let t = &m.items[i].task;
-                t.check_edit(&m.lists[m.index(t.calendar)])?;
-            }
+            m.check_drag(&ids)?;
         }
         let (message, action) = match target {
-            Target::Day(d) => day(*d, self.deadline_drop.get()),
+            Target::Day(d) => drag::day(ids.len(), *d, self.deadline_drop.get()),
             Target::Row(j) if tag_order => {
                 let from = self.selected_places();
                 let row = widget.downcast_ref::<gtk::ListBoxRow>().context("Choose a task")?;
@@ -179,7 +108,7 @@ impl TaskWindow {
                         if zone == Zone::Before { "Before" } else { "After" },
                         m.items[*j].task.summary
                     ),
-                    Action::OrderTag,
+                    Action::OrderTag(*j),
                 )
             }
             Target::Row(j) => {
@@ -194,134 +123,11 @@ impl TaskWindow {
                 } else {
                     Zone::Inside
                 };
-                m.check_branches(&roots, *j, zone)?;
-                let row = &m.items[*j];
-                let base = m
-                    .project(&self.prefs.borrow().view)
-                    .map_or(0, |p| m.items[p].task.depth);
-                let depth = row.task.depth.saturating_sub(base);
+                let (message, action, depth) = m.row_drop(&ids, *j, zone, &self.prefs.borrow().view)?;
                 indent += depth.min(12) as i32 * 16;
-                let verb = match zone {
-                    Zone::Before => "Before",
-                    Zone::After => "After",
-                    Zone::Inside => "Inside",
-                };
-                let parent = if zone == Zone::Inside {
-                    Some(*j)
-                } else {
-                    m.context[*j].parent
-                };
-                let inherited = parent.map(|p| m.context[p].dates).unwrap_or_default();
-                let mut message = format!(
-                    "{verb} {} · level {} · {n} selected",
-                    row.task.summary,
-                    depth + 1 + usize::from(zone == Zone::Inside)
-                );
-                for &i in &roots {
-                    if m.context[i].parent == parent {
-                        continue;
-                    }
-                    let old = m.context[i].dates;
-                    let new = inherited.for_child(&m.items, i);
-                    if new != old {
-                        if n > 1 {
-                            message += " · inherited dates change";
-                            break;
-                        }
-                        let day = |d: Option<Date>| d.map_or("none".into(), |d| d.to_string());
-                        if old.plan != new.plan {
-                            message += &format!(" · plan {}", day(new.planned()));
-                        }
-                        if old.deadline != new.deadline {
-                            message += &format!(" · due {}", day(new.due().map(|d| d.date())));
-                        }
-                    }
-                }
-                (message, Action::Branches(*j, roots))
+                (message, action)
             }
-            Target::Scope(view) => match view.as_str() {
-                "Today" => day(jiff::Zoned::now().date(), false),
-                "Flagged" => ("Flag selected tasks".into(), Action::Adjust("flag")),
-                "Inbox" => ("Return to Inbox".into(), Action::Adjust("inbox")),
-                "Completed" => {
-                    ensure!(
-                        ids.iter().all(|&i| !m.items[i].finished()),
-                        "Choose open tasks to complete."
-                    );
-                    ("Complete selected tasks".into(), Action::Complete)
-                }
-                "Review" => {
-                    ensure!(
-                        ids.iter()
-                            .all(|&i| m.items[i].workflow.project && !m.items[i].finished()),
-                        "Choose open projects to review."
-                    );
-                    ("Review today".into(), Action::Review)
-                }
-                _ if view.starts_with("tag:") => {
-                    ensure!(
-                        ids.iter().all(|&i| m.lists[m.index(m.items[i].task.calendar)]
-                            .task_capabilities()
-                            .is_some_and(|c| c.categories)),
-                        "This list does not support tags."
-                    );
-                    (format!("Add tag · {}", &view[4..]), Action::Tag(view[4..].into()))
-                }
-                _ if let Some(j) = m.project(view) => {
-                    m.check_branches(&roots, j, zone)?;
-                    let mut path = vec![];
-                    let mut ancestor = Some(j);
-                    while let Some(i) = ancestor {
-                        path.push(m.items[i].task.summary.as_str());
-                        ancestor = m.context[i].parent;
-                    }
-                    path.reverse();
-                    (
-                        format!(
-                            "Inside {} · {} · {n} selected",
-                            path.join(" / "),
-                            m.labels[m.index(m.items[j].task.calendar)]
-                        ),
-                        Action::Branches(j, roots),
-                    )
-                }
-                _ => {
-                    let j = m
-                        .lists
-                        .iter()
-                        .position(|c| c.task_list_id().id.to_string() == *view)
-                        .context("Choose a task list or project.")?;
-                    let dest = &m.lists[j];
-                    ensure!(dest.can_create_task(), "Destination list is read only.");
-                    for &i in &roots {
-                        let r = &m.items[i].task;
-                        let c = &m.lists[m.index(r.calendar)];
-                        ensure!(
-                            c.id != dest.id && c.account == dest.account && c.details.service == dest.details.service,
-                            "Choose another list on the same account."
-                        );
-                        ensure!(
-                            c.details.service != cal::Service::GraphTasks,
-                            "Move this task in Microsoft To Do."
-                        );
-                        ensure!(
-                            c.is_local() || r.parent.is_none(),
-                            "Detach the subtask before moving it to another list."
-                        );
-                        ensure!(
-                            c.details.service != cal::Service::GoogleTasks || m.context[i].end == i + 1,
-                            "Move Google subtasks separately first."
-                        );
-                        for child in &m.items[i..m.context[i].end] {
-                            child.task.check_change(c, TaskChange::Delete)?;
-                        }
-                    }
-                    (
-                        format!("Move to {} · {n} selected", m.labels[j]),
-                        Action::List(j, roots),
-                    )
-                }
-            },
+            Target::Scope(view) => m.scope_drop(&ids, view, jiff::Zoned::now().date())?,
         };
         Ok(DropPlan {
             message,
@@ -333,39 +139,24 @@ impl TaskWindow {
 
     fn commit_drop(self: &Rc<Self>, plan: DropPlan, widget: &gtk::Widget) -> bool {
         match plan.action {
-            Action::Branches(j, roots) => self.move_branches(&roots, j, plan.zone),
+            Action::Branches(j, roots) => match self.model().move_actions(&roots, j, plan.zone) {
+                Ok(actions) => self.save_move(actions, j, plan.zone),
+                Err(e) => self.say(&e.to_string()),
+            },
             Action::List(j, roots) => {
                 let m = self.model();
-                self.submit(
-                    roots
-                        .into_iter()
-                        .map(|i| TaskAction::Move(Box::new(m.items[i].clone()), m.lists[j].task_list_id()))
-                        .collect(),
-                    false,
-                );
+                self.submit(m.move_list_actions(&roots, m.lists[j].task_list_id()), false);
             }
             Action::Tag(tag) => self.add_tag(&tag),
-            Action::OrderTag => {
+            Action::OrderTag(_) => {
                 return self.order_tag("drop", widget.downcast_ref().map(|r| (r, plan.zone == Zone::After)));
             }
             Action::Adjust(kind) => self.adjust(kind),
             Action::Complete => self.complete(&self.selected(), true, false),
             Action::Date(day, deadline) => self.schedule(day, deadline),
             Action::Review => {
-                let m = self.model();
-                let today = jiff::Zoned::now().date();
-                self.submit(
-                    self.selected()
-                        .into_iter()
-                        .map(|i| {
-                            let row = &m.items[i];
-                            let mut flow = row.workflow.clone();
-                            flow.review = Some(today.to_string());
-                            TaskAction::Edit(Box::new(row.clone()), TaskEdit::default(), flow)
-                        })
-                        .collect(),
-                    false,
-                );
+                let actions = self.model().review_today_actions(&self.selected(), jiff::Zoned::now().date());
+                self.submit(actions, false);
             }
         }
         self.busy.get()
@@ -737,7 +528,7 @@ fn branch_drop_feedback_and_undo() -> Result<()> {
     assert_eq!(w.drag_state.line.borrow().as_ref().unwrap().margin_start(), 20);
     assert!(w.cancel_drag());
     assert!(w.prefs.borrow().collapsed.contains(&parent));
-    assert!(w.undo.borrow().is_empty());
+    assert!(w.undo.is_empty());
     wait(|| row(4).height() > 0);
     select();
     let adj = w.scroll.vadjustment();
@@ -781,7 +572,7 @@ fn branch_drop_feedback_and_undo() -> Result<()> {
     assert_eq!(after.context[3].parent, Some(2));
     assert_eq!(after.context[4].parent, Some(0));
     assert_eq!(after.context[5].parent, Some(4));
-    assert_eq!(w.undo.borrow().len(), 1);
+    assert_eq!(w.undo.len(), 1);
     w.undo();
     wait(|| !w.busy.get() && row(4).height() > 0);
     let snapshot = |m: &Model| {
@@ -795,7 +586,7 @@ fn branch_drop_feedback_and_undo() -> Result<()> {
     assert_eq!(motion(&row(4), 0.5), gdk::DragAction::MOVE);
     put("C", "", 4, "newer")?;
     release(&row(4), 0.5);
-    assert!(w.undo.borrow().is_empty(), "{}", w.status.text());
+    assert!(w.undo.is_empty(), "{}", w.status.text());
     assert_eq!(snapshot(&Model::load(&db, &cfg)?), snapshot(&initial));
     w.window.close();
     Ok(())

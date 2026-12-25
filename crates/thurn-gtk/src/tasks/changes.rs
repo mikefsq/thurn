@@ -1,15 +1,6 @@
 use super::*;
 
-pub(super) struct Undo {
-    receipt: cal::TaskReceipt,
-    pub tag: Option<organize::TagUndo>,
-    review: Option<String>,
-    today: Vec<(String, bool)>,
-}
-
-fn edit(r: &TaskItem, e: TaskEdit) -> TaskAction {
-    TaskAction::Edit(Box::new(r.clone()), e, r.workflow.clone())
-}
+use thurn_app::tasks::persistence::{self, Batch, Saved};
 
 impl TaskWindow {
     pub(super) fn ready(&self) -> bool {
@@ -56,162 +47,114 @@ impl TaskWindow {
         if self.busy.replace(true) {
             return;
         }
-        let actions_folder = if matches!(actions.first(),Some(TaskAction::Create(_,_,flow)) if flow.project) {
-            self.prefs.borrow().view.strip_prefix("folder:").map(str::to_owned)
-        } else {
-            None
-        };
+        let batch = Batch::new(actions, project, destination, &self.prefs.borrow().view, self.reviewing.borrow().as_deref());
         let from_outline = gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|f| f.is_ancestor(&self.list))
             || self.positions.picking.get();
-        let review = self.reviewing.borrow().clone().filter(|id| {
-            self.prefs.borrow().view == "Review"
-                && actions.iter().any(|a| {
-                    matches!(a, TaskAction::Edit(r, _, flow)
-                if r.id() == *id && r.workflow.review != flow.review)
-                })
-        });
-        let today: Vec<_> = if self.prefs.borrow().view == "Today" {
-            actions
-                .iter()
-                .filter_map(|a| match a {
-                    TaskAction::Change(row, TaskChange::SetDone(done)) => Some((row.id(), *done)),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            vec![]
-        };
         // Acknowledge keyboard and bulk completions as soon as the write
         // starts. The busy guard keeps toggled signals from submitting again.
-        for (id, done) in &today {
+        for (id, done) in &batch.today {
             if let Some(check) = self.positions.today_checks.borrow().get(id).and_then(|w| w.upgrade()) {
                 check.set_active(*done);
             }
         }
         self.form.set_sensitive(false);
         self.list.set_sensitive(false);
-        let paths = g.paths.clone();
-        let cfg = g.cfg();
         let weak = Rc::downgrade(self);
         self.say("Saving…");
-        crate::jobs::run(
-            "task-save",
-            move || {
-                cal::save_task_batch(&paths, &cfg, &actions, project.as_deref(), destination.as_ref())
-                    .map_err(|e| format!("{e:#}"))
-            },
-            move |result| {
-                let Some(w) = weak.upgrade() else { return };
-                w.busy.set(false);
-                w.form.set_sensitive(true);
-                w.list.set_sensitive(true);
-                match result {
-                    Ok(receipt) => {
-                        let mail = w.mail_origin.borrow().is_some();
-                        let add_row = w.entry.take().is_some();
-                        w.end_capture();
-                        w.inline_edit.set(false);
-                        w.dirty.set(false);
-                        if receipt.is_empty() {
-                            w.reload();
-                            w.say("No changes to save.");
+        g.clone().save_task_edit(batch, self.undo.clone(), move |result| {
+            let Some(w) = weak.upgrade() else { return };
+            w.busy.set(false);
+            w.form.set_sensitive(true);
+            w.list.set_sensitive(true);
+            match result {
+                Ok(saved) => {
+                    let mail = w.mail_origin.borrow().is_some();
+                    let add_row = w.entry.take().is_some();
+                    w.end_capture();
+                    w.inline_edit.set(false);
+                    w.dirty.set(false);
+                    let Some(Saved { created, remote, today, folder: actions_folder }) = saved else {
+                        w.reload();
+                        return w.say("No changes to save.");
+                    };
+                    let completing = !today.is_empty();
+                    w.acknowledge(&today, false);
+                    after(&w);
+                    if let (Some(id), Some(folder)) = (&created, actions_folder) {
+                        w.prefs.borrow_mut().organize.filing.insert(id.clone(), folder);
+                        w.persist();
+                    }
+                    w.updated(&g);
+                    if from_outline
+                        && created.is_none()
+                        && let Some(r) = w.list.selected_rows().first()
+                    {
+                        r.grab_focus();
+                    }
+                    if mail {
+                        g.set_status(
+                            if remote {
+                                "Task saved · queued for sync"
+                            } else {
+                                "Task saved"
+                            },
+                            false,
+                        );
+                        return;
+                    }
+                    if let Some(id) = created {
+                        if add_row {
+                            w.finish_row(&id, another);
                             return;
                         }
-                        let created = receipt.selected.clone();
-                        let remote = !receipt.operations.is_empty();
-                        for (a, _) in &receipt.operations {
-                            g.calendar_sync.request_for(a.clone());
-                        }
-                        let mut history = w.undo.borrow_mut();
-                        let completing = !today.is_empty();
-                        w.acknowledge(&today, false);
-                        history.push(Undo {
-                            receipt,
-                            tag: None,
-                            review,
-                            today,
-                        });
-                        if history.len() > 50 {
-                            history.remove(0);
-                        }
-                        drop(history);
-                        after(&w);
-                        if let (Some(id), Some(folder)) = (&created, actions_folder) {
-                            w.prefs.borrow_mut().organize.filing.insert(id.clone(), folder);
-                            w.persist();
-                        }
-                        w.updated(&g);
-                        if from_outline
-                            && created.is_none()
-                            && let Some(r) = w.list.selected_rows().first()
-                        {
-                            r.grab_focus();
-                        }
-                        if mail {
-                            g.set_status(
-                                if remote {
-                                    "Task saved · queued for sync"
-                                } else {
-                                    "Task saved"
-                                },
-                                false,
-                            );
-                            return;
-                        }
-                        if let Some(id) = created {
-                            if add_row {
-                                w.finish_row(&id, another);
+                        if another {
+                            let m = w.model();
+                            if let Some(i) = m.items.iter().position(|r| r.id() == id) {
+                                let parent = m.context[i].parent.map(|p| m.items[p].task.binding.clone());
+                                if w.prefs.borrow().view != "Inbox" {
+                                    w.prefs.borrow_mut().view = m.items[i].task.binding.list.id.to_string();
+                                }
+                                w.navigation();
+                                w.draw();
+                                w.capture(false, parent, None);
                                 return;
                             }
-                            if another {
-                                let m = w.model();
-                                if let Some(i) = m.items.iter().position(|r| r.id() == id) {
-                                    let parent = m.context[i].parent.map(|p| m.items[p].task.binding.clone());
-                                    if w.prefs.borrow().view != "Inbox" {
-                                        w.prefs.borrow_mut().view = m.items[i].task.binding.list.id.to_string();
-                                    }
-                                    w.navigation();
-                                    w.draw();
-                                    w.capture(false, parent, None);
-                                    return;
-                                }
-                            }
-                            w.reveal(&id);
                         }
-                        if w.narrow.get() {
-                            w.back();
-                        }
-                        w.say(if completing && remote {
-                            "Updated on this device · queued for sync · Undo available"
-                        } else if completing {
-                            "Updated · Undo available"
-                        } else if remote {
-                            "Saved on this device · queued for sync"
-                        } else {
-                            "Saved"
-                        });
+                        w.reveal(&id);
                     }
-                    Err(error) => {
-                        if !w.inline_edit.get() {
-                            if w.dirty.get() && w.quick.borrow().is_none() {
-                                w.show_details();
-                            }
-                            if !w.dirty.get() {
-                                w.reload();
-                                if from_outline {
-                                    w.focus_selection();
-                                }
+                    if w.narrow.get() {
+                        w.back();
+                    }
+                    w.say(if completing && remote {
+                        "Updated on this device · queued for sync · Undo available"
+                    } else if completing {
+                        "Updated · Undo available"
+                    } else if remote {
+                        "Saved on this device · queued for sync"
+                    } else {
+                        "Saved"
+                    });
+                }
+                Err(error) => {
+                    if !w.inline_edit.get() {
+                        if w.dirty.get() && w.quick.borrow().is_none() {
+                            w.show_details();
+                        }
+                        if !w.dirty.get() {
+                            w.reload();
+                            if from_outline {
+                                w.focus_selection();
                             }
                         }
-                        w.say(&error);
-                        if let Some(draft) = w.entry.borrow().as_ref() {
-                            w.form.set_sensitive(false);
-                            draft.focus();
-                        }
+                    }
+                    w.say(&error);
+                    if let Some(draft) = w.entry.borrow().as_ref() {
+                        w.form.set_sensitive(false);
+                        draft.focus();
                     }
                 }
-            },
-        );
+            }
+        });
     }
     fn updated(self: &Rc<Self>, g: &Rc<Gui>) {
         if let Some(cal) = g.windows.calendar.borrow().clone() {
@@ -219,99 +162,49 @@ impl TaskWindow {
         }
         self.reload();
         g.refresh_sidebar(crate::sidebar::Tab::Tasks);
-        g.refresh_reminders();
-        crate::dispatch::wake();
     }
     pub(super) fn undo(self: &Rc<Self>) {
         if !self.ready() {
             return;
         }
         let Some(g) = self.gui.upgrade() else { return };
-        let Some(Undo {
-            receipt,
-            tag,
-            review,
-            today,
-        }) = self.undo.borrow_mut().pop()
-        else {
-            self.say("No more changes here. Manage Lists shows recent synced changes.");
-            return;
-        };
+        if self.undo.is_empty() {
+            return self.say("No more changes here. Manage Lists shows recent synced changes.");
+        }
         self.busy.set(true);
         self.form.set_sensitive(false);
         self.list.set_sensitive(false);
         self.say("Undoing change…");
         let weak = Rc::downgrade(self);
-        let paths = g.paths.clone();
-        let cfg = g.cfg();
-        crate::jobs::run(
-            "task-undo",
-            move || {
-                let result = receipt.undo(&paths, &cfg).map_err(|e| format!("{e:#}"));
-                Ok((receipt, result))
-            },
-            move |r| {
-                let Some(w) = weak.upgrade() else { return };
-                w.busy.set(false);
-                w.form.set_sensitive(true);
-                w.list.set_sensitive(true);
-                let success = matches!(r, Ok((_, Ok(_))));
-                if success {
-                    if let Some(delta) = &tag {
-                        w.restore_tag(delta);
-                    }
-                    if review.is_some() && w.prefs.borrow().view == "Review" {
-                        w.reviewing.replace(review.clone());
-                    }
-                    w.acknowledge(&today, true);
+        g.clone().undo_task_edit(self.undo.clone(), move |result| {
+            let Some(w) = weak.upgrade() else { return };
+            w.busy.set(false);
+            w.form.set_sensitive(true);
+            w.list.set_sensitive(true);
+            if let Ok(restored) = &result {
+                if let Some(delta) = &restored.tag { w.restore_tag(delta); }
+                if restored.review.is_some() && w.prefs.borrow().view == "Review" {
+                    w.reviewing.replace(restored.review.clone());
                 }
-                w.updated(&g);
-                if success && !today.is_empty() && w.prefs.borrow().view == "Today" {
-                    w.redraw(&today.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
-                    w.focus_selection();
-                }
-                match r {
-                    Ok((receipt, Ok(reversed))) => {
-                        for (account, _) in &receipt.operations {
-                            g.calendar_sync.request_for(account.clone());
-                        }
-                        // Coalesced drafts have just one confirmed server edit.
-                        // Its reversal also covers earlier receipts for that ID.
-                        if !reversed.is_empty() {
-                            w.undo.borrow_mut().retain_mut(|entry| {
-                                let older = &mut entry.receipt;
-                                older.operations.retain(|(_, id)| !reversed.contains(id));
-                                !older.is_empty()
-                            });
-                            w.say("Change undone on this device · queued for sync");
-                        } else {
-                            w.say("Change undone");
-                        }
+                w.acknowledge(&restored.today, true);
+            }
+            w.updated(&g);
+            match result {
+                Ok(restored) => {
+                    if !restored.today.is_empty() && w.prefs.borrow().view == "Today" {
+                        w.redraw(&restored.today.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
+                        w.focus_selection();
                     }
-                    Ok((receipt, Err(e))) => {
-                        w.undo.borrow_mut().push(Undo {
-                            receipt,
-                            tag,
-                            review,
-                            today,
-                        });
-                        w.say(&e);
-                    }
-                    Err(e) => w.say(&e),
+                    w.say(if restored.remote { "Change undone on this device · queued for sync" } else { "Change undone" });
                 }
-            },
-        );
+                Err(e) => w.say(&e),
+            }
+        });
     }
+
     fn acknowledge(&self, changes: &[(String, bool)], undo: bool) {
         if self.prefs.borrow().view == "Today" {
-            let mut held = self.positions.acknowledged.borrow_mut();
-            for (id, done) in changes {
-                if *done != undo {
-                    held.insert(id.clone());
-                } else {
-                    held.remove(id);
-                }
-            }
+            persistence::acknowledge(&mut self.positions.acknowledged.borrow_mut(), changes, undo);
         }
     }
 
@@ -368,42 +261,12 @@ impl TaskWindow {
         if ids.is_empty() {
             return self.say("Select a task to delete.");
         }
-        let m = self.model();
-        let remove = if tree { self.model().branch(&ids) } else { ids };
-        let set: HashSet<_> = remove.iter().copied().collect();
-        let mut actions = Vec::new();
-        if !tree {
-            for (i, ctx) in m.context.iter().enumerate() {
-                if !set.contains(&i) && ctx.parent.is_some_and(|p| set.contains(&p)) {
-                    let mut parent = ctx.parent;
-                    while let Some(p) = parent.filter(|p| set.contains(p)) {
-                        parent = m.context[p].parent;
-                    }
-                    actions.push(edit(
-                        &m.items[i],
-                        TaskEdit {
-                            parent: Some(parent.map(|p| m.items[p].task.binding.clone())),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
-        }
-        let detail = if tree {
-            "All descendants will also be removed."
-        } else {
-            "Surviving children will move up to the nearest remaining parent."
-        };
-        actions.extend(
-            remove
-                .iter()
-                .rev()
-                .map(|&i| TaskAction::Change(Box::new(m.items[i].clone()), TaskChange::Delete)),
-        );
+        let (count, actions) = self.model().delete_actions(ids, tree);
+        let detail = if tree { "All descendants will also be removed." } else { "Surviving children will move up to the nearest remaining parent." };
         let weak = Rc::downgrade(self);
         dialogs::confirm(
             &self.window,
-            &format!("Delete {} task(s)?", remove.len()),
+            &format!("Delete {} task(s)?", count),
             &format!("{detail} Some providers cannot undo deletion."),
             "Delete",
             move || {
@@ -421,17 +284,8 @@ impl TaskWindow {
         }
         let ids = self.selected();
         let m = self.model();
-        let Some(&first) = ids.first() else { return };
-        let c = &m.lists[m.index(m.items[first].task.calendar)];
-        let targets: Vec<_> = m
-            .lists
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| {
-                l.account == c.account && l.can_create_task() && l.details.service == c.details.service && l.id != c.id
-            })
-            .collect();
-        if targets.is_empty() {
+        let (names, lists): (Vec<_>, Vec<_>) = m.move_targets(&ids).into_iter().unzip();
+        if names.is_empty() {
             return self.say("No other writable list on this account.");
         }
         let d = gtk::Window::builder()
@@ -444,8 +298,7 @@ impl TaskWindow {
         dialogs::dismiss_on_escape(&d);
         let ok = button("Move", "Move selected branches");
         let cancel = gtk::Button::with_label("Cancel");
-        let dd = choices(&targets.iter().map(|(i, _)| m.labels[*i].clone()).collect::<Vec<_>>());
-        let lists: Vec<_> = targets.iter().map(|(_, c)| c.task_list_id()).collect();
+        let dd = choices(&names);
         body.append(&label("Move selected tasks and their descendants to"));
         body.append(&dd);
         let buttons = line();
@@ -465,23 +318,9 @@ impl TaskWindow {
             if let Some(w) = weak.upgrade()
                 && w.ready()
             {
-                let mut end = 0;
-                w.submit(
-                    ids.iter()
-                        .copied()
-                        .filter_map(|i| {
-                            if i < end {
-                                return None;
-                            }
-                            end = m.context[i].end;
-                            Some(TaskAction::Move(
-                                Box::new(m.items[i].clone()),
-                                lists[dd.selected() as usize],
-                            ))
-                        })
-                        .collect(),
-                    false,
-                );
+                if let Some(&list) = lists.get(dd.selected() as usize) {
+                    w.submit(m.move_list_actions(&ids, list), false);
+                }
             }
             if let Some(d) = dlg.upgrade() {
                 d.close();
@@ -501,30 +340,9 @@ impl TaskWindow {
         }
     }
     pub(super) fn check_field(&self, ids: &[usize], field: &str) -> bool {
-        if ids.is_empty() {
-            self.say("Select at least one task.");
+        if let Err(err) = self.model().check_field(ids, field) {
+            self.say(&err.to_string());
             return false;
-        }
-        let m = self.model();
-        for &i in ids {
-            let t = &m.items[i].task;
-            let index = m.index(t.calendar);
-            let list = &m.lists[index];
-            if let Err(err) = t.check_edit(list) {
-                self.say(&format!("{field} · {} · {err}", m.labels[index]));
-                return false;
-            }
-            if !list.task_capabilities().is_some_and(|cap| match field {
-                "Tags" => cap.categories,
-                "Project" => cap.hierarchy,
-                _ => true,
-            }) {
-                self.say(&format!(
-                    "{field} unavailable in {}. Select tasks from supported lists.",
-                    m.labels[index]
-                ));
-                return false;
-            }
         }
         true
     }
@@ -538,23 +356,8 @@ impl TaskWindow {
         if !self.ready() {
             return;
         }
-        let m = self.model();
-        let mut a = Vec::new();
-        for i in self.selected() {
-            let row = &m.items[i];
-            let mut w = row.workflow.clone();
-            let e = TaskEdit::default();
-            match kind {
-                "inbox" => w.inbox = true,
-                "flag" => w.flagged = true,
-                "unflag" => w.flagged = false,
-                _ => w.inbox = false,
-            }
-            if w != row.workflow {
-                a.push(TaskAction::Edit(Box::new(row.clone()), e, w));
-            }
-        }
-        self.submit(a, false);
+        let actions = self.model().adjust_actions(&self.selected(), kind);
+        self.submit(actions, false);
     }
     pub(super) fn inline(self: &Rc<Self>) {
         let Some(i) = self.single() else { return };

@@ -3,8 +3,6 @@ use super::{activity, editor::{After, Form}, window};
 use crate::Gui;
 use std::{rc::Rc, sync::Arc};
 use thurn_app::{config::Config, jobs, runtime};
-use thurn_base::Paths;
-use thurn_mail::send::block_on;
 use thurn_pim::invite::{self, Elsewhere, Person};
 
 pub struct Plan {
@@ -99,17 +97,9 @@ async fn reload_config(g: &Rc<Gui>) {
 pub fn busy(g: &Gui) -> bool { g.calendar.events.jobs.busy() }
 
 /// Send or store an answer to an invitation. The result shows in the main window.
-pub fn invite_job(g: &Gui, what: &str, job: impl FnOnce(&Config, &Paths) -> anyhow::Result<String> + Send + 'static) {
-    g.set_status(&format!("{what}…"), false);
-    let (cfg, paths, g) = (g.cfg(), g.paths.clone(), g.rc());
-    runtime::spawn(async move {
-        match jobs::work("invitation", move || job(&cfg, &paths).map_err(|e| format!("{e:#}"))).await.and_then(|r| r) {
-            Ok(text) => {
-                g.set_status(&text, false);
-                g.record_activity(&format!("calendar: {text}"), false);
-            }
-            Err(e) => g.set_status(&e, true),
-        }
+pub fn invite_job(g: &Gui, answer: Elsewhere) {
+    let g = g.rc();
+    g.clone().run_invitation(thurn_app::events::invitations::Job::elsewhere(answer), move || {
         g.invitations_changed();
         window::reload(&g);
         activity::refresh(&g);
@@ -129,7 +119,7 @@ pub fn ask_elsewhere(g: &Gui, list: Vec<Elsewhere>) {
             let parent = g.calendar.frame.borrow().clone().or_else(|| g.main_frame());
             match g.choose(parent.as_ref(), &e.describe(), &detail, &["Later", "Don't Send", "Send"], Some(2)).await {
                 1 => if let Err(e) = invite::keep_elsewhere(&g.paths, &e) { g.record_activity(&format!("calendar: {e:#}"), true); },
-                2 => invite_job(&g, "Sending your answer", move |cfg, paths| block_on(invite::send_elsewhere(cfg, paths, &e))),
+                2 => invite_job(&g, e),
                 _ => {}
             }
         }

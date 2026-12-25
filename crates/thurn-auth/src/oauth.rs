@@ -15,7 +15,6 @@ use std::time::Instant;
 mod callback;
 pub mod credentials;
 pub mod revoke;
-pub mod secret_file;
 pub use revoke::notice as sign_out_notice;
 pub mod store_key;
 pub use store_key::migrate;

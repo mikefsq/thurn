@@ -1,4 +1,5 @@
 use super::*;
+use thurn_app::events::exchange as server;
 
 impl CalendarWin {
     pub(super) fn exchange_file_rows(self: &Rc<Self>, list: &gtk::Box, account: &str, event: &str, files: &[EventAttachment]) {
@@ -50,8 +51,7 @@ impl CalendarWin {
         let (cfg, paths) = (g.cfg(), g.paths.clone());
         let (probe, home) = (cfg.clone(), paths.clone());
         let check = gio::spawn_blocking(move ||
-            probe.filters.virus != thurn_app::config::ClamMode::Off &&
-            !thurn_mail::filters::Filters::detect(&probe, &home).has_scanner()).await;
+            server::needs_confirmation(&probe, &home)).await;
         if !self.current() {
             return match check {
                 Ok(true) => g.set_status("Attachment cancelled. ClamAV is unavailable.", true),
@@ -68,8 +68,7 @@ impl CalendarWin {
         let account = account.to_owned();
         self.status.set_text(&format!("Downloading {name}…"));
         let result = gio::spawn_blocking(move || {
-            let acct = cfg.pim_account(&account)?;
-            thurn_mail::send::block_on(graph_calendar::fetch_file(&acct, &cfg, &paths, &event, &file, destination.as_deref(), confirmed_unscanned))
+            server::fetch(&cfg, &paths, &account, &event, &file, destination.as_deref(), confirmed_unscanned)
         }).await;
         let (text, error) = match result {
             Ok(Ok(Some(warning))) => (warning.to_string(), true),
@@ -105,8 +104,7 @@ impl CalendarWin {
             glib::spawn_future_local(async move {
                 let (owner, id) = (account.clone(), event.clone());
                 let result = gio::spawn_blocking(move || {
-                    let acct = cfg.pim_account(&owner)?;
-                    thurn_mail::send::block_on(graph_calendar::event_attachments(&acct, &paths, &id))
+                    server::files(&cfg, &paths, &owner, &id)
                 }).await;
                 match result {
                     Ok(Ok(files)) => win.exchange_file_rows(&list, &account, &event, &files),
@@ -121,22 +119,19 @@ impl CalendarWin {
 
     pub(super) fn duplicate_notice(self: &Rc<Self>, g: &Gui, panel: &gtk::Box, native: &Object) {
         let Some(cal) = self.calendar(native.calendar).filter(graph_calendar::is_graph) else { return };
-        let copies = match graph_calendar::imported_copies(&g.store, native) {
+        let copies = match server::copies(&g.store, native) {
             Ok(copies) => copies,
             Err(e) => {
                 self.status.set_text(&format!("Could not check for duplicate invitations: {e}"));
                 return;
             }
         };
-        for copy in copies {
-            let Some(master) = copy.ical.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none()) else { continue };
-            let title = master.text("SUMMARY");
-            let series = master.get("RRULE").is_some();
+        for (copy, title, series) in copies {
             let note = gtk::Label::builder()
                 .label(format!("Showing the Microsoft 365 meeting. Hidden imported copy: {title}"))
                 .wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(55).xalign(0.0).build();
             panel.append(&note);
-            if !cal.can_edit() || cal.delegated { continue; }
+            if !server::removable(&cal) { continue; }
             let remove = gtk::Button::with_label("Remove Imported Copy…");
             remove.set_halign(gtk::Align::Start);
             let (weak, native, cal) = (Rc::downgrade(self), native.clone(), cal.clone());
@@ -156,8 +151,7 @@ impl CalendarWin {
                 ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
                     let (Ok(1), Some(me)) = (r, weak.upgrade()) else { return };
                     me.run_edit("Removing imported copy", move || {
-                        thurn_mail::send::block_on(graph_calendar::remove_imported_copy(&acct, &paths, &cal, &native, &copy))
-                            .map(|_| "Removed imported copy".to_owned()).map_err(|e| format!("{e:#}"))
+                        server::remove(&acct, &paths, &cal, &native, &copy)
                     });
                 });
             });

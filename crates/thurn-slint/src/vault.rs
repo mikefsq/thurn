@@ -7,9 +7,7 @@ use thurn_base::Paths;
 
 /// False when the user wants to quit.
 pub async fn prepare(paths: &Paths) -> anyhow::Result<bool> {
-    let create = !secrets::has_vault(paths)?;
-    // A profile without desktop keyring access can run unattended, so it gets no question.
-    if create && (!secrets::enabled() || jobs::work("keyring", secrets::available).await.unwrap_or(false)) { return Ok(true); }
+    let Some(create) = thurn_app::accounts::setup::vault_prompt(paths).await? else { return Ok(true) };
     let paths = paths.clone();
     prompt(VaultDialog::new()?, create, move |password| secrets::open_vault(&paths, password, create)).await
 }

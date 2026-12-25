@@ -5,18 +5,7 @@ use thurn_base::Paths;
 
 pub async fn prepare(app: &gtk::Application) -> anyhow::Result<bool> {
     let paths = Paths::discover()?;
-    let create = !secrets::has_vault(&paths)?;
-    // A separate THURN_HOME with desktop access disabled may be running
-    // unattended. An explicit 'account vault' still enables it there.
-    if create
-        && (!secrets::enabled()
-            || gio::spawn_blocking(secrets::available)
-                .await
-                .unwrap_or(false))
-    {
-        return Ok(true);
-    }
-
+    let Some(create) = thurn_app::accounts::setup::vault_prompt(&paths).await? else { return Ok(true) };
     prompt(app, paths, create).await
 }
 

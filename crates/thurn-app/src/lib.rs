@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod activity;
 mod app;
 pub mod config;
+mod coordination;
 pub mod diagnostics;
 pub mod engine;
 #[cfg(test)]
@@ -19,6 +20,7 @@ pub mod outgoing;
 pub mod people;
 pub mod pim;
 pub mod profile;
+pub mod private_sync;
 pub mod reader;
 pub mod refresh;
 pub mod reminders;

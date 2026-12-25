@@ -104,10 +104,8 @@ impl MessageWindow {
                     glib::timeout_add_local_once(g.cfg().view.mark_read_delay(), move || {
                         let (Some(w), Some(g)) = (weak.upgrade(), owner.upgrade()) else { return };
                         if w.preview.content.is_mapped() && w.preview.arm_read.replace(false)
-                            && let Ok(Some(row)) = g.store.row(w.id())
-                            && row.folder_id == w.row.folder_id && row.message_id == w.row.message_id
                         {
-                            g.set_flags(vec![row], thurn_store::store::SEEN, true);
+                            g.mark_shown_read(&w.row);
                         }
                     });
                 });
@@ -202,15 +200,9 @@ impl MessageWindow {
 
         let group = gio::SimpleActionGroup::new();
         for name in gui.window.list_actions() {
-            if self.row.id < 0 && !matches!(name.as_str(), "headers" | "source" | "print" | "export-pdf" | "save-messages" | "save-attachments") { continue; }
+            if self.row.id < 0 && !thurn_app::reader::actions::for_file(&name) { continue; }
             let Some(main) = gui.window.lookup_action(&name) else { continue };
-            let message_action = name.starts_with("tag-") || matches!(name.as_str(),
-                "reply" | "reply-all" | "reply-list" | "forward" | "browser" | "archive" | "delete" | "junk" |
-                "links" | "source" | "headers" | "print" | "save-messages" |
-                "forward-attached" | "edit-new" | "redirect" | "add-sender" | "toggle-read" | "toggle-flag" | "flag-color" | "set-priority" |
-                "move" | "move-again" | "mute" | "block" | "copy" | "send-again" | "save-attachments" |
-                "export-pdf" | "select-thread" | "open-window" | "open-conversation" | "rule-from-message" | "task-from-message" | "apply-rules"
-            );
+            let message_action = thurn_app::reader::actions::for_message(&name);
             if !message_action {
                 group.add_action(&main);
                 continue;
@@ -220,15 +212,11 @@ impl MessageWindow {
             action.connect_activate(move |_, arg| {
                 let (Some(w), Some(g)) = (window.upgrade(), gui.upgrade()) else { return };
                 if name == "rule-from-message" { return g.rule_from_message(&w.row); }
-                let row = if w.id() < 0 { w.row.clone() } else { match g.store.row(w.id()) {
+                let row = match g.current_message(&w.row) {
                     Ok(Some(row)) => row,
                     Ok(None) => { w.window.close(); return; }
                     Err(e) => { g.set_status(&format!("Could not read the message: {e}"), true); return; }
-                }};
-                if row.folder_id != w.row.folder_id || row.message_id != w.row.message_id {
-                    w.window.close();
-                    return;
-                }
+                };
                 match name.as_str() {
                     "task-from-message" => g.capture_message(&row, Some(&w.pane())),
                     "reply" | "reply-all" | "reply-list" | "forward" => g.compose_for_row(&name, Some(row), &w.pane()),

@@ -119,7 +119,7 @@ impl Gui {
                 }
                 Ok(2) => {
                     let e2 = e.clone();
-                    g.invite_job("Sending your answer", move |cfg, paths| thurn_mail::send::block_on(invite::send_elsewhere(&cfg, &paths, &e2)));
+                    g.invite_job(thurn_app::events::invitations::Job::elsewhere(e2));
                 }
                 _ => {}
             }

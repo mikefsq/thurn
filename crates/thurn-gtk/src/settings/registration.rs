@@ -2,15 +2,14 @@
 use super::{Settings, Value, accounts};
 use gtk::prelude::*;
 use thurn_app::settings::registration_keys as keys;
-use thurn_app::{config::Provider, oauth};
+use thurn_app::{accounts::ClientRegistration, config::Provider};
+#[cfg(test)]
+use thurn_app::oauth;
 
 pub(super) struct OAuthRegistration {
     pub toggle: gtk::CheckButton,
-    provider: Provider,
+    client: ClientRegistration,
     entries: Vec<gtk::Entry>,
-    saved_secret: bool,
-    initially_active: bool,
-    original: [Option<String>; 2],
 }
 
 impl OAuthRegistration {
@@ -20,23 +19,10 @@ impl OAuthRegistration {
         provider: Provider,
         saved: Option<&accounts::AccountSettings>,
     ) -> Self {
-        // Fastmail can register dynamically with an empty built-in ID.
-        let default_id = oauth::default_client_id(provider);
-        let required = default_id.is_none();
-        let default_id = default_id.filter(|v| !v.is_empty());
-        let mut original = std::array::from_fn(|i| {
-            let key = keys(provider).get(i)?;
-            if *key == "client_secret" { return None; }
-            saved?.get(&["auth", key]).filter(|v| !v.trim().is_empty())
-        });
-        // Older Fastmail setup forms saved the prefilled metadata URL as an override.
-        if provider == Provider::Fastmail && original[0].as_deref() == default_id {
-            original[0] = None;
-        }
-        let saved_secret = saved.is_some_and(accounts::AccountSettings::has_client_secret);
+        let client = ClientRegistration::load(provider, saved);
+        let required = client.required;
         let toggle = gtk::CheckButton::with_label("Override OAuth registration");
-        let initially_active = required || original.iter().any(Option::is_some);
-        toggle.set_active(initially_active);
+        toggle.set_active(client.initially_active());
         toggle.set_sensitive(!required);
         if required {
             toggle.set_tooltip_text(Some(
@@ -57,16 +43,16 @@ impl OAuthRegistration {
             .map(|(i, key)| {
                 let (title, hint) = match *key {
                     "tenant" => ("Tenant", "common (default), organizations, or a tenant ID"),
-                    "client_secret" if saved_secret => ("Client secret", "Leave blank to keep the saved secret"),
+                    "client_secret" if client.saved_secret => ("Client secret", "Leave blank to keep the saved secret"),
                     "client_secret" => ("Client secret", "client secret"),
-                    _ => (id_label, default_id.unwrap_or(id_label)),
+                    _ => (id_label, client.default_id.unwrap_or(id_label)),
                 };
                 let label = Settings::field_label(title);
                 let entry = gtk::Entry::builder()
                     .hexpand(true)
                     .visibility(*key != "client_secret")
                     .placeholder_text(hint)
-                    .text(original[i].as_deref().unwrap_or_default())
+                    .text(client.original[i].as_deref().unwrap_or_default())
                     .build();
                 label.set_mnemonic_widget(Some(&entry));
                 grid.attach(&label, 0, row + 1 + i as i32, 1, 1);
@@ -86,11 +72,8 @@ impl OAuthRegistration {
         toggle.connect_visible_notify(update);
         Self {
             toggle,
-            provider,
-            saved_secret,
-            initially_active,
+            client,
             entries,
-            original,
         }
     }
 
@@ -106,7 +89,7 @@ impl OAuthRegistration {
     }
 
     pub fn changed(&self) -> bool {
-        self.toggle.is_active() != self.initially_active || self.current() != self.original
+        self.client.changed(self.toggle.is_active(), &self.current())
     }
 
     pub(super) fn setup_values(&self, feedback: &super::setup::Feedback) -> anyhow::Result<[Option<String>; 2]> {
@@ -118,48 +101,17 @@ impl OAuthRegistration {
     }
 
     pub fn values(&self) -> anyhow::Result<[Option<String>; 2]> {
-        let values = self.current();
-        if self.toggle.is_active() {
-            if self.provider == Provider::Microsoft {
-                anyhow::ensure!(values[0].is_some(), "Enter an application ID.");
-            } else {
-                anyhow::ensure!(values[0].is_some(), "Enter a client ID.");
-            }
-            anyhow::ensure!(
-                self.provider != Provider::Google || values[1].is_some()
-                    || (self.saved_secret && self.original[0] == values[0]),
-                "Enter a client secret."
-            );
-        }
-        Ok(values)
+        self.client.values(self.toggle.is_active(), self.current())
     }
 
     pub fn append_edits(&self, edits: &mut Vec<(Vec<String>, Value)>) -> anyhow::Result<()> {
-        // Leave older public-client registrations alone during unrelated edits.
-        if !self.changed() {
-            return Ok(());
-        }
-        let values = self.values()?;
-        // Never carry a previous registration's secret over to a different ID.
-        if self.saved_secret && values[0] != self.original[0] && self.provider != Provider::Google {
-            edits.push((vec!["auth".into(), "client_secret".into()], Value::Remove));
-        }
-        for (i, key) in keys(self.provider).iter().enumerate() {
-            let value = values[i].clone();
-            if value != self.original[i] {
-                edits.push((
-                    vec!["auth".into(), (*key).into()],
-                    value.map_or(Value::Remove, Value::Str),
-                ));
-            }
-        }
-        Ok(())
+        self.client.append(self.toggle.is_active(), self.current(), edits)
     }
 }
 
 #[cfg(test)]
 fn check_initial_override(form: &OAuthRegistration) -> anyhow::Result<()> {
-    let required = oauth::default_client_id(form.provider).is_none();
+    let required = oauth::default_client_id(form.client.provider).is_none();
     assert_eq!(form.toggle.is_active(), required);
     assert_eq!(form.toggle.is_sensitive(), !required);
     assert!(!form.changed());

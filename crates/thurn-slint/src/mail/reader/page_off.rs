@@ -1,8 +1,7 @@
 //! Build without the HTML worker. HTML messages show as text.
-use super::pane::{Pane, on};
+use super::pane::{PaintDone, Pane, on};
 use std::rc::Rc;
 use thurn_app::{config::ReadingWidth, reader::Page};
-use thurn_render::Rendered;
 
 #[derive(Default)]
 pub struct State;
@@ -12,7 +11,7 @@ pub fn connect(pane: &Rc<Pane>) {
 }
 
 impl Pane {
-    pub fn paint(&self, _: i64, _: Page, done: Box<dyn FnOnce(bool, Option<Rendered>) -> bool>) { done(false, None); }
+    pub fn paint(&self, _: i64, _: Page, done: PaintDone) { done(false, None); }
     pub fn page_zoom(&self, _: f32) {}
     pub fn page_selection(&self) -> Option<String> { None }
     pub fn release_page(&self) { self.ui.set_page(false); }

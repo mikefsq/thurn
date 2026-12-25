@@ -298,8 +298,7 @@ fn button(icon: &str, label: &str, action: &str) -> gtk::Button {
 }
 
 fn open_link_button(link: &Link) -> Option<gtk::Button> {
-    let uri = glib::Uri::parse(&link.target, glib::UriFlags::NONE).ok()?;
-    if !matches!(uri.scheme().as_str(), "https" | "http") || link.host.is_empty() || uri.host().is_none() { return None; }
+    if !link.is_web_target() { return None; }
     let target = link.target.clone();
     let question = format!("Open a link to {}?", link.host);
     let warnings = link.warnings.join("\n");

@@ -1,5 +1,6 @@
 use super::*;
-use dates::{date, date_text, reminder, repeat_preview};
+use thurn_app::tasks::editor as shared;
+use dates::{date_text, reminder, repeat_preview};
 use std::collections::BTreeMap;
 
 struct Field {
@@ -54,29 +55,12 @@ impl Form {
     }
     fn value(&self, k: &str) -> Option<String> {
         let f = self.fields.get(k)?;
-        let v = f.entry.text();
-        let explicit = f.mixed && f.touched.get() || k == "Title" && self.rows.is_empty();
-        if !explicit && v.as_str() == f.initial {
-            return None;
-        }
-        Some(v.trim().to_string())
+        shared::changed(k, self.rows.is_empty(), f.entry.text().as_str(), &f.initial, f.mixed, f.touched.get())
     }
+
     pub(super) fn assignment_data(&self, project: bool) -> Option<(&Calendar, Vec<Vec<String>>)> {
         let list = self.lists.get(self.list.selected() as usize)?;
-        let supports = |c: &Calendar| {
-            c.task_capabilities()
-                .is_some_and(|a| if project { a.hierarchy } else { a.categories })
-        };
-        if !supports(list)
-            || self.rows.iter().any(|r| {
-                self.lists
-                    .iter()
-                    .find(|c| c.id == r.task.calendar)
-                    .is_none_or(|c| !supports(c) || r.task.check_edit(c).is_err() || project && list.id != c.id)
-            })
-        {
-            return None;
-        }
+        if !shared::can_assign(list, &self.lists, &self.rows, project) { return None; }
         let values = if self.rows.is_empty() {
             vec![self.assigned_tags(None)]
         } else {
@@ -85,27 +69,13 @@ impl Form {
         Some((list, values))
     }
     pub(super) fn contains_branch(&self, m: &Model, i: usize) -> bool {
-        std::iter::successors(Some(i), |&n| m.context[n].parent).any(|n| {
-            self.rows
-                .iter()
-                .any(|r| r.task.binding.id == m.items[n].task.binding.id)
-        })
+        shared::contains_branch(m, &self.rows, i)
     }
+
     fn assigned_tags(&self, row: Option<&TaskItem>) -> Vec<String> {
-        let mut tags = row.map(|r| r.task.categories.clone()).unwrap_or_default();
-        if let Some(s) = self.value("Tags") {
-            if !self.fields["Tags"].mixed {
-                tags.clear();
-            }
-            for name in s.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-                if !tags.iter().any(|t| t.to_lowercase() == name.to_lowercase()) {
-                    tags.push(name.into());
-                }
-            }
-        }
-        organize::apply(&mut tags, &self.tag_edits);
-        tags
+        shared::assigned_tags(row, self.value("Tags").as_deref(), self.fields.get("Tags").is_some_and(|f| f.mixed), &self.tag_edits)
     }
+
     pub(super) fn apply_tags(&mut self, edits: &organize::Edits) {
         let field = &self.fields["Tags"];
         if field.mixed {
@@ -135,156 +105,31 @@ impl Form {
         {
             anyhow::bail!("The selected list does not support {name}. Clear it or choose a different list.");
         }
-        let mut edit = TaskEdit {
-            title: self.value("Title"),
-            ..Default::default()
-        };
-        let new = self.rows.is_empty();
-        if let Some(t) = &edit.title {
-            ensure!(!t.is_empty(), "Enter a title")
-        }
         let notes = self.notes.text(&self.notes.start_iter(), &self.notes.end_iter(), false);
-        if let Some((_, selection)) = self.quote.as_ref().filter(|(b, _)| b.is_active()) {
-            edit.notes = Some(if notes.is_empty() {
-                selection.clone()
-            } else {
-                format!("{notes}\n\n{selection}")
-            });
-        } else if notes.as_str() != self.initial_notes {
-            edit.notes = Some(notes.to_string())
-        }
-        if let Some(s) = self.value("Priority") {
-            edit.priority = Some(if s.is_empty() {
-                0
-            } else {
-                s.parse().context("Priority must be 0–9")?
-            });
-        }
-        if let Some(s) = self.value("Start") {
-            edit.start = Some(date(&s)?);
-        }
-        if let Some(s) = self.value("Deadline") {
-            edit.deadline = Some(date(&s)?);
-        }
-        if let Some(s) = self.value("Reminder") {
-            edit.reminder = Some(if s.is_empty() {
-                None
-            } else {
-                Some(
-                    s.parse()
-                        .context("Use a timestamp with an offset, e.g. 2027-01-01T09:00-08:00")?,
-                )
-            });
-        }
-        if let Some(s) = self.value("Repeat series") {
-            edit.repeat = Some(if s.is_empty() { "none".into() } else { s.to_lowercase() });
-        }
-        let parent = self.parent.selected();
-        if self.destination.is_none() && (parent != self.original_parent || new && parent > 0) {
-            edit.parent = Some(if parent == 0 {
-                None
-            } else {
-                Some(
-                    self.parents
-                        .borrow()
-                        .get((parent - 1) as usize)
-                        .context("Choose a parent")?
-                        .clone(),
-                )
-            });
-        }
-        let make = |c: &Calendar, r: Option<&TaskItem>| -> Result<TaskAction> {
-            let mut e = edit.clone();
-            if self.value("Tags").is_some() || !self.tag_edits.is_empty() {
-                e.categories = Some(self.assigned_tags(r));
-            }
-            if let Some(picker::Destination::Existing(parent)) = &self.destination {
-                e.parent = Some(parent.clone());
-            }
-            let mut w = r.map(|v| v.workflow.clone()).unwrap_or_default();
-            if let Some(s) = self.value("Planned") {
-                let day = if s.is_empty() { None } else { Some(s.parse::<Date>()?) };
-                if c.task_capabilities().context("Missing list")?.planned {
-                    w.planned = None;
-                    e.planned = Some(day)
-                } else {
-                    w.planned = day.map(|d| d.to_string())
-                }
-            }
-            if self.rows.len() <= 1 {
-                if new {
-                    w.flagged = self.flag_new;
-                }
-                w.project = self.mode.selected() != 0;
-                w.sequential = self.mode.selected() == 2;
-                w.inbox = self.inbox.is_active();
-                w.paused = self.paused.is_active();
-                w.source = self.source.clone();
-                w.from_completion = self.from_done.selected() == 1;
-                w.skip_missed = self.from_done.selected() == 2;
-                if let Some(s) = self.value("Repeat every (days)") {
-                    w.repeat_days = if s.is_empty() {
-                        0
-                    } else {
-                        s.parse().context("Enter days between repeats")?
-                    };
-                }
-                ensure!(
-                    w.repeat_days == 0 || c.is_local(),
-                    "Repeat templates require a local list"
-                );
-                if let Some(s) = self.value("Review every (days)") {
-                    w.review_days = if s.is_empty() {
-                        0
-                    } else {
-                        s.parse().context("Enter a review interval in days")?
-                    };
-                }
-                if let Some(s) = self.value("Next review") {
-                    w.review = if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.parse::<Date>()?.to_string())
-                    };
-                }
-                if !w.project {
-                    w.review = None;
-                    w.last_review = None;
-                    w.review_days = 0;
-                }
-                if w.review_days > 0 && w.review.is_none() {
-                    w.review = Some(jiff::Zoned::now().date().to_string());
-                }
-            }
-            if self.destination.is_some() {
-                w.inbox = self.inbox.is_active();
-            }
-            Ok(if let Some(r) = r {
-                TaskAction::Edit(Box::new(r.clone()), e, w)
-            } else {
-                TaskAction::Create(c.task_list_id(), e, w)
-            })
-        };
-        if new {
-            return Ok(vec![make(
-                self.lists
-                    .get(self.list.selected() as usize)
-                    .context("Choose a writable destination list")?,
-                None,
-            )?]);
-        }
-        self.rows
-            .iter()
-            .map(|r| {
-                make(
-                    self.lists
-                        .iter()
-                        .find(|c| c.id == r.task.calendar)
-                        .context("Missing list")?,
-                    Some(r),
-                )
-            })
-            .collect()
+        shared::Draft {
+            lists: &self.lists,
+            list: self.lists.get(self.list.selected() as usize),
+            rows: &self.rows,
+            notes: notes.as_str(),
+            initial_notes: &self.initial_notes,
+            quote: self.quote.as_ref().filter(|(on, _)| on.is_active()).map(|(_, text)| text.as_str()),
+            parents: &self.parents.borrow(),
+            parent: self.parent.selected() as usize,
+            original_parent: self.original_parent as usize,
+            destination: self.destination.as_ref(),
+            mixed_tags: self.fields.get("Tags").is_some_and(|f| f.mixed),
+            tag_edits: &self.tag_edits,
+            flag_new: self.flag_new,
+            project: self.mode.selected() != 0,
+            sequential: self.mode.selected() == 2,
+            paused: self.paused.is_active(),
+            inbox: self.inbox.is_active(),
+            source: self.source.clone(),
+            from_completion: self.from_done.selected() == 1,
+            skip_missed: self.from_done.selected() == 2,
+            planning: None,
+            organize: false,
+        }.actions(|key| self.value(key), jiff::Zoned::now().date())
     }
 }
 
@@ -594,14 +439,7 @@ impl TaskWindow {
                         if let Some(w) = weak.upgrade()
                             && w.ready()
                         {
-                            let e = TaskEdit {
-                                repeat: Some(rule.to_ascii_lowercase()),
-                                ..Default::default()
-                            };
-                            w.submit(
-                                vec![TaskAction::Edit(Box::new(r.clone()), e, r.workflow.clone())],
-                                false,
-                            );
+                            w.submit(vec![inline::series(&r, rule)], false);
                         }
                     },
                 );
@@ -979,22 +817,7 @@ impl TaskWindow {
                         if !w.ready() {
                             return;
                         }
-                        let task = Box::new(r.clone());
-                        let action = if skip {
-                            TaskAction::Skip(task)
-                        } else {
-                            TaskAction::Edit(
-                                task,
-                                TaskEdit::default(),
-                                cal::Workflow {
-                                    repeat_days: 0,
-                                    from_completion: false,
-                                    skip_missed: false,
-                                    ..r.workflow.clone()
-                                },
-                            )
-                        };
-                        w.submit(vec![action], false);
+                        w.submit(vec![inline::repeat(r.clone(), skip)], false);
                     });
                     fields.append(&action);
                 }
@@ -1048,23 +871,13 @@ impl TaskWindow {
                         }
                     })
                     .collect();
-                let caps: Vec<_> = target.iter().filter_map(|c| c.task_capabilities()).collect();
-                let local = !target.is_empty() && target.iter().all(|c| c.is_local());
-                project_button.set_sensitive(writable && target.len() == 1 && caps.iter().all(|a| a.hierarchy));
-                tag_button.set_sensitive(writable && !target.is_empty() && caps.iter().all(|a| a.categories));
-                timed.set(caps.iter().all(|a| a.timed));
-                let graph = chosen.is_some_and(|c| c.details.service == cal::Service::GraphTasks);
+                let caps = shared::Capabilities::for_lists(&target, chosen);
+                project_button.set_sensitive(writable && target.len() == 1 && caps.hierarchy);
+                tag_button.set_sensitive(writable && caps.tags);
+                timed.set(caps.timed);
                 let mut disabled = Vec::new();
                 for (name, e) in &entries {
-                    let enabled = caps.iter().all(|a| match *name {
-                        "Priority" => a.priority,
-                        "Tags" => a.categories,
-                        "Reminder" => a.reminder,
-                        "Start" => a.start,
-                        "Repeat every (days)" => local,
-                        "Repeat series" => graph,
-                        _ => true,
-                    });
+                    let enabled = caps.supports(name);
                     if !enabled && !name.starts_with("Repeat") {
                         disabled.push(*name)
                     }
@@ -1079,19 +892,9 @@ impl TaskWindow {
                         }
                     }
                 }
-                schedule.set_visible(local);
-                from_done.set_sensitive(local && writable);
-                let mut info = String::new();
-                if caps.iter().any(|c| !c.planned) {
-                    info.push_str("Planned dates stay on this device. ");
-                }
-                if caps.iter().any(|c| !c.timed) {
-                    info.push_str("Dates only. ");
-                }
-                if !disabled.is_empty() {
-                    info += &format!("Unavailable here · {}", disabled.join(", "));
-                }
-                reason.set_text(&info);
+                schedule.set_visible(caps.local);
+                from_done.set_sensitive(caps.local && writable);
+                reason.set_text(&caps.limits(&disabled));
                 let mut names = vec!["No parent".to_owned()];
                 let mut p = parents.borrow_mut();
                 p.clear();
@@ -1125,7 +928,7 @@ impl TaskWindow {
                     &names.iter().map(String::as_str).collect::<Vec<_>>(),
                 )));
                 dd.set_selected(pos);
-                dd.set_sensitive(writable && caps.iter().all(|a| a.hierarchy));
+                dd.set_sensitive(writable && caps.hierarchy);
             }
         };
         capabilities(&list);

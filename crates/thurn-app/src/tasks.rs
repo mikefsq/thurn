@@ -7,14 +7,27 @@ use std::collections::HashSet;
 use crate::calendar::{self as cal, Calendar, TaskAction, TaskChange, TaskContext, TaskDate, TaskEdit, TaskItem};
 
 pub mod availability;
+pub mod capture;
+mod changes;
 pub mod dates;
+pub mod deadline;
+pub mod drag;
+pub mod editor;
 pub mod entry;
+pub mod inline;
+pub mod meetings;
 pub mod moving;
 pub mod organize;
 pub mod outline;
+pub mod persistence;
 pub mod planner;
+pub mod preferences;
+pub mod review;
+pub mod scheduling;
 pub mod search;
 pub mod views;
+#[cfg(test)]
+mod tests;
 
 pub const PREFS: &str = "tasks.window.v1";
 
@@ -34,9 +47,13 @@ pub const VIEWS: [&str; 13] = [
     "Changed",
 ];
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    #[serde(skip)]
+    definitions_at_load: std::cell::RefCell<Option<String>>,
+    #[serde(skip)]
+    order_at_load: std::cell::RefCell<Option<String>>,
     pub width: i32,
     pub height: i32,
     pub left: i32,

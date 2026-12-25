@@ -11,6 +11,7 @@ pub enum StorageChange {
 
 pub struct LiveSync {
     pub current: RefCell<Option<Engine>>,
+    mail_enabled: bool,
     pub tx: crate::sync::EventSender,
     pub applying: Cell<bool>,
     again: Cell<bool>,
@@ -22,9 +23,10 @@ pub struct LiveSync {
 }
 
 impl LiveSync {
-    pub fn new(engine: Engine, tx: crate::sync::EventSender) -> Self {
+    pub fn new(engine: Option<Engine>, tx: crate::sync::EventSender) -> Self {
         Self {
-            current: RefCell::new(Some(engine)),
+            mail_enabled: engine.is_some(),
+            current: RefCell::new(engine),
             tx,
             applying: Cell::new(false),
             again: Cell::new(false),
@@ -71,7 +73,7 @@ impl LiveSync {
     }
 
     pub fn available(&self) -> bool {
-        self.current.borrow().is_some()
+        !self.mail_enabled || self.current.borrow().is_some()
     }
     pub fn composer_closed(&self) {
         #[cfg(any(test, feature = "test-support"))]
@@ -186,6 +188,10 @@ impl App {
             self.engine.again.set(true);
             return;
         }
+        if !self.services.mail && change.is_none() {
+            self.engine.applying.set(false);
+            return;
+        }
         self.ui(|ui| ui.settings_applying());
         let g = self.rc();
         let mut previous = g.engine.current.take();
@@ -201,6 +207,7 @@ impl App {
                     g.engine.tx.clone(),
                     g.network.clone(),
                 );
+                let mail = g.services.mail;
                 let job = change.take();
                 // A purge must not race a calendar or address book refresh that
                 // could repopulate the deleted cache. The GTK loop stays active.
@@ -219,8 +226,7 @@ impl App {
                     let start = (|| {
                         let store = Store::open(&paths)?;
                         let cfg = Config::existing(&paths.config_file)?;
-                        let engine =
-                            Engine::start_with_network(&cfg, &paths, tx, false, &store, network)?;
+                        let engine = mail.then(|| Engine::start_with_network(&cfg, &paths, tx, false, &store, network)).transpose()?;
                         anyhow::Ok((cfg, engine))
                     })();
                     (edit, start)
@@ -237,8 +243,8 @@ impl App {
                         start.and_then(|(cfg, engine)| {
                             g.store.refresh_roots(&g.paths)?;
                             #[cfg(any(test, feature = "test-support"))]
-                            g.engine.starts.set(g.engine.starts.get() + 1);
-                            g.engine.current.replace(Some(engine));
+                            if mail { g.engine.starts.set(g.engine.starts.get() + 1); }
+                            g.engine.current.replace(engine);
                             if storage && !g.engine.again.get() {
                                 g.ui(|ui| ui.refresh_settings(cfg, true));
                             }
@@ -268,7 +274,7 @@ impl App {
                 g.ui(|ui| ui.alert("Could not import accounts", &format!("{e:#}")));
             }
             g.ui(|ui| ui.settings_applied(result, edit));
-            g.reload_folders();
+            if g.services.mail { g.reload_folders(); }
             if let Some(notes) = restored { g.ui(|ui| ui.import_complete(notes)); }
         });
     }

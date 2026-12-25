@@ -109,6 +109,7 @@ pub fn load(gui: &Gui, cfg: &Config, id: &str) {
     });
     account_hint(&mut gui.settings.form.borrow_mut());
     gui.settings.accounts.page.borrow_mut().storage = Some(bucket.clone());
+    super::private_sync::refresh(gui);
 }
 
 fn policy(rule: &Rule) -> String {
@@ -164,6 +165,7 @@ pub fn run(gui: &Gui, test: bool) {
     let (Some(id), Some(w)) = (gui.settings.accounts.page.borrow().storage.as_ref().map(|s| s.id.clone()), window(gui)) else { return };
     let (bucket, secret) = { let form = gui.settings.form.borrow(); (values(&form, &id), form.text("storage.secret").to_owned()) };
     w.set_busy(true);
+    say(gui, if test { "Testing the storage connection…" } else { "Saving storage settings…" }, false);
     let (g, paths) = (gui.rc(), gui.paths.clone());
     thurn_app::runtime::spawn(async move {
         let result = thurn_app::jobs::work("storage", move || submit(&paths, bucket, &secret, test)).await
@@ -185,6 +187,9 @@ pub fn run(gui: &Gui, test: bool) {
 }
 
 pub fn remove(gui: &Gui, id: &str) {
+    if thurn_app::private_sync::selection(&gui.store).ok().flatten().is_some_and(|s| s.storage == id) {
+        return say(gui, "Turn off private sync in Sync & Backup before removing this account.", true);
+    }
     let Ok(accounts) = Accounts::load(&gui.paths) else { return };
     let Ok(bucket) = accounts.find(id) else { return };
     let users = affected(gui, &accounts, id);

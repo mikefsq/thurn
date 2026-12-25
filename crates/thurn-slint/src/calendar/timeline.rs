@@ -3,8 +3,8 @@ use super::{feed::{self, between, midnight, today}, ui, work};
 use crate::Gui;
 use jiff::{SignedDuration, ToSpan, civil::{Date, Time}};
 use slint::{Color, ComponentHandle, ModelRc, VecModel};
-use thurn_app::{events::{layout::{Drag, SNAP, day_layout, last_day, wall_minutes}, save::{Scope, Target}, text::{hm, meeting_notice, twelve_hour}}, runtime};
-use thurn_pim::calendar::{self as cal, CalendarTime, Edit, Occurrence, Repeat};
+use thurn_app::{events::{layout::{Drag, SNAP, day_layout, wall_minutes}, save::{self, Target}, text::{hm, meeting_notice, twelve_hour}}, runtime};
+use thurn_pim::calendar::{CalendarTime, Occurrence};
 
 pub fn show(g: &Gui, cal: &ui::Cal<'_>, days: Vec<Date>) {
     let after = days[days.len() - 1] + 1.day();
@@ -139,31 +139,15 @@ pub fn reschedule(g: &Gui, occ: Occurrence, start: CalendarTime, end: CalendarTi
     let Some((object, calendar)) = feed::editable(g, &occ) else { return };
     let Ok(account) = g.cfg().pim_account(&calendar.account) else { return };
     let target = Target { cfg: (*g.cfg()).clone(), paths: g.paths.clone(), account, calendar };
-    // The event keeps its own zone, whatever zone the view shows.
-    let zone = occ.tzid.as_deref().map_or(g.calendar.tz.get(), cal::zone);
-    let (from, to) = if occ.all_day {
-        (start.date().to_datetime(Time::MIN), last_day(end).max(start.date()).to_datetime(Time::MIN))
-    } else {
-        (start.in_zone(zone).datetime(), end.in_zone(zone).datetime())
-    };
-    let edit = Edit {
-        summary: occ.summary.clone(),
-        location: occ.location.clone(),
-        description: occ.description.clone(),
-        all_day: occ.all_day,
-        start: from,
-        end: to,
-        repeat: Repeat::Keep,
-        tz: occ.tzid.clone().or_else(|| feed::tz_name(g)),
-        ..Default::default()
-    };
+    let (edit, zone) = save::reschedule_edit(&occ, start, end, g.calendar.tz.get(), feed::tz_name(g));
+    let from = edit.start;
     let detail = format!("{}\nNew start · {} {}", meeting_notice(&object, &occ, &target.calendar), from.strftime(&format!("%a %-d %b %Y {}", hm())), zone.name());
     let weak = g.weak();
     runtime::spawn(async move {
         let Some(g) = weak.upgrade() else { return };
         let frame = g.calendar.frame.borrow().clone();
         let scope = if occ.recurring {
-            let scopes = &[Scope::One, Scope::Following, Scope::Series];
+            let scopes = save::scopes(false, false, false).0;
             let Some(scope) = super::dialogs::scope(&g, frame.as_ref(), &occ.summary, &detail, scopes).await else { return };
             Some(scope)
         } else { None };

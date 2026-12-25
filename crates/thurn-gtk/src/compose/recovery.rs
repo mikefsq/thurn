@@ -1,15 +1,10 @@
 //! Edits coalesce for up to five seconds. Serialization and disk I/O run
 //! outside GTK. Only the editor that owns a checkpoint may retire it.
 use super::*;
+#[cfg(test)]
 use thurn_mail::send::EditorCopy;
 
-#[derive(Default)]
-pub(super) struct Autosave {
-    pub(super) changed: Cell<bool>,
-    copy: RefCell<Option<EditorCopy>>,
-    writing: Cell<bool>,
-    closed: Cell<bool>,
-}
+pub(super) use thurn_app::outgoing::recovery::{self, Autosave};
 
 impl Compose {
     pub(super) fn wire_recovery(self: &Rc<Self>) {
@@ -45,16 +40,8 @@ impl Compose {
         }
         let mark = changed();
         self.editor.view.buffer().connect_changed(move |_| mark());
-        let weak = self.weak();
-        glib::timeout_add_local(std::time::Duration::from_secs(5), move || {
-            let Some(c) = weak.upgrade().filter(|c| !c.recovery.closed.get()) else {
-                return glib::ControlFlow::Break;
-            };
-            if c.state.get() == SendState::Editing && c.recovery.changed.get() {
-                c.checkpoint(false);
-            }
-            glib::ControlFlow::Continue
-        });
+        recovery::schedule(Rc::downgrade(self), |c| &c.recovery,
+            |c| c.state.get() == SendState::Editing, Self::checkpoint);
     }
 
     fn addresses(&self) -> [&gtk::Entry; 4] {
@@ -63,125 +50,39 @@ impl Compose {
 
     pub(super) fn checkpoint(self: &Rc<Self>, force: bool) {
         let Some(g) = self.gui.upgrade() else { return };
-        let state = &self.recovery;
-        if state.writing.get() {
-            state.changed.set(true);
-            return;
-        }
-        state.changed.set(false);
-        if !force && !self.modified() && state.copy.borrow().is_none() {
-            return;
-        }
-        let draft = self.collect();
-        let fields = self.addresses().map(|e| e.text().to_string());
-        let mut copy = state.copy.take().unwrap_or_default();
-        state.writing.set(true);
-        let paths = g.paths.clone();
         let c = self.clone();
-        glib::spawn_future_local(async move {
-            let saved = gio::spawn_blocking(move || {
-                let result = copy.save(&paths, draft, fields);
-                (copy, result)
-            })
-            .await;
-            c.recovery.writing.set(false);
-            match saved {
-                Ok((copy, result)) => {
-                    c.recovery.copy.replace(Some(copy));
-                    if c.recovery.closed.get() {
-                        return c.clear_recovery();
-                    }
-                    if let Err(e) = result {
-                        c.recovery.changed.set(true);
-                        c.say(&format!("Could not save a recovery copy. {e}"), true);
-                    } else if c.recovery.changed.get() && c.state.get() == SendState::Queued {
-                        c.checkpoint(true);
-                    }
-                }
-                Err(_) => c.say("Could not save a recovery copy.", true),
-            }
-        });
+        self.recovery.checkpoint(g.paths.clone(), force, || self.modified(),
+            || (self.collect(), self.addresses().map(|e| e.text().to_string())),
+            move |result| match result {
+                Ok(true) if c.state.get() == SendState::Queued => c.checkpoint(true),
+                Err(error) => c.say(&error, true),
+                Ok(_) => {}
+            });
     }
 
     pub(super) fn clear_recovery(&self) {
-        self.recovery.closed.set(true);
-        if let Some(mut copy) = self.recovery.copy.take()
-            && let Some(g) = self.gui.upgrade()
-            && let Err(e) = copy.clear(&g.paths)
-        {
-            g.set_status(&format!("Could not remove the recovery copy. {e}"), true);
+        if let Some(g) = self.gui.upgrade() && let Err(error) = self.recovery.close(&g.paths) {
+            g.set_status(&error, true);
         }
     }
-
     pub(crate) fn offer_recovery(g: &Rc<Gui>) {
-        let copies = match EditorCopy::pending(&g.paths) {
-            Ok(copies) if copies.is_empty() => return,
-            Ok(copies) => copies,
-            Err(e) => {
-                return g.set_status(&format!("Cannot check for unsaved messages. {e}"), true);
-            }
-        };
-        let ask=gtk::AlertDialog::builder().message("Recover unsaved messages?")
-            .detail("Thurn closed with messages still open. Review each one and check Sent before sending again. Nothing will be sent automatically.")
-            .buttons(["Later","Review Messages"]).default_button(1).cancel_button(0).build();
-        let weak = g.weak.clone();
-        ask.choose(Some(&g.window), gio::Cancellable::NONE, move |answer| {
-            if answer != Ok(1) {
-                return;
-            }
-            glib::spawn_future_local(async move {
-                for mut copy in copies {
-                    let Some(g) = weak.upgrade() else { break };
-                    let (paths, cfg) = (g.paths.clone(), g.cfg());
-                    let loaded = gio::spawn_blocking(move || {
-                        let result = copy.open(&paths, &cfg);
-                        (copy, result)
-                    })
-                    .await;
-                    match loaded {
-                        Ok((copy, Ok((draft, fields)))) => {
-                            let c = Self::open(&g, draft, None, None);
-                            if let Some(fields) = fields {
-                                for (entry, text) in c.addresses().into_iter().zip(fields) {
-                                    entry.set_text(&text);
-                                }
-                            }
-                            c.recovery.copy.replace(Some(copy));
-                            c.recovery.changed.set(false);
-                            c.pristine.replace("recovered".into());
-                            c.say(
-                                "Recovered locally. Check Sent before sending another copy.",
-                                false,
-                            );
-                        }
-                        Ok((mut copy, Err(e))) => {
-                            let review = gtk::AlertDialog::builder()
-                                .message("Unable to recover a message")
-                                .detail(format!("{e:#}\n\nKeep this copy to try again at the next launch."))
-                                .buttons(["Keep Copy", "Discard Copy…"])
-                                .cancel_button(0).default_button(0).build();
-                            if review.choose_future(Some(&g.window)).await == Ok(1) {
-                                let confirm = gtk::AlertDialog::builder()
-                                    .message("Permanently discard this recovery copy?")
-                                    .detail("This removes the local unsaved message and its attachments. Saved drafts and sent mail stay in place.")
-                                    .buttons(["Cancel", "Discard Copy"])
-                                    .cancel_button(0).default_button(0).build();
-                                if confirm.choose_future(Some(&g.window)).await == Ok(1) {
-                                    let paths = g.paths.clone();
-                                    match gio::spawn_blocking(move || copy.clear(&paths)).await {
-                                        Ok(Ok(())) => (),
-                                        _ => g.set_status("Could not remove the recovery copy.", true),
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => g.set_status(
-                            "Could not open the recovery copy. It has been kept.",
-                            true,
-                        ),
+        let g = g.clone();
+        glib::spawn_future_local(async move {
+            recovery::review(&g, || !g.quitting.get(), async |q| {
+                gtk::AlertDialog::builder().message(q.title).detail(q.detail).buttons(q.buttons)
+                    .default_button(q.default as i32).cancel_button(0).build()
+                    .choose_future(Some(&g.window)).await == Ok(1)
+            }, |copy, draft, fields| {
+                let c = Self::open(&g, draft, None, None);
+                if let Some(fields) = fields {
+                    for (entry, text) in c.addresses().into_iter().zip(fields) {
+                        entry.set_text(&text);
                     }
                 }
-            });
+                c.recovery.restore(copy);
+                c.pristine.replace("recovered".into());
+                c.say("Recovered locally. Check Sent before sending another copy.", false);
+            }).await;
         });
     }
 }
@@ -197,11 +98,11 @@ fn interrupted_editor() -> anyhow::Result<()> {
         let c = g.send_queue.composers.borrow()[0].clone();
         c.subject.set_text("Recovery test");
         c.editor.view.buffer().set_text("First edit");
-        wait(|| c.recovery.copy.borrow().is_some());
+        wait(|| c.recovery.has_copy());
         c.editor.view.buffer().set_text("Final edit");
         c.send();
         assert_eq!(c.state.get(), SendState::Queued);
-        wait(|| !c.recovery.writing.get());
+        wait(|| !c.recovery.writing());
         // No Quit, GTK shutdown, destructors or timeout to send the message.
         std::process::exit(73);
     }

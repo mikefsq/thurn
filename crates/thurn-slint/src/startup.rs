@@ -5,7 +5,7 @@ use std::{cell::Cell, process::ExitCode, rc::Rc, sync::Arc, time::{Duration, Ins
 use thurn_app::{App, accounts, config::Config, jobs, profile, runtime};
 use thurn_base::Paths;
 use thurn_mail::{filters::Filters, sync::network::Network};
-use thurn_store::store::{Store, local_pim, verify};
+use thurn_store::store::{Store, verify};
 
 /// What this start was asked to do.
 #[derive(Default)]
@@ -170,24 +170,19 @@ async fn open(start: Start, failed: &Rc<Cell<bool>>) -> anyhow::Result<bool> {
         }
     };
 
-    let cfg = Config::load_for_setup(&paths.config_file)?;
-    let mut notices = thurn_app::oauth::migrate(&paths).unwrap_or_else(|e| vec![format!("Could not check saved sign-ins ({e})")]);
-    if let Err(e) = thurn_mail::sharing::Accounts::migrate(&paths) {
-        notices.push(format!("Could not migrate file sharing settings ({e})"));
-    }
+    let (cfg, notices) = accounts::setup::startup(&paths)?;
     let early = system::posted();
     let online = !early.iter().any(|e| matches!(e, Event::Online(false)));
-    let gui = Gui::new(App::start(paths, cfg, Network::new(online))?)?;
-    gui.start_contacts_sync();
+    let gui = Gui::new(App::start_with_services(paths, cfg, Network::new(online), Gui::SERVICES)?)?;
+    Gui::SERVICES.start(&gui);
     if !start.dev {
         system::start_primary(&gui);
         warn_plain_passwords(&gui);
     }
-    probe_filters(&gui);
+    if gui.services.mail { probe_filters(&gui); }
     gui.wake_at(Instant::now() + Duration::from_millis(100));
 
-    let first_run = gui.cfg().accounts.is_empty() && gui.cfg().dav.is_empty() && gui.cfg().local.is_empty()
-        && !local_pim::has_collections(&gui.store)?;
+    let first_run = gui.first_run()?;
     if archive.is_some() || first_run { gui.show_main(); }
     system::launch(&gui, &start.open, true);
     watch_stalls();
@@ -253,21 +248,10 @@ async fn recover(paths: &Paths, requested: bool) -> anyhow::Result<Option<anyhow
     dialog.window().on_close_requested(|| CloseRequestResponse::KeepWindowShown);
     dialog.show()?;
     let paths = paths.clone();
-    let result = jobs::work("recovery", move || finish_archive(&paths, requested)).await
+    let result = jobs::work("recovery", move || accounts::finish_archive(&paths, requested)).await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Account update was interrupted.")));
     dialog.hide()?;
     result
-}
-
-/// The main window can report a conversion that failed before its commit.
-/// After the commit, recovery must end before the engine starts.
-fn finish_archive(paths: &Paths, requested: bool) -> anyhow::Result<Option<anyhow::Result<String>>> {
-    if requested {
-        let result = verify::Request::read(std::io::stdin().lock()).and_then(|request| accounts::convert_archive(paths, &request));
-        if result.is_ok() { return Ok(Some(result)); }
-        return Ok(verify::recover(paths)?.map(Ok).or(Some(result)));
-    }
-    Ok(verify::recover(paths)?.map(Ok))
 }
 
 fn warn_plain_passwords(gui: &Rc<Gui>) {
@@ -275,9 +259,7 @@ fn warn_plain_passwords(gui: &Rc<Gui>) {
     runtime::spawn(async move {
         runtime::sleep(Duration::from_millis(800)).await;
         let Some(g) = weak.upgrade() else { return };
-        let cfg = g.cfg();
-        let plain = cfg.plain_passwords();
-        if plain.is_empty() || !cfg.security.warn_plain_passwords() || !thurn_auth::secrets::enabled() { return; }
+        let Some(plain) = g.plaintext_warning(false) else { return };
         ask_plain_passwords(&g, &plain).await;
     });
 }
@@ -291,9 +273,8 @@ async fn ask_plain_passwords(g: &Rc<Gui>, plain: &[String]) {
     let mut buttons = vec!["Later", "Don't Warn Again"];
     if keyring { buttons.push(if thurn_auth::secrets::using_vault() { "Move to Vault" } else { "Move to the Keyring" }); }
     match g.choose(g.main_frame().filter(|f| f.visible()).as_ref(), title, &detail, &buttons, keyring.then_some(2)).await {
-        1 => match accounts::update(&g.paths.config_file, "", &[(vec!["security", "warn_plain_passwords"], accounts::Value::Bool(false))]) {
-            Ok(cfg) => {
-                Arc::make_mut(&mut g.cfg.borrow_mut()).security.warn_plain_passwords = cfg.security.warn_plain_passwords;
+        1 => match g.dismiss_plaintext_warning() {
+            Ok(()) => {
                 g.status("no more warnings about credentials in config.toml (Settings → General → Passwords turns them back on)", false);
             }
             Err(e) => g.status(&format!("{e:#}"), true),

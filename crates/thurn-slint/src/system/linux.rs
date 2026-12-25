@@ -40,11 +40,11 @@ pub fn claim(args: &[String]) -> anyhow::Result<bool> {
         // Without a session bus each start runs alone.
         Err(e) => { log::warn!("no session bus: {e}"); return Ok(true); }
     };
-    match bus.request_name_with_flags(APP_ID, RequestNameFlags::DoNotQueue.into()) {
+    match bus.request_name_with_flags(super::instance_name(), RequestNameFlags::DoNotQueue.into()) {
         Ok(_) => { let _ = SESSION.set(bus.inner().clone()); Ok(true) }
         Err(zbus::Error::NameTaken) => {
             let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"].iter().find_map(|k| std::env::var(k).ok()).unwrap_or_default();
-            bus.call_method(Some(APP_ID), PATH, Some(APPLICATION), "Launch", &(args, token))?;
+            bus.call_method(Some(super::instance_name()), PATH, Some(APPLICATION), "Launch", &(args, token))?;
             Ok(false)
         }
         Err(e) => Err(e.into()),

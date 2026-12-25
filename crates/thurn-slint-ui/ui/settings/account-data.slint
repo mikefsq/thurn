@@ -72,6 +72,14 @@ export global Account {
     callback change-auth();
     callback add-storage();
     callback edit-storage();
+    in property <bool> sync-working;
+    in property <bool> sync-here;
+    in property <bool> sync-automatic;
+    in property <bool> sync-account-backup;
+    in property <string> backup-status;
+    in property <bool> sync-elsewhere;
+    in property <string> sync-description;
+    callback private-sync(action: string);
     callback settings-backup(action: string);
     callback stored-files();
     callback open-account(account: string);

@@ -254,11 +254,49 @@ Sign-in, credentials and backup
   thurn-cli account keyring
       Move credentials from config.toml to secure storage
 
+  thurn-cli private-sync enable STORAGE [OPTIONS]
+      Use a writable storage account by name or ID. Choose areas independently.
+      --tasks           Task details and project organization
+      --mail            Threading and compose headers
+      --annotations     Flag colors, priority overrides, VIPs, blocks and mutes
+      --preferences     Mail tags, saved searches and signatures
+      --calendar        Working hours and calendar defaults
+      --visibility      Calendar visibility
+      --subscriptions   Calendar feeds including private URLs
+      --links           Task links to mail and meetings (requires --tasks)
+      --local-tasks     Full local task contents (requires --tasks)
+      --contacts        Full local address books and contact cards
+      --automatic       Daily encrypted snapshots of changed sync areas
+      --account-backup  Daily encrypted account settings without sign-ins or keys
+      Enter the same private sync passphrase on each enrolled device.
+      For existing sync data, review account matches and confirm before joining.
+  thurn-cli private-sync now
+      Exchange encrypted changes immediately
+  thurn-cli private-sync status
+      Show the enrolled storage account and enabled areas
+  thurn-cli private-sync usage
+      Measure local sync state and current remote storage
+  thurn-cli private-sync compact
+      Sync and replace old batches with verified checkpoints
+  thurn-cli private-sync backup
+      Save and verify each active area separately
+  thurn-cli private-sync snapshots
+      List stored recovery snapshots
+  thurn-cli private-sync restore NAME [--confirm]
+      Preview restoration or apply it with --confirm
+  thurn-cli private-sync delete-snapshot NAME --confirm
+      Delete one recovery snapshot from shared storage
+  thurn-cli private-sync disable
+      Stop private sync on this device, keeping the remote history
   thurn-cli export FILE [--include-storage-keys]
-      Encrypt settings and sign-ins, optionally including storage secret keys
+      Encrypt settings without sign-ins. Include storage keys only on request.
 
-  thurn-cli import FILE [--force]
-      Restore an encrypted export
+  thurn-cli import FILE [--force] [--recover-device]
+      Set up another device, keeping local sync limits, services, storage,
+      notifications and mail paths. Use --force to replace existing settings.
+      --recover-device  Restore the backup’s device settings, paths and storage
+                        accounts, including any explicitly exported storage keys.
+      Passwords and OAuth tokens from older backups are ignored in both modes.
 
       Export and import prompt or use THURN_PASSPHRASE (at least 8
       characters).

@@ -341,26 +341,23 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     assert_eq!(a().get_storage_users().row_data(0).unwrap().detail, "Automatic · 1 MB · 2 days");
     let form = || s.gui.settings.form.borrow();
     assert_eq!(w.global::<area::Form>().get_tabs().iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        ["Account", "Shared Files", "Application Storage"]);
+        ["Account", "Shared Files", "Sync & Backup"]);
     assert_eq!(w.global::<area::Form>().get_tab(), "Account");
     s.click(&w, "Shared Files");
     s.labelled(&w, "Stored Files…");
     s.shot(&w, "storage-shared-files");
-    s.click(&w, "Application Storage");
+    s.click(&w, "Sync & Backup");
     assert!(form().get("storage.mail_settings").is_none());
-    assert!(!form().on("storage.tasks_database"));
-    check(&s, &w, "storage.tasks_database", true);
-    w.invoke_revert();
-    assert!(!form().on("storage.tasks_database"));
-    for tasks in [true, false] {
-        put(&s, &w, "storage.secret", "offline-test-key");
-        check(&s, &w, "storage.tasks_database", tasks);
-        assert_eq!(save(&s, &w), "Storage settings saved.");
-        let accounts = Accounts::load(&s.gui.paths)?;
-        assert_eq!(accounts.find(&id)?.tasks_database, tasks);
-        assert_eq!(accounts.rule("first").mode, Mode::Automatic);
-        if tasks { s.shot(&w, "storage-application"); }
-    }
+    s.labelled(&w, "Enable Private Sync");
+    s.click(&w, "Enable Private Sync");
+    let dialog = s.window::<area::PassphraseWindow>();
+    assert!(!dialog.get_task_database());
+    s.click(&dialog, "Task details and project organization");
+    assert!(dialog.get_task_database());
+    s.click(&dialog, "Cancel");
+    assert!(!Accounts::load(&s.gui.paths)?.find(&id)?.tasks_database);
+    assert_eq!(Accounts::load(&s.gui.paths)?.rule("first").mode, Mode::Automatic);
+    s.shot(&w, "storage-application");
     s.click(&w, "Account");
     assert!(form().on("storage.include_sha256"));
     w.global::<area::Form>().invoke_set_on("storage.include_sha256".into(), false);
@@ -781,16 +778,72 @@ fn service_account_picker_and_common_sharing_parameters() -> anyhow::Result<()> 
 }
 
 #[test]
+fn advanced_exports_profile_settings_offline_and_previews_the_same_file() -> anyhow::Result<()> {
+    let s = Session::seeded("[account.sync]\nbodies = '14d'\npoll_interval = '5m'\n", |_, _| Ok(()))?;
+    let storage = thurn_mail::sharing::Settings {
+        name: "Read only".into(), enabled: true, read_only: true,
+        bucket: "offline".into(), access_key: "fixture".into(), ..Default::default()
+    };
+    Accounts::save(&s.gui.paths, storage.clone(), "fixture")?;
+    let w = open(&s, &format!("{STORAGE_PREFIX}{}", storage.id));
+    set_tab(&s.gui, "Sync & Backup");
+    s.click(&w, "Advanced…");
+    s.shot(&w, "local-backup");
+    let file = s.dir.path().join("local.backup");
+    let queue = || crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file.clone()]));
+    queue();
+    s.click(&w, "Export Backup to File…");
+    let d = s.window::<area::PassphraseWindow>();
+    assert!(d.get_exporting() && !d.get_allow_storage_keys());
+    d.invoke_accepted("backup passphrase".into(), "backup passphrase".into(), true);
+    s.wait(|| !w.get_busy());
+    assert!(!w.get_status_error(), "{}", w.get_status());
+    assert!(w.get_status().contains("Encrypted account backup saved"));
+    let bytes = thurn_auth::secrets::open_backup("backup passphrase", &std::fs::read(&file)?)?;
+    let bundle: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(bundle["storage_keys"], serde_json::json!({}));
+    let cfg = thurn_app::config::edit::validate_text(bundle["config"].as_str().unwrap())?;
+    assert_eq!(cfg.accounts.len(), 2);
+    assert_eq!(cfg.account("second")?.sync, disk(&s).account("second")?.sync);
+    assert!(cfg.plain_passwords().is_empty());
+    queue();
+    s.click(&w, "Import Backup from File…");
+    let options = s.window::<area::PassphraseWindow>();
+    assert!(!options.get_recover_device());
+    s.shot(&options, "restore-options");
+    options.invoke_accepted("backup passphrase".into(), "".into(), false);
+    let preview = s.window::<MessageDialog>();
+    assert!(preview.get_detail().contains("Set up another device"));
+    assert!(preview.get_detail().contains("download limits"));
+    assert!(preview.get_detail().contains("Backup from"));
+    s.shot(&preview, "setup-preview");
+    assert!(preview.get_detail().contains("File storage connections, credentials and sharing rules remain unchanged."));
+    s.click(&preview, "Cancel");
+    queue();
+    s.click(&w, "Import Backup from File…");
+    let options = s.window::<area::PassphraseWindow>();
+    s.click(&options, "Recover this device");
+    assert!(options.get_recover_device());
+    options.invoke_accepted("backup passphrase".into(), "".into(), false);
+    let recovery = s.window::<MessageDialog>();
+    assert!(recovery.get_detail().contains("Recover this device"));
+    assert!(recovery.get_detail().contains("File storage connections, credentials and sharing rules remain unchanged."));
+    s.click(&recovery, "Cancel");
+    assert!(!s.gui.paths.config_file.with_extension("toml.bak").exists());
+    Ok(())
+}
+
+#[test]
 fn storage_backup_keeps_local_export_when_upload_fails_and_reviews_preserving_storage() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     let storage = thurn_mail::sharing::Settings { name: "Backups".into(), enabled: true,
         bucket: "offline".into(), access_key: "fixture".into(), ..Default::default() };
     Accounts::save(&s.gui.paths, storage.clone(), "fixture")?;
     let w = open(&s, &format!("{STORAGE_PREFIX}{}", storage.id));
-    set_tab(&s.gui, "Application Storage");
+    set_tab(&s.gui, "Sync & Backup");
     let file = s.dir.path().join("manual-settings.backup");
     crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file.clone()]));
-    s.click(&w, "Send Backup…");
+    s.click(&w, "Back Up Now…");
     let name = s.window::<area::BackupWindow>();
     name.set_name("../invalid".into());
     name.invoke_action("send".into());
@@ -805,7 +858,8 @@ fn storage_backup_keeps_local_export_when_upload_fails_and_reviews_preserving_st
     assert!(file.is_file());
     assert!(!std::fs::read_to_string(&file).unwrap_or_default().contains("[[account]]"));
     crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file]));
-    s.click(&w, "Load Backup…");
+    s.click(&w, "Advanced…");
+    s.click(&w, "Import Backup from File…");
     s.window::<area::PassphraseWindow>().invoke_accepted("fixture-passphrase".into(), "".into(), false);
     let d = s.window::<MessageDialog>();
     assert!(d.get_detail().contains("File storage connections, credentials and sharing rules remain unchanged."));
@@ -824,5 +878,34 @@ fn google_clear_local_data_requires_confirmation_and_keeps_account_when_cancelle
     assert!(d.get_detail().contains("Google data, other accounts, shared files and local archives are unchanged"));
     s.click(&d, "Cancel");
     assert!(disk(&s).account("google")?.enabled);
+    Ok(())
+}
+
+#[test]
+fn private_sync_requires_explicit_enrollment_and_matching_passphrases() -> anyhow::Result<()> {
+    let s = Session::new(0)?;
+    let storage = thurn_mail::sharing::Settings {
+        name: "Sync test".into(), enabled: true, tasks_database: true,
+        bucket: "fixture".into(), access_key: "fixture".into(), ..Default::default()
+    };
+    Accounts::save(&s.gui.paths, storage.clone(), "fixture")?;
+    let window = open(&s, &format!("{STORAGE_PREFIX}{}", storage.id));
+    set_tab(&s.gui, "Sync & Backup");
+    s.click(&window, "Enable Private Sync");
+    let dialog = s.window::<area::PassphraseWindow>();
+    assert!(dialog.get_private_sync() && !dialog.get_sync_mail());
+    assert!(!dialog.get_sync_annotations() && !dialog.get_sync_calendar());
+    assert!(!dialog.get_sync_automatic() && !dialog.get_sync_account_backup());
+    s.click(&dialog, "Back up changed sync data");
+    assert!(dialog.get_sync_automatic() && !dialog.get_sync_account_backup());
+    assert!(!dialog.get_sync_contacts() && !dialog.get_sync_local_tasks());
+    s.click(&dialog, "Calendar visibility");
+    assert!(dialog.get_sync_visibility());
+    dialog.invoke_accepted("short".into(), "short".into(), false);
+    assert!(dialog.get_error().contains("12"));
+    dialog.invoke_accepted("fixture passphrase".into(), "different".into(), true);
+    assert!(dialog.get_error().contains("do not match"));
+    s.click(&dialog, "Cancel");
+    assert!(thurn_app::private_sync::selection(&s.db)?.is_none());
     Ok(())
 }

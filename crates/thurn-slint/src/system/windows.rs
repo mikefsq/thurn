@@ -30,7 +30,7 @@ pub fn claim(args: &[String]) -> anyhow::Result<bool> {
     let mut session = 0;
     // SAFETY: session outlives the call.
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
-    let name = format!(r"\\.\pipe\{APP_ID}-{session}");
+    let name = format!(r"\\.\pipe\{}-{session}", super::instance_name());
     let wide_name = wide(name.as_ref())?;
     let first = pipe(&wide_name, true);
     if first != INVALID_HANDLE_VALUE {

@@ -115,9 +115,7 @@ impl Gui {
             Action::Settings => settings::Settings::open(self),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Action::Sync => {
-                self.engine.sync_now();
-                self.calendar_sync.request();
-                self.contact_sync.request();
+                thurn_app::pim::Services::ALL.sync_now(self);
                 self.sync_pim_if_due();
             }
             #[cfg(target_os = "linux")]

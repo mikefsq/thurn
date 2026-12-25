@@ -1,7 +1,7 @@
 //! Account disclosure, calendar discovery and server-backed sharing.
+use thurn_app::events::collections;
 use super::*;
 use thurn_app::config::Account;
-use thurn_mail::send::block_on;
 
 const COLLAPSED: &str = "calendar.sidebar.collapsed";
 
@@ -222,10 +222,7 @@ impl CalendarWin {
         load(
             &dialog,
             &body,
-            move || match email {
-                Some(email) => block_on(cal::find_shared(&acct, &paths, &email)),
-                None => block_on(cal::browse(&acct, &paths)),
-            },
+            move || collections::browse(&acct, &paths, email.as_deref()),
             move |dialog, body, found| {
                 let Some(me) = weak.upgrade() else { return };
                 provider_action(body, &provider);
@@ -247,7 +244,7 @@ impl CalendarWin {
                         if google {
                             let Some(g) = me.gui() else { return };
                             let (a, paths) = (provider.clone(), g.paths.clone());
-                            me.run("Adding Google calendar", move || block_on(cal::google_membership(&a, &paths, &text, true))
+                            me.run("Adding Google calendar", move || collections::membership(&a, &paths, collections::Membership::Google(&text), true)
                                 .map(|_| "Added Google calendar".to_owned()).map_err(|e| format!("{e:#}")));
                         } else { me.browse_shared(&id, Some(text)); }
                     });
@@ -282,7 +279,7 @@ impl CalendarWin {
                             let Some(g) = me.gui() else { return };
                             let (paths, a, key) = (g.paths.clone(), acct.clone(), key.clone());
                             me.confirm_membership(format!("{} ({})", name, a.label()), false, move ||
-                                block_on(cal::google_membership(&a, &paths, &key, false)));
+                                collections::membership(&a, &paths, collections::Membership::Google(&key), false));
                         });
                         row.append(&remove);
                     }
@@ -325,26 +322,7 @@ impl CalendarWin {
                             return;
                         }
                         let (paths, c) = (g.paths.clone(), c.clone());
-                        me.run("Adding calendar", move || {
-                            block_on(async {
-                                if !c.subscribed {
-                                    cal::membership(&acct, &paths, &c, true).await?;
-                                    return Ok(format!("Subscribed to {}", c.name));
-                                }
-                                let outcome = cal::sync(&acct, &paths).await?;
-                                let store = thurn_store::store::Store::open(&paths)?;
-                                anyhow::ensure!(
-                                    store
-                                        .calendars()?
-                                        .iter()
-                                        .any(|r| r.account == acct.name && r.url == c.url),
-                                    if cal::google_dav(&acct) { "Enable this calendar in Google’s calendar sync settings, then refresh." }
-                                    else { "The server did not return this calendar during sync." }
-                                );
-                                Ok::<_, anyhow::Error>(format!("Added {} ({outcome})", c.name))
-                            })
-                            .map_err(|e| format!("{e:#}"))
-                        });
+                        me.run("Adding calendar", move || collections::add(&acct, &paths, &c).map_err(|e| format!("{e:#}")));
                     });
                     row.append(&action);
                     body.append(&row);
@@ -365,7 +343,7 @@ impl CalendarWin {
         load(
             &dialog,
             &body,
-            move || block_on(cal::sharing(&acct, &paths, &source)),
+            move || collections::sharing(&acct, &paths, &source),
             move |dialog, body, list| {
                 let Some(me) = weak.upgrade() else { return };
                 let access = cal::Details { rights: list.rights.clone(), ..Default::default() }.access_label();
@@ -532,16 +510,7 @@ impl CalendarWin {
             let (weak, selected) = (Rc::downgrade(&me), selected.clone());
             let after: AfterSave = Some(Box::new(move |_| if let Some(me) = weak.upgrade() { me.sharing(&selected); }));
             me.run_job("Updating calendar sharing", None, after, false, move || {
-                block_on(cal::change_share(
-                    &acct,
-                    &paths,
-                    &original,
-                    person.as_ref(),
-                    &email,
-                    access,
-                ))
-                .map(|_| "Calendar sharing updated".into())
-                .map_err(|e| format!("{e:#}"))
+                collections::change_share(&acct, &paths, &original, person.as_ref(), &email, access).map_err(|e| format!("{e:#}"))
             });
         });
     }

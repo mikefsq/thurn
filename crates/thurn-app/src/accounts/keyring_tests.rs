@@ -2,7 +2,7 @@ use super::*;
 use super::test_support::*;
 
 #[test]
-fn migrate_rotate_and_restore_oauth_registration() -> Result<()> {
+fn migrate_and_rotate_oauth_registration_without_exporting_secrets() -> Result<()> {
     let p = tmp("client-secret");
     let original = r#"[[account]]
 name = "legacy"
@@ -34,22 +34,19 @@ auth = {method="oauth2", provider="google", client_id="custom", client_secret="i
     assert_eq!(crate::oauth::stored_client_secret(changed.account("legacy")?)?, "replacement-fixture");
     assert!(!std::fs::read_to_string(&p.config_file)?.contains("replacement-fixture"));
     let backup = p.data_dir.join("new.backup");
-    assert_eq!(export(&p, &backup, "backup")?, 1);
+    assert_eq!(export(&p, &backup, "backup")?, 0);
     let reset = update(&p.config_file, "legacy", &[(vec!["auth", "client_id"], Value::Remove)])?;
     assert!(!reset.account("legacy")?.has_stored_client_secret());
     assert!(!crate::secrets::contains("client_secret", "legacy"));
 
     for (file, expected) in [(legacy, "inline-fixture"), (backup, "replacement-fixture")] {
         let q = tmp(expected);
-        crate::secrets::fail_next_write();
-        assert!(import(&q, &file, "backup", false).is_err());
-        assert!(!q.config_file.exists());
+        let bytes = crate::secrets::open_backup("backup", &std::fs::read(&file)?)?;
+        assert!(!String::from_utf8_lossy(&bytes).contains(expected));
         let (cfg, _) = import(&q, &file, "backup", false)?;
-        assert!(!std::fs::read_to_string(&q.config_file)?.contains(expected));
-        assert_eq!(crate::oauth::stored_client_secret(cfg.account("legacy")?)?, expected);
         assert!(cfg.plain_passwords().is_empty());
-        crate::secrets::delete("client_secret", "legacy")?;
-        assert!(export(&q, &q.data_dir.join("missing.backup"), "backup").is_err());
+        assert!(!crate::secrets::contains("client_secret", "legacy"));
+        assert_eq!(export(&q, &q.data_dir.join("missing.backup"), "backup")?, 0);
     }
     Ok(())
 }
@@ -93,11 +90,6 @@ fn failed_secret_writes_never_publish_credentials_or_change_auth() -> Result<()>
         url: "https://example.org/".into(), password: Some("another-password".into()), ..Default::default() };
     crate::secrets::fail_next_write();
     assert!(add_dav(&p.config_file, &dav).is_err());
-    let bundle = Bundle { version: 1, config: legacy_account(&spec),
-        secrets: BTreeMap::new(), tokens: BTreeMap::new(), scoped_contacts: vec![], sharing: None, storage_keys: BTreeMap::new() };
-    crate::secrets::fail_next_write();
-    assert!(restore_bundle(&p, bundle, true).is_err());
-    assert!(!p.config_file.with_extension("toml.bak").exists());
     assert_eq!(std::fs::read_to_string(&p.config_file)?, before);
     Ok(())
 }

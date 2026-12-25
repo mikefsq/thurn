@@ -11,20 +11,15 @@ impl Gui {
     // The native notification bridge takes an i64. Mail row IDs are positive.
     // Keep calendar details in memory only, never in the system notification ID.
     pub(crate) fn open_notification(self: &Rc<Self>, id: i64) {
-        if id >= 0 { return self.show_message(id); }
-        let Some(((calendar, url, uid, instance, _, task), start)) = self.reminders.target(id) else {
-            return self.calendar_window().status.set_text("This reminder has expired.");
+        use thurn_app::reminders::Notification;
+        let id = match self.notification(id) {
+            Notification::Message(id) => return self.show_message(id),
+            Notification::Task(task) => return self.tasks_window().reveal(&task),
+            Notification::Expired => return self.calendar_window().status.set_text("This reminder has expired."),
+            Notification::Event(id) => id,
         };
-        if let Some(task) = task { return self.tasks_window().reveal(&task); }
         let w = self.calendar_window();
-        let event = (|| {
-            let c = w.calendar(calendar)?;
-            let objects = cal::lookup(&self.store, &[c], cal::Lookup::Url(&url)).ok()?;
-            let from = w.tz.get().display(start);
-            let to = from.checked_add(SignedDuration::from_secs(1))?;
-            cal::occurrences(&objects, from, to).into_iter().find(|o|
-                o.uid == uid && o.start.instant == start && o.instance.unwrap_or(start.as_second()) == instance)
-        })();
+        let event = self.reminders.event(&self.store, id, w.tz.get(), |key| w.calendar(key));
         if let Some(event) = event {
             w.object_range.set(None);
             w.show_saved_event(&event);

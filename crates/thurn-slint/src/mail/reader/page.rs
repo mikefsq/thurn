@@ -8,7 +8,9 @@ use thurn_app::{config::ReadingWidth, jobs, profile, reader::Page, runtime};
 use thurn_blitz::{Area, Event, Input, Mode, Palette, Reply, Tiles, Unit, inspect_links, line_width_css, readable};
 use thurn_blitz::TextBody;
 
-type Done = Box<dyn FnOnce(bool, Option<TextBody>) -> bool>;
+use super::pane::PaintDone as Done;
+
+fn fallback(body: TextBody) -> super::pane::Fallback { (body.text, body.links) }
 
 struct Session {
     document: thurn_blitz::Document,
@@ -218,7 +220,7 @@ impl Pane {
         let done = self.take_done();
         self.release_page();
         log::debug!("Showing text fallback for Blitz");
-        if let Some(done) = done { done(false, body); }
+        if let Some(done) = done { done(false, body.map(fallback)); }
     }
 
     fn css(&self) -> String {
@@ -313,7 +315,7 @@ impl Pane {
                     // together. Preserve the one-time Clean link report for that frame.
                     if frame.is_some() && pixel_scale != p.pixel_scale() { continue; }
                     if let Some(done) = p.take_done() {
-                        let wanted = done(true, body.take());
+                        let wanted = done(true, body.take().map(fallback));
                         if rx.is_closed() { return; }
                         if !wanted {
                             p.page.session.take();

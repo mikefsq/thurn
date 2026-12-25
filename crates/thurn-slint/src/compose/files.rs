@@ -3,8 +3,8 @@ use super::window::{Compose, SendState};
 use crate::ui::compose as area;
 use slint::{ModelRc, VecModel};
 use std::{path::{Path, PathBuf}, rc::Rc};
-use thurn_app::{outgoing::{Added, sort_files}, runtime, sidebar::size_text};
-use thurn_mail::{compose::Carried, sharing::{Accounts, Mode, Pending, Settings}};
+use thurn_app::{outgoing::{Added, attachments::{self, Plan}}, runtime, sidebar::size_text};
+use thurn_mail::{compose::Carried, sharing::{Accounts, Pending, Settings}};
 
 /// What the tile at an index stands for. Tiles come in this order.
 enum Source { File(usize), Shared(usize), Unresolved(usize), Carried(usize) }
@@ -99,14 +99,9 @@ impl Compose {
         if self.state.get() != SendState::Editing || paths.is_empty() { return; }
         let Some(g) = self.gui.upgrade() else { return };
         let c = self.clone();
-        let rules = Accounts::load(&g.paths).and_then(|a| {
-            let settings = self.storage(&a)?;
-            let mode = settings.as_ref().and_then(|s| s.sharing.as_ref())
-                .map_or_else(|| a.rule(&self.account()).mode, |policy| policy.mode);
-            Ok((mode, settings))
-        });
-        let (mode, settings) = match rules {
-            Ok(rules) => rules,
+        let rules = attachments::plan(&g.paths, &self.draft.borrow(), self.storage_override.borrow().as_deref(), &paths);
+        let Plan { files: Added { attach: mut normal, share: mut shared, missing }, settings, ask } = match rules {
+            Ok(plan) => plan,
             Err(e) => {
                 self.set_state(SendState::Confirming);
                 runtime::spawn(async move {
@@ -120,9 +115,8 @@ impl Compose {
                 return;
             }
         };
-        let Added { attach: mut normal, share: mut shared, missing } = sort_files(paths, mode, settings.as_ref());
         for path in missing { self.say(&format!("Not a file: {}", path.display()), true); }
-        let Some(s) = settings.as_ref().filter(|_| mode == Mode::Ask && !shared.is_empty()) else { return self.finish_files(normal, shared, settings) };
+        let Some(s) = settings.as_ref().filter(|_| ask) else { return self.finish_files(normal, shared, settings) };
         let (title, subject) = if let [path] = shared.as_slice() {
             ("Send a link instead?", format!("“{}” may be too large for email.", file_name(path)))
         } else {
@@ -146,11 +140,7 @@ impl Compose {
 
     fn finish_files(self: &Rc<Self>, normal: Vec<PathBuf>, shared: Vec<PathBuf>, settings: Option<Settings>) {
         let attached = !normal.is_empty();
-        {
-            let mut d = self.draft.borrow_mut();
-            d.unresolved.retain(|p| !normal.contains(p));
-            d.attachments.extend(normal);
-        }
+        attachments::attach(&mut self.draft.borrow_mut(), normal);
         self.files_changed();
         if !shared.is_empty() && let Some(s) = settings { self.prepare_links(shared, s, None); }
         else if attached { self.editor.focus(); }
@@ -166,19 +156,8 @@ impl Compose {
         anyhow::ensure!(self.state.get() == SendState::Editing && self.account() == account, "Sender changed. Select the files again.");
         // Re-including a file after New Link must replace its previous protected card.
         for file in files {
-            let old = self.draft.borrow().shared.iter().position(|p| p.same_file(&file));
-            if let Some(i) = old {
-                let previous = self.draft.borrow_mut().shared.remove(i);
-                self.editor.remove_share(&previous);
-            }
-            let mut d = self.draft.borrow_mut();
-            if let Some(path) = file.original() {
-                if let Some(i) = replace && d.attachments.get(i).is_some_and(|p| p == path) {
-                    d.attachments.remove(i);
-                }
-                d.unresolved.retain(|p| p != path);
-            }
-            d.shared.push(file);
+            let previous = attachments::include(&mut self.draft.borrow_mut(), file, replace);
+            if let Some(previous) = previous { self.editor.remove_share(&previous); }
         }
         self.files_changed();
         self.say("Shared files included.", false);
@@ -222,9 +201,7 @@ impl Compose {
     // ---- storage
 
     pub(super) fn storage(&self, accounts: &Accounts) -> anyhow::Result<Option<Settings>> {
-        let (d, chosen) = (self.draft.borrow(), self.storage_override.borrow());
-        let used = || d.shared.first().map(Pending::storage).filter(|s| !s.is_empty());
-        accounts.sending(&d.account, chosen.as_deref().or_else(used))
+        attachments::storage(accounts, &self.draft.borrow(), self.storage_override.borrow().as_deref())
     }
 
     /// Update the Share File menu. None while sharing is not set up for this sender.

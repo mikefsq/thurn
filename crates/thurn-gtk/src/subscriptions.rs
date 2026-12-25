@@ -1,4 +1,5 @@
 use super::*;
+use thurn_app::mailbox::subscriptions as folders;
 
 impl Gui {
     /// Edit server subscriptions used by the subscribed-folders view and sync.
@@ -53,10 +54,10 @@ impl Gui {
         let rows: Rc<RefCell<Vec<(thurn_mail::actions::ServerFolder, gtk::CheckButton)>>> = Default::default();
         let (a2, p2) = (acct.clone(), self.paths.clone());
         let (l2, r2, s2, ld, ap, only2) = (list.clone(), rows.clone(), scroll.clone(), loading.clone(), apply.clone(), only.clone());
-        let was_only = thurn_mail::actions::subscribed_only(&self.store, &account);
+        let was_only = self.subscribed_only(&account);
         only2.set_active(was_only);
         crate::jobs::run("folders", move ||
-            thurn_mail::send::block_on(thurn_mail::actions::server_folders(&a2, &p2)).map_err(|e| format!("{e:#}")), move |r| match r {
+            folders::load(&a2, &p2), move |r| match r {
             Ok(folders) => {
                 for f in folders {
                     let depth = f.delim.as_deref().map_or(0, |d| f.name.matches(d).count());
@@ -65,7 +66,7 @@ impl Gui {
                     check.set_active(f.subscribed);
                     check.set_margin_start(16 * depth as i32);
                     check.set_tooltip_text(Some(&f.name));
-                    if f.name.eq_ignore_ascii_case("INBOX") {
+                    if folders::locked(&f) {
                         check.set_sensitive(false);
                     }
                     let row = gtk::ListBoxRow::new();
@@ -89,28 +90,13 @@ impl Gui {
         let (g, d) = (Rc::downgrade(self), dlg.clone());
         apply.connect_clicked(move |btn| {
             let Some(g) = g.upgrade() else { return };
-            let changes: Vec<(thurn_mail::actions::ServerFolder, bool)> =
-                rows.borrow().iter().filter(|(f, c)| c.is_active() != f.subscribed).map(|(f, c)| (f.clone(), c.is_active())).collect();
-            let only_now = only.is_active();
+            let changes = folders::changes(rows.borrow().iter().map(|(f, c)| (f, c.is_active())));
             btn.set_sensitive(false);
-            let (a3, p3) = (acct.clone(), g.paths.clone());
-            let (g2, d2, account) = (Rc::downgrade(&g), d.clone(), acct.name.clone());
-            let button = btn.downgrade();
-            crate::jobs::run("subscribe", move ||
-                thurn_mail::send::block_on(thurn_mail::actions::set_subscriptions(&a3, &p3, &changes)).map_err(|e| format!("{e:#}")),
-                move |r| {
-                    if let Some(button) = button.upgrade() { button.set_sensitive(true); }
-                    let Some(g) = g2.upgrade() else { return };
-                    match r {
-                        Ok(()) => {
-                            let _ = thurn_mail::actions::set_subscribed_only(&g.store, &account, only_now);
-                            g.engine.sync_now();
-                            g.set_status(&format!("{account}: subscriptions saved"), false);
-                            d2.close();
-                        }
-                        Err(e) => g.set_status(&format!("subscriptions: {e}"), true),
-                    }
-                });
+            let (button, dlg) = (btn.downgrade(), d.clone());
+            g.save_subscriptions(acct.clone(), changes, only.is_active(), move |ok| {
+                if let Some(button) = button.upgrade() { button.set_sensitive(true); }
+                if ok { dlg.close(); }
+            });
         });
         dlg.present();
     }

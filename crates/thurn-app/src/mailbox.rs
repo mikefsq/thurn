@@ -12,6 +12,7 @@ mod query;
 mod rules;
 pub mod scans;
 pub mod searches;
+pub mod subscriptions;
 #[cfg(test)]
 mod tests;
 pub mod transfer;

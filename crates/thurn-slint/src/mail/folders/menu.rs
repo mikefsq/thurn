@@ -216,25 +216,8 @@ fn empty(gui: &Gui, node: Option<&Node>, role: Option<&str>) {
 
 fn mark_read(gui: &Gui, node: Option<&Node>) {
     let Some(f) = resolve(gui, node) else { return gui.set_status("choose a folder first", false) };
-    let (g, paths, cfg) = (gui.weak(), gui.paths.clone(), gui.cfg());
-    gui.set_status("Marking folder read…", false);
-    runtime::spawn(async move {
-        let name = f.name.clone();
-        let result = jobs::work("mail", move || {
-            thurn_mail::actions::mark_folder_read(&Store::open(&paths)?, &paths, &cfg, &f.account, &f.name)
-        }).await;
-        let Some(g) = g.upgrade() else { return };
-        match result {
-            Ok(Ok(n)) => {
-                g.set_status(&format!("{name}: {n} marked read"), false);
-                g.engine.sync_now();
-            }
-            Ok(Err(e)) => g.set_status(&format!("{e:#}"), true),
-            Err(_) => g.set_status("Could not mark the folder read", true),
-        }
-        g.reload_folders();
-        crate::mail::refresh_rows(&g);
-    });
+    let weak = gui.weak();
+    gui.mark_folder_read(f, move || if let Some(g) = weak.upgrade() { crate::mail::refresh_rows(&g); });
 }
 
 fn scan(gui: &Gui, node: Option<&Node>, account: bool, rescan: bool) {

@@ -1,12 +1,11 @@
 //! Finding calendars of an account, and who may use a calendar.
+use thurn_app::events::collections;
 use super::{dialogs::{on, parent}, jobs, management, sidebar, tasks, ui, views, window};
 use crate::Gui;
 use slint::{ModelRc, VecModel};
 use std::rc::Rc;
 use thurn_app::{config::Account, jobs::work, runtime};
-use thurn_mail::send::block_on;
 use thurn_pim::{calendar::{self as cal, Access, Calendar, Share, Sharing}, graph_calendar};
-use thurn_store::store::Store;
 
 crate::screen!(crate::ui::calendar => SharingWindow, BrowseWindow);
 
@@ -51,16 +50,13 @@ fn browse_shared(g: &Gui, key: &str, email: Option<String>) {
         frame.close();
         if !google { return browse_shared(g, &me.name, Some(text)); }
         let (a, paths) = (me.clone(), g.paths.clone());
-        jobs::run(g, "Adding Google calendar", move || block_on(cal::google_membership(&a, &paths, &text, true))
+        jobs::run(g, "Adding Google calendar", move || collections::membership(&a, &paths, collections::Membership::Google(&text), true)
             .map(|_| "Added Google calendar".to_owned()).map_err(|e| format!("{e:#}")));
     }));
     let (g, paths, d, frame) = (g.weak(), g.paths.clone(), slint::ComponentHandle::as_weak(&d), Rc::downgrade(&frame));
     runtime::spawn(async move {
         let a = account.clone();
-        let found = work("calendars", move || match email {
-            Some(email) => block_on(cal::find_shared(&a, &paths, &email)),
-            None => block_on(cal::browse(&a, &paths)),
-        }).await;
+        let found = work("calendars", move || collections::browse(&a, &paths, email.as_deref())).await;
         let (Some(g), Some(d), Some(frame)) = (g.upgrade(), d.upgrade(), frame.upgrade()) else { return };
         let found = match interrupted(found) {
             Ok(found) => Rc::new(found),
@@ -102,7 +98,7 @@ fn saved(g: &Gui, account: &str, url: &str) -> Option<Calendar> {
 fn leave(g: &Rc<Gui>, account: &Account, c: &cal::AvailableCalendar) {
     let Some(key) = cal::google_subscription(c, account) else { return };
     let (a, paths) = (account.clone(), g.paths.clone());
-    management::confirm_membership(g, format!("{} ({})", c.name, account.label()), false, move || block_on(cal::google_membership(&a, &paths, &key, false)));
+    management::confirm_membership(g, format!("{} ({})", c.name, account.label()), false, move || collections::membership(&a, &paths, collections::Membership::Google(&key), false));
 }
 
 /// Show a stored calendar, or subscribe and sync.
@@ -119,17 +115,7 @@ fn add(g: &Rc<Gui>, account: &Account, c: &cal::AvailableCalendar) {
         return views::redraw(g);
     }
     let (a, paths, c) = (account.clone(), g.paths.clone(), c.clone());
-    jobs::run(g, "Adding calendar", move || block_on(async {
-        if !c.subscribed {
-            cal::membership(&a, &paths, &c, true).await?;
-            return Ok(format!("Subscribed to {}", c.name));
-        }
-        let outcome = cal::sync(&a, &paths).await?;
-        anyhow::ensure!(Store::open(&paths)?.calendars()?.iter().any(|r| r.account == a.name && r.url == c.url),
-            if cal::google_dav(&a) { "Enable this calendar in Google’s calendar sync settings, then refresh." }
-            else { "The server did not return this calendar during sync." });
-        anyhow::Ok(format!("Added {} ({outcome})", c.name))
-    }).map_err(|e| format!("{e:#}")));
+    jobs::run(g, "Adding calendar", move || collections::add(&a, &paths, &c).map_err(|e| format!("{e:#}")));
 }
 
 pub fn sharing(g: &Gui, c: &Calendar) {
@@ -146,7 +132,7 @@ pub fn sharing(g: &Gui, c: &Calendar) {
     let (g, paths, c, d, frame) = (g.weak(), g.paths.clone(), c.clone(), slint::ComponentHandle::as_weak(&d), Rc::downgrade(&frame));
     runtime::spawn(async move {
         let source = c.clone();
-        let list = work("sharing", move || block_on(cal::sharing(&account, &paths, &source))).await;
+        let list = work("sharing", move || collections::sharing(&account, &paths, &source)).await;
         let (Some(g), Some(d), Some(frame)) = (g.upgrade(), d.upgrade(), frame.upgrade()) else { return };
         let list = match interrupted(list) {
             Ok(list) => Rc::new(list),
@@ -204,8 +190,7 @@ fn confirm(g: &Rc<Gui>, frame: &Rc<crate::windows::Frame>, c: &Calendar, list: &
         let (Some(g), Some(panel)) = (weak.upgrade(), panel.upgrade()) else { return };
         panel.close();
         jobs::run_then(&g, "Updating calendar sharing", move |g| sharing(g, &c), move || {
-            block_on(cal::change_share(&account, &paths, &list, person.as_ref(), &email, access))
-                .map(|_| "Calendar sharing updated".into()).map_err(|e| format!("{e:#}"))
+            collections::change_share(&account, &paths, &list, person.as_ref(), &email, access).map_err(|e| format!("{e:#}"))
         });
     });
 }

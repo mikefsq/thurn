@@ -17,7 +17,11 @@ fn local_zone() -> String {
 
 pub fn show(g: &Gui) {
     let open = g.calendar.frame.borrow().clone();
-    if let Some(frame) = open { return frame.present(); }
+    if let Some(frame) = open {
+        // Another client may have added a calendar since this window was shown.
+        if !jobs::busy(g) && !editor::has_edits(g) { reload(g); }
+        return frame.present();
+    }
     let window = match ui::CalendarWindow::new() {
         Ok(window) => window,
         Err(e) => return log::error!("cannot open the calendar: {e}"),

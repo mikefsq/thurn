@@ -128,11 +128,9 @@ impl CalendarWin {
                 let (Some(me), Some(dlg), Some(review)) = (w2.upgrade(), d2.upgrade(), plan.take()) else { return };
                 let Some(g) = me.gui() else { return };
                 let name = which.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
-                let (paths, cfg, skipped) = (g.paths.clone(), g.cfg().as_ref().clone(), review.skipped.len());
+                let (paths, cfg) = (g.paths.clone(), g.cfg());
                 dlg.close();
-                me.run("Importing", move || {
-                    thurn_mail::send::block_on(review.apply(&cfg, &paths)).map(|n| format!("Imported {n} items into {name} · {skipped} skipped")).map_err(|e| format!("{e:#}"))
-                });
+                me.run("Importing", move || thurn_app::events::collections::import(review, &cfg, &paths, &name));
             });
             dlg.present();
         });

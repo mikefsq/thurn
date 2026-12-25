@@ -5,7 +5,9 @@ use thurn_app::settings::oauth_in_use;
 use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use thurn_app::{config::{Account, Auth, Config, Provider}, oauth};
+use thurn_app::{config::{Account, Config, Provider}, oauth};
+#[cfg(test)]
+use thurn_app::config::Auth;
 
 type Edits = Vec<(Vec<String>, Value)>;
 
@@ -140,37 +142,13 @@ impl GoogleForm {
         let access = self.access();
         let mail = self.mail_on.as_ref().is_some_and(|c| c.is_active());
         let [id, secret] = [&self.client_id, &self.client_secret].map(|e| e.text().trim().to_owned());
-        let before = GoogleAccess::of(&self.account);
-        let changed = id != self.original_id || !secret.is_empty();
-        edits.extend(access.edits(&self.account, mail)?);
-        if access.app_password {
-            let entered = !self.password.text().is_empty();
-            anyhow::ensure!(entered || before.app_password || self.password_cmd || self.saved_password
-                || thurn_auth::secrets::contains("password", &self.account.name), "Enter the app password for mail.");
-            if entered && self.password_cmd {
-                edits.push((vec!["auth".into(), "password_cmd".into()], Value::Remove));
-            }
-        }
-        if !access.oauth() && matches!(self.account.auth, Auth::Password { .. }) {
-            anyhow::ensure!(!changed, "Tick a service to use OAuth for, or clear the OAuth client ID and secret.");
-            return Ok(());
-        }
-        if access.oauth() && id.is_empty() {
-            anyhow::ensure!(oauth::default_client_id(Provider::Google).is_some(),
-                "This build has no Google OAuth registration. Enter an OAuth client ID and secret.");
-        }
-        if changed {
-            anyhow::ensure!(!id.is_empty() || secret.is_empty(), "Enter the OAuth client ID for this secret.");
-            anyhow::ensure!(id.is_empty() || !secret.is_empty() || self.saved_secret && id == self.original_id,
-                "Enter the OAuth client secret for this client ID.");
-        }
-        if id != self.original_id {
-            edits.push((vec!["auth".into(), "client_id".into()], if id.is_empty() { Value::Remove } else { Value::Str(id) }));
-        }
-        if !secret.is_empty() {
-            edits.push((vec!["auth".into(), "client_secret".into()], Value::Str(secret)));
-        }
-        Ok(())
+        thurn_app::accounts::GoogleCredentials {
+            original_id: &self.original_id,
+            saved_secret: self.saved_secret,
+            saved_password: self.saved_password,
+            password_cmd: self.password_cmd,
+            entered_password: !self.password.text().is_empty(),
+        }.append(&self.account, access, mail, id, secret, edits)
     }
 
     pub fn registration_changed(&self) -> bool {

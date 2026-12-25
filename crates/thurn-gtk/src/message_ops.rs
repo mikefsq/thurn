@@ -288,8 +288,8 @@ impl Gui {
         let progress = progress.map(Preparing);
         self.with_complete_messages(vec![row.id], move |g, _| {
             if let Some(w) = progress.as_ref() && !w.0.get_visible() { return; }
-            let now = match g.store.row(row.id) {
-                Ok(Some(current)) if current.folder_id == row.folder_id && current.message_id == row.message_id => current,
+            let now = match g.current_message(&row) {
+                Ok(Some(current)) => current,
                 _ => {
                     drop(progress);
                     return g.set_status("The original message is no longer available.", true);

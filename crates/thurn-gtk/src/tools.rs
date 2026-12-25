@@ -3,9 +3,9 @@
 use crate::Gui;
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use thurn_mail::crypto::{self, KeyInfo, Protocol};
+use thurn_mail::crypto::{KeyInfo, Protocol};
 use std::cell::RefCell;
-use thurn_app::keys::{can_assign, grouped, identities, key_state, when};
+use thurn_app::keys::{self, can_assign, grouped, identities, key_state, when};
 use std::rc::Rc;
 
 mod activity;
@@ -106,7 +106,7 @@ impl KeyPage {
             let p2 = p.clone();
             d.open(Some(&w), None::<&gio::Cancellable>, move |f| {
                 let Some(path) = f.ok().and_then(|f| f.path()) else { return };
-                match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|data| crypto::import_keys(p2.protocol, &data)) {
+                match keys::import_file(p2.protocol, &path) {
                     Ok((new, same)) => p2.say(&format!("{}: {new} new, {same} already here", path.display()), false),
                     Err(e) => p2.say(&format!("{e:#}"), true),
                 }
@@ -123,7 +123,7 @@ impl KeyPage {
             let (p2, fpr) = (p.clone(), k.fingerprint.clone());
             d.save(Some(&w), None::<&gio::Cancellable>, move |f| {
                 let Some(path) = f.ok().and_then(|f| f.path()) else { return };
-                match crypto::export_key(p2.protocol, &fpr).and_then(|data| Ok(std::fs::write(&path, data)?)) {
+                match keys::export_public(p2.protocol, &fpr, &path) {
                     Ok(()) => p2.say(&format!("saved {} (the public part only)", path.display()), false),
                     Err(e) => p2.say(&format!("{e:#}"), true),
                 }
@@ -139,7 +139,7 @@ impl KeyPage {
             let p2 = p.clone();
             let who = k.uids.first().cloned().unwrap_or_else(|| k.fingerprint.clone());
             crate::dialogs::confirm(&w, &format!("Delete the key for {who}?"), "Import the key again to encrypt mail to this recipient or verify their signatures.", "Delete Key", move || {
-                match crypto::delete_key(p2.protocol, &k.fingerprint) {
+                match keys::delete_key(p2.protocol, &k.fingerprint) {
                     Ok(()) => p2.say("deleted", false),
                     Err(e) => p2.say(&format!("{e:#}"), true),
                 }
@@ -156,7 +156,7 @@ impl KeyPage {
                 p2.say(&format!("asking for {what}…"), false);
                 let s = server.clone();
                 let p3 = Rc::downgrade(&p2);
-                crate::jobs::run("key-lookup", move || Ok(crypto::fetch_keys(&[what], &s)), move |result| {
+                crate::jobs::run("key-lookup", move || Ok(keys::lookup(what, &s)), move |result| {
                     let Some(p3) = p3.upgrade() else { return };
                     let results = match result { Ok(list) => list, Err(e) => return p3.say(&e, true) };
                     for (who, r) in results {
@@ -181,7 +181,7 @@ impl KeyPage {
 
     fn fill(&self) {
         self.list.remove_all();
-        let keys = match crypto::list_keys(self.protocol) {
+        let keys = match keys::list_keys(self.protocol) {
             Ok(k) => k,
             Err(e) => {
                 self.say(&format!("{e:#}"), true);

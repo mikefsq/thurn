@@ -33,14 +33,34 @@ impl Gui {
     pub fn show_main(&self) {
         #[cfg(feature = "mail")]
         crate::mail::show(self);
+        #[cfg(all(not(feature = "mail"), feature = "tasks"))]
+        self.tasks_window();
+        #[cfg(all(not(any(feature = "mail", feature = "tasks")), feature = "calendar"))]
+        crate::calendar::show(self);
+        #[cfg(all(not(any(feature = "mail", feature = "tasks", feature = "calendar")), feature = "contacts"))]
+        crate::contacts::show(self);
     }
 
     /// `id` comes from a notification. Negative means an event.
     pub fn show_notification(&self, id: i64) {
-        #[cfg(feature = "mail")]
-        if id >= 0 { crate::mail::open_notification(self, id); }
-        #[cfg(feature = "calendar")]
-        if id < 0 { crate::calendar::open_notification(self, id); }
+        use thurn_app::reminders::Notification;
+        match self.notification(id) {
+            Notification::Message(id) => {
+                #[cfg(feature = "mail")]
+                crate::mail::open_notification(self, id);
+            }
+            Notification::Task(task) => self.reveal_task(&task),
+            Notification::Event(id) => {
+                #[cfg(feature = "calendar")]
+                crate::calendar::open_event_alert(self, id);
+            }
+            Notification::Expired => {
+                #[cfg(feature = "calendar")]
+                crate::calendar::expired_alert(self);
+                #[cfg(not(feature = "calendar"))]
+                self.status("This reminder has expired.", false);
+            }
+        }
     }
 
     /// Own window for a stored message.

@@ -95,7 +95,7 @@ fn inbox_shortcuts_edit_one_draft_and_advance_once() -> Result<()> {
     assert!(w.picking.get());
     d.key(Key::Escape, &[]);
     s.click(&w.window, "Due Tomorrow");
-    assert!(w.undo.borrow().is_empty() && d.item("Estimate").workflow.inbox);
+    assert!(w.undo.is_empty() && d.item("Estimate").workflow.inbox);
     assert!(d.item("Estimate").task.parent.is_none());
     s.shot(&w.window, "inbox-ready");
     d.key("O", &[Key::Control, Key::Shift]);
@@ -107,7 +107,7 @@ fn inbox_shortcuts_edit_one_draft_and_advance_once() -> Result<()> {
     assert_eq!(task.task.categories, ["Alex"]);
     assert_eq!(task.planned(), Some(day(0)));
     assert_eq!(task.task.deadline, Some(TaskDate::Day(day(1))));
-    assert_eq!(w.undo.borrow().len(), 1);
+    assert_eq!(w.undo.len(), 1);
     d.key("z", &[Key::Control]);
     let original = d.item("Estimate");
     assert!(original.workflow.inbox && original.task.parent.is_none() && original.task.categories.is_empty());

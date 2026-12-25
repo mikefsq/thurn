@@ -4,7 +4,6 @@ use crate::{Gui, addresses::strings, windows::Frame};
 use slint::{ModelRc, VecModel};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 use thurn_app::{jobs::work, runtime};
-use thurn_mail::send::block_on;
 use thurn_pim::{calendar_activity::{self as act, Incoming, Record}, invite::{self, Elsewhere, Person}};
 use ui::PartKind;
 
@@ -226,7 +225,7 @@ impl Activity {
                 Ok(Some(row)) => g.open_message(row),
                 _ => g.set_status("Message no longer available", true),
             },
-            (Action::Send, Item::Answer(e)) => return invite_job(&g, "Sending your answer", move |cfg, paths| block_on(invite::send_elsewhere(cfg, paths, &e))),
+            (Action::Send, Item::Answer(e)) => return invite_job(&g, e),
             (Action::Keep, Item::Answer(e)) => invite::keep_elsewhere(&g.paths, &e),
             (Action::Dismiss, Item::Arrived(i)) => act::dismiss(&g.paths, &i),
             _ => return,

@@ -330,16 +330,9 @@ impl Gui {
                 write.connect_clicked(move |_| {
                     let Some(g) = g.upgrade() else { return };
                     if let Some(mb) = mb.upgrade() { mb.popdown(); }
-                    let Some(account) = g.mail_account_for(Some(folder_id)) else { return };
-                    match thurn_mail::compose::Draft::new(&g.cfg(), &account) {
-                        Ok(mut d) => {
-                            d.to = thurn_mail::compose::parse_addrs(&addr);
-                            d.subject = if subject.is_empty() { "unsubscribe".into() } else { subject.clone() };
-                            if !body.is_empty() {
-                                d.body = body.clone();
-                            }
-                            compose::Compose::open(&g, d, None, None);
-                        }
+                    let Some(draft) = g.unsubscribe_draft(folder_id, &addr, &subject, &body) else { return };
+                    match draft {
+                        Ok(d) => { compose::Compose::open(&g, d, None, None); }
                         Err(e) => g.set_status(&format!("{e:#}"), true),
                     }
                 });

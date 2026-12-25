@@ -4,7 +4,7 @@ use crate::{Gui, addresses::strings, rich_editor::RichEditor, ui::compose as are
 use slint::ComponentHandle;
 use std::{cell::{Cell, RefCell}, collections::HashSet, path::PathBuf, rc::{Rc, Weak}};
 use thurn_app::{jobs, profile, outgoing::{fmt_when, start_rich}, runtime};
-use thurn_mail::{compose::{Addr, Draft, OriginalMessage, Priority, ReplyKind, parse_addrs, sender_identities, signature_block}, crypto::{self, EncryptPolicy, Protocol}};
+use thurn_mail::{compose::{Addr, Draft, OriginalMessage, Priority, ReplyKind, parse_addrs, sender_identities, signature_block}, crypto::{self, Protocol}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SendState { Editing, Confirming, Unlocking, Queued, Submitting }
@@ -24,7 +24,7 @@ pub struct Compose {
     /// IDs behind the storage menu.
     pub(super) storages: RefCell<Vec<String>>,
     pristine: RefCell<String>,
-    pub(super) recovery: Autosave,
+    pub(super) recovery: Rc<Autosave>,
     pub(super) state: Cell<SendState>,
     /// Pasted files on their way to the attachment list.
     pub(super) arriving: RefCell<Vec<PathBuf>>,
@@ -62,7 +62,7 @@ impl Compose {
             storage_override: RefCell::default(),
             storages: RefCell::default(),
             pristine: RefCell::default(),
-            recovery: Autosave::default(),
+            recovery: Rc::default(),
             state: Cell::new(SendState::Editing),
             arriving: RefCell::default(),
             active: Cell::default(),
@@ -325,8 +325,7 @@ impl Compose {
         d.priority = match self.ui.get_priority() { 1 => Priority::High, 2 => Priority::Low, _ => Priority::Normal };
         d.from = self.sender();
         self.collect_body(&mut d);
-        let recipients = d.recipients();
-        crypto::resolve(&mut d.security, &recipients);
+        d.resolve_security();
         d
     }
 
@@ -381,15 +380,10 @@ impl Compose {
     }
 
     fn load_security(&self) {
-        let s = self.draft.borrow().security.clone();
-        self.ui.set_security(match (s.sign, s.encrypt, s.auto) {
-            (_, _, true) => 3,
-            (true, true, _) => 2,
-            (true, false, _) => 1,
-            (false, true, _) => 4,
-            _ => 0,
-        });
-        self.ui.set_protocol((s.protocol == Protocol::Smime).into());
+        let d = self.draft.borrow();
+        self.ui.set_security(thurn_app::outgoing::delivery::security_index(&d) as i32);
+        self.ui.set_protocol((d.security.protocol == Protocol::Smime).into());
+        drop(d);
         self.update_security_row();
     }
 
@@ -397,9 +391,7 @@ impl Compose {
     fn update_security_row(&self) {
         let Some(g) = self.gui.upgrade() else { return };
         let (addr, d, cfg) = (self.sender(), self.draft.borrow(), g.cfg());
-        let configured = cfg.account(&d.account).ok().and_then(|a| a.identity(&addr.email))
-            .is_some_and(|i| i.sign || i.encrypt != EncryptPolicy::Never || i.pgp_key.is_some() || i.smime_key.is_some());
-        self.ui.set_show_security(configured || d.security.sign || d.security.encrypt || d.security.auto
+        self.ui.set_show_security(d.security_configured(&cfg, &addr.email)
             || self.personal_keys.borrow().contains(&addr.email.to_ascii_lowercase()));
     }
 
@@ -413,21 +405,9 @@ impl Compose {
     fn security_picked(self: &Rc<Self>) {
         let Some(g) = self.gui.upgrade() else { return };
         let (addr, cfg) = (self.sender(), g.cfg());
-        {
-            let mut d = self.draft.borrow_mut();
-            let id = cfg.account(&d.account).ok().and_then(|a| a.identity(&addr.email));
-            d.message_security = true;
-            let s = &mut d.security;
-            s.protocol = if self.ui.get_protocol() == 1 { Protocol::Smime } else { Protocol::Pgp };
-            s.key = id.and_then(|i| i.key_for(s.protocol));
-            (s.sign, s.encrypt, s.auto) = match self.ui.get_security() {
-                1 => (true, false, false),
-                2 => (true, true, false),
-                3 => (s.sign, false, true),
-                4 => (false, true, false),
-                _ => (false, false, false),
-            };
-        }
+        let Some(&mode) = thurn_app::outgoing::delivery::SECURITY_MODES.get(self.ui.get_security() as usize) else { return };
+        let protocol = if self.ui.get_protocol() == 1 { Protocol::Smime } else { Protocol::Pgp };
+        self.draft.borrow_mut().choose_security(&cfg, &addr.email, protocol, mode);
         self.update_security_row();
     }
 

@@ -3,6 +3,39 @@
 use crate::{App, accounts::{Check, Step}, activity::failure};
 use std::fmt::Write;
 
+pub enum Event {
+    Start(usize),
+    Done(usize, Check, bool),
+}
+
+/// Stop scheduling checks as soon as the requesting window has gone away.
+pub fn run(
+    paths: &crate::Paths,
+    plan: &[Step],
+    mut emit: impl FnMut(Event) -> bool,
+) -> (usize, usize, usize) {
+    let (mut done, mut bad, mut skipped) = (0, 0, 0);
+    for (i, step) in plan.iter().enumerate() {
+        let skip = step.skipped();
+        if !skip && !emit(Event::Start(i)) {
+            break;
+        }
+        let check = crate::send::block_on(step.run(paths));
+        if skip {
+            skipped += 1;
+        } else {
+            done += 1;
+        }
+        if check.result.is_err() {
+            bad += 1;
+        }
+        if !emit(Event::Done(i, check, skip)) {
+            break;
+        }
+    }
+    (done, bad, skipped)
+}
+
 #[derive(Default)]
 pub struct DoctorReport(Vec<(&'static str, &'static str, Option<u128>)>);
 

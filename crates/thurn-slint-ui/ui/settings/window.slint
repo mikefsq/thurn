@@ -1,4 +1,4 @@
-import { Button, ListView } from "std-widgets.slint";
+import { Button, ListView, Spinner } from "std-widgets.slint";
 import { ListKeys, PickRow, TipButton } from "widgets.slint";
 import { DimLabel, Frame, Icon, Icons, Label, Theme, Title } from "../common/widgets.slint";
 
@@ -93,11 +93,13 @@ export component SettingsHeading inherits Title {
 }
 
 export component SettingsFooter inherits HorizontalLayout {
+    in property <bool> busy;
     in property <string> status;
     in property <bool> status-error;
     in property <bool> retry-visible;
     in property <bool> removal-pending;
     in property <bool> test-visible;
+    in property <bool> revert-visible;
     in property <bool> save-visible;
     callback save;
     callback revert;
@@ -106,18 +108,23 @@ export component SettingsFooter inherits HorizontalLayout {
     padding: 8px;
     spacing: 6px;
     vertical-stretch: 0;
+    if root.busy: VerticalLayout {
+        alignment: center;
+        Spinner { width: 18px; height: 18px; indeterminate: true; }
+    }
     VerticalLayout {
         horizontal-stretch: 1;
         alignment: center;
         Label {
-            text: root.status;
+            text: root.busy && root.status == "" ? "Working…" : root.status;
+            font-weight: root.busy ? 600 : 400;
             color: root.status-error ? Theme.error : Theme.foreground;
             wrap: word-wrap;
             overflow: clip;
             accessible-role: AccessibleRole.text;
         }
     }
-    if root.retry-visible: VerticalLayout {
+    if !root.busy && root.retry-visible: VerticalLayout {
         alignment: center;
         TipButton {
             text: root.removal-pending ? "Finish Removal" : "Retry Sync";
@@ -126,19 +133,19 @@ export component SettingsFooter inherits HorizontalLayout {
             clicked => { root.retry(); }
         }
     }
-    if root.test-visible: VerticalLayout {
+    if !root.busy && root.test-visible: VerticalLayout {
         alignment: center;
         Button { text: "Test Connection"; enabled: !root.removal-pending; clicked => { root.test(); } }
     }
-    VerticalLayout {
+    if !root.busy && root.revert-visible: VerticalLayout {
         alignment: center;
         Button { text: "Revert"; enabled: !root.removal-pending; clicked => { root.revert(); } }
     }
-    if root.save-visible: VerticalLayout {
+    if !root.busy && root.save-visible: VerticalLayout {
         alignment: center;
         Button { text: "Save"; primary: true; enabled: !root.removal-pending; clicked => { root.save(); } }
     }
-    VerticalLayout {
+    if !root.busy: VerticalLayout {
         alignment: center;
         Button { text: "Close"; clicked => { Frame.close(); } }
     }

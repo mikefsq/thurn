@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, LineEdit, RadioGroup } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, RadioGroup, ScrollView } from "std-widgets.slint";
 import { AppWindow, ButtonRow, DimLabel, Frame, Label, PeekButton, Theme, Title } from "../common/widgets.slint";
 import { SelectText } from "widgets.slint";
 import { Check, Choice, ChoiceRow, DirRow, Form, HelpRow, Page, PickRow, Row, SecretRow, TextField, TextRow } from "form.slint";
@@ -443,11 +443,27 @@ export component PassphraseWindow inherits AppWindow {
     in property <string> heading;
     in property <string> caption;
     in property <bool> exporting;
+    in property <bool> private-sync;
+    in-out property <bool> sync-mail;
+    in-out property <bool> task-database;
+    in property <bool> configuring;
+    in property <bool> allow-storage-keys;
+    in-out property <bool> recover-device;
+    in-out property <bool> sync-annotations;
+    in-out property <bool> sync-preferences;
+    in-out property <bool> sync-calendar;
+    in-out property <bool> sync-visibility;
+    in-out property <bool> sync-subscriptions;
+    in-out property <bool> sync-links;
+    in-out property <bool> sync-local-tasks;
+    in-out property <bool> sync-contacts;
+    in-out property <bool> sync-automatic;
+    in-out property <bool> sync-account-backup;
     in property <string> error;
     callback accepted(first: string, again: string, keys: bool);
     title: root.heading;
-    width: 420px;
-    function submit() { root.accepted(one.text, two-text, keys); }
+    width: root.private-sync ? 500px : 420px;
+    function submit() { root.accepted(one.text, two-text, root.private-sync ? root.sync-mail : keys); }
     property <string> two-text;
     property <bool> keys;
     VerticalLayout {
@@ -464,7 +480,7 @@ export component PassphraseWindow inherits AppWindow {
             }
             peek-one := PeekButton { }
         }
-        if root.exporting: HorizontalLayout {
+        if root.exporting || root.private-sync: HorizontalLayout {
             spacing: 4px;
             LineEdit {
                 accessible-label: "Passphrase again";
@@ -475,15 +491,51 @@ export component PassphraseWindow inherits AppWindow {
             }
             peek-two := PeekButton { }
         }
-        if root.exporting: CheckBox { text: "Include file storage secret keys"; checked <=> root.keys; }
-        if root.exporting: DimLabel {
-            text: "Storage accounts and sharing rules are always included. Leave this off to enter the keys on the new device.";
+        if !root.private-sync && !root.exporting: VerticalLayout {
+            spacing: 6px;
+            Title { text: "Restore options"; }
+            RadioGroup {
+                orientation: vertical;
+                RadioButton {
+                    text: "Set up another device";
+                    checked: !root.recover-device;
+                    toggled => { if self.checked { root.recover-device = false; } }
+                }
+                RadioButton {
+                    text: "Recover this device";
+                    checked: root.recover-device;
+                    toggled => { if self.checked { root.recover-device = true; } }
+                }
+            }
+            DimLabel {
+                text: root.recover-device
+                    ? "Restore the backup’s download limits, services, notifications and local mail paths."
+                    : "Keep this device’s download limits, services, notifications and local mail paths.";
+                wrap: word-wrap;
+            }
+        }
+        if root.private-sync: CheckBox { text: "Sync mail threading and compose headers"; checked <=> root.sync-mail; }
+        if root.private-sync: CheckBox { text: "Flag colors, priorities, VIPs, blocked senders and mutes"; checked <=> root.sync-annotations; }
+        if root.private-sync: CheckBox { text: "Mail tags, saved searches and signatures"; checked <=> root.sync-preferences; }
+        if root.private-sync: CheckBox { text: "Working hours, default lists, duration and alerts"; checked <=> root.sync-calendar; }
+        if root.private-sync: CheckBox { text: "Calendar visibility"; checked <=> root.sync-visibility; }
+        if root.private-sync: CheckBox { text: "Calendar subscriptions, including private URLs"; checked <=> root.sync-subscriptions; }
+        if root.private-sync: CheckBox { text: "Task details and project organization"; checked <=> root.task-database; }
+        if root.private-sync && root.task-database: CheckBox { text: "Task links to emails and meetings"; checked <=> root.sync-links; }
+        if root.private-sync && root.task-database: CheckBox { text: "Local task lists and full task contents"; checked <=> root.sync-local-tasks; }
+        if root.private-sync: CheckBox { text: "Local address books and full contact cards"; checked <=> root.sync-contacts; }
+        if root.private-sync: Label { text: "Daily recovery with this passphrase"; }
+        if root.private-sync: CheckBox { text: "Back up changed sync data"; checked <=> root.sync-automatic; }
+        if root.private-sync: CheckBox { text: "Back up account settings without passwords or sign-ins"; checked <=> root.sync-account-backup; }
+        if root.allow-storage-keys: CheckBox { text: "Include file storage secret keys"; checked <=> root.keys; }
+        if root.allow-storage-keys: DimLabel {
+            text: "To restore storage accounts, sharing rules and any included keys, choose Recover this device in Import Accounts.";
             wrap: word-wrap;
         }
         if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
         ButtonRow {
             Button { text: "Cancel"; clicked => { Frame.close(); } }
-            Button { text: root.exporting ? "Export" : "Review Backup"; primary: true; clicked => { root.submit(); } }
+            Button { text: root.configuring ? "Save Changes" : root.private-sync ? "Enable Sync" : root.exporting ? "Export" : "Review Backup"; primary: true; clicked => { root.submit(); } }
         }
     }
 }
@@ -493,11 +545,12 @@ export component BackupWindow inherits AppWindow {
     in property <bool> sending;
     in property <bool> read-only;
     in property <[string]> backups;
+    in property <bool> snapshots;
     in-out property <int> selected: 0;
     in-out property <string> name;
     in property <string> error;
     callback action(kind: string);
-    title: root.sending ? "Send Settings Backup" : "Settings Backups";
+    title: root.snapshots ? "Recovery Snapshots" : root.sending ? "Send Settings Backup" : "Settings Backups";
     preferred-width: 620px;
     VerticalLayout {
         padding: 12px;
@@ -506,12 +559,99 @@ export component BackupWindow inherits AppWindow {
         if root.sending: LineEdit { text <=> root.name; accessible-label: "Backup name"; }
         if root.sending: DimLabel { text: "A UTC timestamp is added: <name>_<timestamp>.backup"; wrap: word-wrap; }
         if !root.sending: ComboBox { model: root.backups; current-index <=> root.selected; enabled: root.backups.length > 0; accessible-label: "Stored backup"; }
-        if !root.sending && root.backups.length == 0: Label { text: "No settings backups found."; }
+        if !root.sending && root.backups.length == 0: Label { text: root.snapshots ? "No recovery snapshots found." : "No settings backups found."; }
         if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
         ButtonRow {
             Button { text: "Cancel"; clicked => { Frame.close(); } }
             if !root.sending: Button { text: "Delete…"; enabled: !root.read-only && root.backups.length > 0; clicked => { root.action("delete"); } }
-            Button { text: root.sending ? "Continue…" : "Fetch…"; primary: true; enabled: root.sending || root.backups.length > 0; clicked => { root.action(root.sending ? "send" : "fetch"); } }
+            if !root.sending && !root.snapshots: Button { text: "Download…"; enabled: root.backups.length > 0; clicked => { root.action("fetch"); } }
+            Button { text: root.sending ? "Continue…" : "Preview…"; primary: true; enabled: root.sending || root.backups.length > 0; clicked => { root.action(root.sending ? "send" : "review"); } }
+        }
+    }
+}
+
+export struct JoinRow {
+    account: string,
+    login: string,
+    choices: [string],
+    selected: int,
+    status: string,
+}
+
+export component JoinWindow inherits AppWindow {
+    title: "Join Existing Sync";
+    preferred-width: 660px;
+    preferred-height: min(580px, 315px + root.rows.length * 74px);
+    min-width: 460px;
+    min-height: 330px;
+    in property <[JoinRow]> rows;
+    in property <string> areas;
+    in property <string> unmatched;
+    in property <bool> legacy;
+    in property <string> error;
+    callback pick(row: int, choice: int);
+    callback join();
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        Title { text: "Review account matches"; }
+        Label { text: "Check which accounts belong together. Usernames match regardless of capitalization."; wrap: word-wrap; }
+        ScrollView {
+            content-width: self.visible-width;
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                padding-right: 8px;
+                if root.areas != "": DimLabel { text: "Available in storage · " + root.areas; wrap: word-wrap; }
+                if root.legacy: Label {
+                    text: "Older sync data has no account list. Sync the original device with the latest Thurn first, or use the original login spelling and server.";
+                    wrap: word-wrap;
+                }
+                if root.rows.length > 0: HorizontalLayout {
+                    spacing: 16px;
+                    Title { text: "This device"; width: (root.width - 72px) / 2; }
+                    Title { text: "Existing sync"; }
+                }
+                for row[i] in root.rows: VerticalLayout {
+                    spacing: 9px;
+                    Rectangle { height: 1px; background: Theme.line; }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        VerticalLayout {
+                            width: (root.width - 72px) / 2;
+                            spacing: 3px;
+                            Label { text: row.account; wrap: word-wrap; }
+                            DimLabel { text: row.login; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
+                            spacing: 3px;
+                            account := ComboBox {
+                                model: row.choices;
+                                accessible-label: "Sync account for " + row.account;
+                                init => { self.current-index = row.selected; }
+                                selected => { root.pick(i, self.current-index); }
+                            }
+                            DimLabel { text: account.current-index == row.selected ? row.status : account.current-index == 0 ? "Skipped" : "Manual choice"; }
+                        }
+                    }
+                }
+                if root.rows.length == 0: Label { text: "No local accounts to match for the selected areas."; wrap: word-wrap; }
+                if root.unmatched != "": DimLabel {
+                    text: "Unmatched in storage · " + root.unmatched;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        Label {
+            text: "For the same record, the stored version wins on first sync. New local records will be shared. Signing in and downloading mail stay separate.";
+            wrap: word-wrap;
+        }
+        if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: "Join Existing Sync"; primary: true; enabled: root.error == ""; clicked => { root.join(); } }
         }
     }
 }

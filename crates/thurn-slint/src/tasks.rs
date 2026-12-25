@@ -4,15 +4,15 @@ use anyhow::{Context, Result, ensure};
 use jiff::{Timestamp, ToSpan, civil::Date};
 use slint::{ComponentHandle, LogicalPosition as Point, LogicalSize, ModelRc, SharedString, VecModel};
 use std::{cell::{Cell, RefCell}, collections::HashSet, rc::{Rc, Weak}, time::Duration};
-use thurn_app::tasks::{Model, PREFS, Prefs, VIEWS, dates};
-use thurn_pim::calendar::{self as cal, Calendar, TaskAction, TaskChange, TaskDate, TaskEdit, TaskItem};
+use thurn_app::tasks::{Model, Prefs, VIEWS, dates, inline};
+use thurn_pim::calendar::{self as cal, Calendar, TaskAction, TaskChange, TaskDate, TaskItem};
+#[cfg(test)]
+use thurn_pim::calendar::TaskEdit;
 use thurn_store::store::Row;
 
 mod capture;
 mod changes;
 mod controls;
-mod deadline;
-mod meetings;
 mod dragging;
 mod editor;
 #[cfg(test)]
@@ -37,8 +37,6 @@ crate::screen!(crate::ui::tasks => TasksWindow);
 #[derive(Default)]
 pub struct State {
     window: RefCell<Option<Rc<TaskWindow>>>,
-    checking: Cell<bool>,
-    check_again: Cell<bool>,
 }
 
 pub struct TaskWindow {
@@ -78,7 +76,7 @@ pub struct TaskWindow {
     quick: RefCell<Option<capture::Quick>>,
     mail_origin: RefCell<Option<Weak<Frame>>>,
     agenda: RefCell<planner::Agenda>,
-    undo: RefCell<Vec<changes::Undo>>,
+    undo: thurn_app::tasks::persistence::History,
     picks: RefCell<Option<picker::Picks>>,
 }
 
@@ -108,8 +106,6 @@ fn host(gui: &Gui, present: bool) -> Option<Rc<TaskWindow>> {
 pub use capture::from_message;
 
 pub fn synced(gui: &Gui, status: &str) {
-    #[cfg(not(feature = "calendar"))]
-    meetings::check(gui);
     if let Some(w) = open_window(gui) {
         w.window.global::<TaskShell>().set_sync(status.into());
         // calendar_synced calls calendar::reload first, which refreshes tasks
@@ -126,7 +122,7 @@ pub fn icons_changed(gui: &Gui) {
 
 /// Lists, accounts or tasks changed outside this window.
 pub fn refresh(gui: &Gui) {
-    meetings::check(gui);
+    gui.check_linked_deadlines();
     #[cfg(feature = "mail")]
     crate::mail::reader::tasks_changed(gui);
     if let Some(w) = open_window(gui) { w.refresh(); }

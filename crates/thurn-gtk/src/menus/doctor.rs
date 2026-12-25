@@ -72,10 +72,7 @@ impl Gui {
             }
         };
         start.set_sensitive(!fill().is_empty());
-        enum Ev {
-            Start(usize),
-            Done(usize, thurn_app::accounts::Check, bool),
-        }
+        use thurn_app::diagnostics::Event as Ev;
         let w = Rc::downgrade(self);
         let window_weak = window.downgrade();
         start.connect_clicked(move |start2| {
@@ -92,15 +89,7 @@ impl Gui {
             let alive = window_weak.clone();
             let label = status3.clone();
             crate::jobs::run_streaming("doctor", 8, move |tx| {
-                let (mut done, mut bad, mut skipped) = (0, 0, 0);
-                for (i, step) in plan.iter().enumerate() {
-                    if !step.skipped() && tx.send_blocking(Ev::Start(i)).is_err() { break; }
-                    let c = thurn_mail::send::block_on(step.run(&paths));
-                    if step.skipped() { skipped += 1; } else { done += 1; }
-                    if c.result.is_err() { bad += 1; }
-                    if tx.send_blocking(Ev::Done(i, c, step.skipped())).is_err() { break; }
-                }
-                Ok((done, bad, skipped))
+                Ok(thurn_app::diagnostics::run(&paths, &plan, |e| tx.send_blocking(e).is_ok()))
             }, move |ev| {
                 if !alive.upgrade().is_some_and(|w| w.is_visible()) { return false; }
                 match ev {

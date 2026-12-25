@@ -6,7 +6,7 @@ The calendar integration works on all protocols. So CalDAV, Google Calendar, Mic
 
 Thurn is privacy focused. It renders HTML mail without remote images and scripts in text format. It displays URLs for inspection before allowing copying or opening in a browser. It can optionally use ClamAV to scan attachments, and can filter mail locally with Bogofilter. It also allows more control over the automated messaging that happen with ical events.
 
-[View desktop screenshots](screenshots.md)
+[View desktop screenshots](screenshots.md) · [Set up Private Sync](docs/private-sync.md)
 
 [Privacy Statement](docs/PRIVACY.md) · [Terms of Service](docs/TERMS.md) · [License](LICENSE)
 

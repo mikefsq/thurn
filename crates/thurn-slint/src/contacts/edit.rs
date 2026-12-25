@@ -3,11 +3,11 @@ use super::{AddressBook, Editing, Key, Pick};
 use crate::ui::contacts::BookDialog;
 use slint::ComponentHandle;
 use std::rc::Rc;
-use thurn_app::{config::LOCAL_PIM, jobs, people::Item, runtime::spawn};
+use thurn_app::{config::LOCAL_PIM, jobs, runtime::spawn};
 use thurn_ical::vcard::{Card, Prop, escape};
-use thurn_mail::send::block_on;
-use thurn_pim::addressbook::{self as ab, Book, Entry};
-use thurn_store::{contacts::Contact, store::local_pim};
+use thurn_app::people::changes;
+use thurn_pim::addressbook::{Book, Entry};
+use thurn_store::contacts::Contact;
 
 impl AddressBook {
     /// Ask about unsaved edits. False: stay on the card.
@@ -64,7 +64,7 @@ impl AddressBook {
         let result = jobs::work("contacts", work).await.and_then(|r| r);
         if let Some(g) = self.gui.upgrade() {
             g.engine.pim_sync_finished();
-            if let Err(e) = &result { g.status(e, true); }
+            if let Err(e) = &result { g.status(e, true); } else { g.contacts_updated(); }
             g.reload_contacts();
         }
         if self.current() && result.is_ok() {
@@ -112,7 +112,7 @@ impl AddressBook {
         self.global().set_saving(true);
         let mut found = false;
         self.job("Saving", move || {
-            block_on(ab::save(&account, &paths, &book, entry.as_ref(), &card)).map_err(|e| format!("{e:#}"))
+            changes::save(&account, &paths, &book, entry.as_ref(), &card)
         }, |me, url| {
             me.status("Saved");
             let entry = me.entries.borrow().iter().find(|e| e.book == id && e.url == url).cloned();
@@ -142,18 +142,12 @@ impl AddressBook {
         spawn(async move {
             me.ready().await;
             if !me.current() { return; }
-            let eligible = |b: &Book| !group || me.supports_lists(b);
-            let book = me.book().filter(eligible).or_else(|| {
-                let books = me.books.borrow();
-                books.iter().filter(|b| eligible(b)).find(|b| Some(&b.account) == account.as_ref())
-                    .or_else(|| books.iter().find(|b| eligible(b))).cloned()
-            });
+            let Some(g) = me.gui.upgrade() else { return };
+            let book = changes::destination(&g.cfg(), &me.books.borrow(), me.book().as_ref(), account.as_deref(), group);
             let Some(book) = book else {
                 return me.alert("No address book", "Choose + Local Address Book in the sidebar, or enable an address book in Account Settings.");
             };
-            let uid = ab::new_uid();
-            let mut card = if group { Card::new_group(&uid, &name) } else { Card::new(&uid, &name) };
-            if !email.is_empty() { card.set_list("EMAIL", &[(vec![], email)]); }
+            let card = changes::new_card(group, &name, &email);
             if !me.leave().await { return; }
             me.select_people(&[]);
             me.show(Editing::New(book, card));
@@ -204,22 +198,14 @@ impl AddressBook {
     pub fn delete(self: &Rc<Self>) {
         if self.dirty() { return self.status("Save or revert the contact before deleting it."); }
         let items = self.selected_items();
-        let collected: Vec<Contact> = items.iter().filter_map(|i| match i {
-            Item::Collected(i) => self.collected.borrow().get(*i).cloned(),
-            Item::Card(_) => None,
-        }).collect();
-        if !collected.is_empty() {
-            if collected.len() != items.len() {
-                return self.alert("Select either contacts or collected addresses",
-                    "Collected addresses are removed from the list; contacts are deleted from their address book.");
-            }
-            return self.forget(collected);
-        }
-        let entry = match items.as_slice() {
-            [Item::Card(i)] => self.entries.borrow()[*i].clone(),
-            [] => return,
-            _ => return self.alert("Delete contacts one at a time", ""),
+        let removal = changes::removal(&items, &self.collected.borrow());
+        let index = match removal {
+            Ok(changes::Removal::Card(i)) => i,
+            Ok(changes::Removal::Forget(list)) => return self.forget(list),
+            Ok(changes::Removal::None) => return,
+            Err((title, detail)) => return self.alert(title, detail),
         };
+        let Some(entry) = self.entries.borrow().get(index).cloned() else { return };
         let Some(g) = self.gui.upgrade() else { return };
         let Some(book) = self.books.borrow().iter().find(|b| b.id == entry.book).cloned() else { return };
         let detail = if book.account == LOCAL_PIM { format!("This permanently deletes the contact from {} on this computer.", book.name) }
@@ -230,7 +216,7 @@ impl AddressBook {
             let Ok(account) = g.cfg().pim_account(&book.account) else { return };
             let paths = g.paths.clone();
             me.job("Deleting", move || {
-                block_on(ab::delete(&account, &paths, &entry)).map(|()| format!("Deleted {name}")).map_err(|e| format!("{e:#}"))
+                changes::delete(&account, &paths, &entry)
             }, |_, _| {}).await;
         });
     }
@@ -243,11 +229,13 @@ impl AddressBook {
         g.confirm_in(Some(&self.frame), &format!("Remove {what} from Collected Addresses?"),
             "This hides the address from suggestions until you write again. Your messages and saved contacts stay intact.", "Remove", move || {
             let Some(g) = me.gui.upgrade() else { return };
-            let emails: Vec<String> = list.into_iter().map(|c| c.email).collect();
-            if let Err(e) = g.store.forget_addresses(&emails) { return g.status(&format!("{e:#}"), true); }
+            let emails = match g.forget_collected(&list) {
+                Ok(emails) => emails,
+                Err(e) => return g.status(&format!("{e:#}"), true),
+            };
             me.drop_collected(&emails);
             me.status(&format!("Removed {}", if let [one] = emails.as_slice() { one.clone() } else { format!("{} addresses", emails.len()) }));
-            g.reload_contacts();
+
         });
     }
 
@@ -272,11 +260,7 @@ impl AddressBook {
         let (me, paths, saved) = (self.clone(), g.paths.clone(), name.clone());
         spawn(async move {
             me.job("Saving address book", move || {
-                match book {
-                    Some(b) => local_pim::rename_book(&paths, &b, &name),
-                    None => local_pim::create_book(&paths, &name).map(drop),
-                }.map_err(|e| format!("{e:#}"))?;
-                Ok(format!("Saved {name} on this computer"))
+                changes::save_book(&paths, book.as_ref(), &name)
             }, move |me, _| {
                 let at = me.books.borrow().iter().position(|b| b.account == LOCAL_PIM && b.name == saved);
                 // "All Address Books" comes first.
@@ -294,8 +278,7 @@ impl AddressBook {
             let paths = g.paths.clone();
             spawn(async move {
                 me.job("Deleting address book", move || {
-                    local_pim::delete_book(&paths, &book).map_err(|e| format!("{e:#}"))?;
-                    Ok(format!("Deleted {}", book.name))
+                    changes::delete_book(&paths, &book)
                 }, |_, _| {}).await;
             });
         });
@@ -303,11 +286,7 @@ impl AddressBook {
 
     pub fn sync(self: &Rc<Self>) {
         let Some(g) = self.gui.upgrade() else { return };
-        if ab::accounts(&g.cfg()).is_empty() {
-            self.reload();
-            return self.status("Local address books are saved on this computer.");
-        }
-        g.contact_sync.request();
-        self.status(if g.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
+        if let Some(text) = g.request_contact_sync() { self.status(text); }
+        else { self.reload(); self.status("Local address books are saved on this computer."); }
     }
 }

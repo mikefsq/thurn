@@ -106,17 +106,26 @@ fn entries(gui: &Gui) -> Vec<Entry> {
         };
         menu.push(Entry { id, parent, label: label.chars().filter(|c| !c.is_control()).take(90).collect(), target });
     };
+    #[cfg(feature = "mail")]
     let count = badge(gui);
+    #[cfg(feature = "mail")]
     add(1, 0, &if count > 0 { format!("Mail ({count})") } else { "Mail".into() }, Target::Action(Action::Mail));
+    #[cfg(feature = "calendar")]
     add(2, 0, "Calendar", Target::Action(Action::Calendar));
+    #[cfg(feature = "tasks")]
     add(30, 0, "Tasks", Target::Action(Action::Tasks));
+    #[cfg(feature = "contacts")]
     add(3, 0, "Contacts", Target::Action(Action::Contacts));
     add(4, 0, "", Target::Separator);
+    #[cfg(feature = "compose")]
     add(5, 0, "New Message…", Target::Action(Action::Compose));
+    #[cfg(feature = "calendar")]
     add(6, 0, "New Event…", Target::Action(Action::Event));
+    #[cfg(feature = "tasks")]
     add(31, 0, "New Task…", Target::Action(Action::NewTask));
+    #[cfg(feature = "contacts")]
     add(7, 0, "New Contact…", Target::Action(Action::Contact));
-    let (windows, events) = (gui.frames.visible(), gui.cfg().view.tray_events);
+    let (windows, events) = (gui.frames.visible(), cfg!(feature = "calendar") && gui.cfg().view.tray_events);
     if !windows.is_empty() || events { add(8, 0, "", Target::Separator); }
     if !windows.is_empty() {
         add(9, 0, "Open Windows", Target::Submenu);
@@ -129,6 +138,7 @@ fn entries(gui: &Gui) -> Vec<Entry> {
     }
     add(12, 0, "", Target::Separator);
     add(13, 0, "Sync Now", Target::Action(Action::Sync));
+    #[cfg(feature = "settings")]
     add(14, 0, "Settings…", Target::Action(Action::Settings));
     // The Dock and the menu bar item bring their own Quit.
     if cfg!(not(target_os = "macos")) { add(15, 0, "Quit", Target::Action(Action::Quit)); }
@@ -172,7 +182,7 @@ pub fn refresh_events(gui: &Gui) {
     // Private titles go away before the new list is read.
     if !gui.cfg().view.tray_events || gui.cfg().calendar.private_reminders { s.events.take(); }
     update(gui);
-    if gui.cfg().view.tray_events { schedule(gui, Duration::from_millis(300)); }
+    if cfg!(feature = "calendar") && gui.cfg().view.tray_events { schedule(gui, Duration::from_millis(300)); }
 }
 
 fn schedule(gui: &Gui, delay: Duration) {

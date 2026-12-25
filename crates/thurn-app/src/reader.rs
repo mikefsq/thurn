@@ -1,5 +1,7 @@
 //! Message preparation for a reader pane, off the main thread.
 //! Each pane owns one cancellable job.
+pub mod attachments;
+pub mod actions;
 use crate::{Paths, checks, compose, config::Config, crypto, store::{self, Row, Store}};
 use mail_parser::{MessageParser, MimeHeaders};
 use std::{

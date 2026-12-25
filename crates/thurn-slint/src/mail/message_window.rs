@@ -1,5 +1,5 @@
 //! Messages and conversations in their own windows.
-use super::{folders, list, reader::{self, Output, Pane, same, show_source}, shell};
+use super::{folders, list, reader::{self, Output, Pane, show_source}, shell};
 use crate::{Gui, ui::mail::{Cmd, MessageWindow, Shell}, windows::Frame};
 use slint::{ComponentHandle, Weak};
 use std::{cell::{Cell, RefCell}, path::Path, rc::Rc, sync::Arc, time::Duration};
@@ -104,17 +104,12 @@ fn connect(gui: &Rc<Gui>, w: &Rc<Window>, ui: &MessageWindow) {
 }
 
 /// Commands that work without a stored message.
-fn for_file(name: &str) -> bool {
-    matches!(name, "headers" | "source" | "print" | "export-pdf" | "save-messages" | "save-attachments"
-        | "find-message" | "find-next" | "find-prev" | "close-window" | "front" | "main-window" | "minimize" | "paste-quote" | "quit" | "window")
-        || name.starts_with("edit-") && name != "edit-new"
-}
+use thurn_app::reader::actions::for_message;
 
-fn for_message(name: &str) -> bool {
-    name.starts_with("tag-") || matches!(name, "reply" | "reply-all" | "reply-list" | "forward" | "browser" | "archive" | "delete" | "junk"
-        | "source" | "headers" | "print" | "save-messages" | "forward-attached" | "edit-new" | "redirect" | "add-sender" | "toggle-read"
-        | "toggle-flag" | "flag-color" | "set-priority" | "move" | "move-again" | "mute" | "block" | "copy" | "send-again" | "save-attachments"
-        | "export-pdf" | "select-thread" | "open-window" | "open-conversation" | "task-from-message" | "apply-rules")
+fn for_file(name: &str) -> bool {
+    thurn_app::reader::actions::for_file(name)
+        || matches!(name, "find-message" | "find-next" | "find-prev" | "close-window" | "front" | "main-window" | "minimize" | "paste-quote" | "quit" | "window")
+        || name.starts_with("edit-") && name != "edit-new"
 }
 
 impl Window {
@@ -142,12 +137,10 @@ impl Window {
             _ if !for_message(name) => return g.run(name, target),
             _ => {}
         }
-        let row = if self.row.id < 0 { self.row.clone() } else {
-            match g.store.row(self.row.id) {
-                Ok(Some(row)) if same(&row, &self.row) => row,
-                Ok(_) => return self.frame.close(),
-                Err(e) => return g.status(&format!("Could not read the message: {e}"), true),
-            }
+        let row = match g.current_message(&self.row) {
+            Ok(Some(row)) => row,
+            Ok(None) => return self.frame.close(),
+            Err(e) => return g.status(&format!("Could not read the message: {e}"), true),
         };
         let output = |output| g.output_messages(&self.frame, vec![row.id], &row.subject, output);
         match name {
@@ -255,7 +248,7 @@ fn show_eml(gui: &Gui, raw: Vec<u8>) {
 /// `id` comes from a notification. A rule can have moved the message since.
 pub fn open_notification(gui: &Gui, id: i64) {
     gui.show_main();
-    let Ok(Some(folder)) = gui.store.folder_of(id) else { return gui.status("This message is no longer available.", false) };
+    let folder = match gui.message_folder(id) { Ok(f) => f, Err(msg) => return gui.status(msg, false) };
     if !folders::enter_folder(gui, folder) { return gui.status("This mailbox is no longer available.", false); }
     list::open_at(gui, id);
 }

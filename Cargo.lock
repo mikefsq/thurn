@@ -7824,6 +7824,7 @@ dependencies = [
  "base64 0.23.1",
  "futures-executor",
  "futures-util",
+ "gethostname",
  "jiff",
  "log",
  "mail-parser",

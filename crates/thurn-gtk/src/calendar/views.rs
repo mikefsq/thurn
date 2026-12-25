@@ -289,15 +289,7 @@ impl CalendarWin {
             let (Some(me), Ok(text)) = (me.upgrade(), v.get::<String>()) else { return false };
             let Some(key) = text.strip_prefix("thurn-event:") else { return false };
             let Some(o) = me.chips.borrow().get(key).cloned() else { return false };
-            let delta = day - o.start.date();
-            if delta.is_zero() {
-                return false;
-            }
-            let zone = o.tzid.as_deref().map(cal::zone).unwrap_or(o.start.zone);
-            let shifted = |t: CalendarTime| cal::at_local(zone, t.in_zone(zone).datetime() + delta);
-            let (Some(s), Some(e)) = (shifted(o.start), shifted(o.end)) else {
-                return false;
-            };
+            let Some((s, e)) = save::shifted(&o, day) else { return false };
             glib::idle_add_local_once(move || me.reschedule(&o, s, e));
             true
         });
@@ -365,35 +357,8 @@ impl CalendarWin {
             self.status.set_text("Choose a calendar where you can add events.");
             return;
         };
-        let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
-        let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());
-        let len = o.end - o.start;
-        let (start, end) = if o.all_day {
-            let d = at.date();
-            let days = last_day(o.end) - o.start.date();
-            (d.to_datetime(Time::MIN), (d + days).to_datetime(Time::MIN))
-        } else {
-            (at.in_zone(tzv).datetime(), (at + len).in_zone(tzv).datetime())
-        };
-        let edit = Edit {
-            summary: o.summary.clone(),
-            location: o.location.clone(),
-            description: o.description.clone(),
-            all_day: o.all_day,
-            start,
-            end,
-            repeat: Repeat::Never,
-            tz: o.tzid.clone().or_else(|| self.tz_name()),
-            alert: o.alert.map(Alert::Before).unwrap_or(Alert::None),
-            url: Some(o.link.clone()),
-            busy: Some(o.busy),
-            private: Some(o.private),
-            ..Default::default()
-        };
-        let (paths, name) = (g.paths.clone(), o.summary.clone());
-        self.run("Copying", move || {
-            thurn_mail::send::block_on(cal::create(&acct, &paths, &calendar, &edit)).map(|_| format!("Added a copy of {name}")).map_err(|e| format!("{e:#}"))
-        });
+        let job = thurn_app::events::lifecycle::copy_at(&g.cfg(), &g.paths, calendar, o, at, self.tz.get(), self.tz_name());
+        self.run("Copying", job);
     }
 
 

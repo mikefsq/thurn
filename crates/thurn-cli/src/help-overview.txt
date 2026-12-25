@@ -34,7 +34,8 @@ ACCOUNTS AND SECURITY
   account         Add, test, sign out, or remove accounts; manage credentials
   auth            Sign in to an OAuth account
   key             Fetch, list, import, export, or delete encryption keys
-  export          Create an encrypted settings and sign-in backup
+  private-sync    Synchronize selected private data between devices
+  export          Create an encrypted settings backup without sign-ins
   import          Restore an encrypted backup
 
 SYNC, SETTINGS AND DIAGNOSTICS

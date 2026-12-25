@@ -61,3 +61,78 @@ impl GoogleAccess {
         Ok(edits)
     }
 }
+
+/// Credentials are validated only when editing authentication or services.
+pub struct GoogleCredentials<'a> {
+    pub original_id: &'a str,
+    pub saved_secret: bool,
+    pub saved_password: bool,
+    pub password_cmd: bool,
+    pub entered_password: bool,
+}
+impl GoogleCredentials<'_> {
+    pub fn append(
+        self,
+        account: &Account,
+        access: GoogleAccess,
+        mail: bool,
+        id: String,
+        secret: String,
+        edits: &mut Vec<Edit>,
+    ) -> Result<()> {
+        let path = |key: &str| vec!["auth".to_owned(), key.to_owned()];
+        let changed = id != self.original_id || !secret.is_empty();
+        edits.extend(access.edits(account, mail)?);
+        if access.app_password {
+            let entered = self.entered_password;
+            anyhow::ensure!(
+                entered
+                    || GoogleAccess::of(account).app_password
+                    || self.password_cmd
+                    || self.saved_password
+                    || crate::secrets::contains("password", &account.name),
+                "Enter the app password for mail."
+            );
+            if entered && self.password_cmd {
+                edits.push((path("password_cmd"), Value::Remove));
+            }
+        }
+        if !access.oauth() && matches!(account.auth, Auth::Password { .. }) {
+            anyhow::ensure!(
+                !changed,
+                "Tick a service to use OAuth for, or clear the OAuth client ID and secret."
+            );
+            return Ok(());
+        }
+        if access.oauth() && id.is_empty() {
+            anyhow::ensure!(
+                crate::oauth::default_client_id(crate::config::Provider::Google).is_some(),
+                "This build has no Google OAuth registration. Enter an OAuth client ID and secret."
+            );
+        }
+        if changed {
+            anyhow::ensure!(
+                !id.is_empty() || secret.is_empty(),
+                "Enter the OAuth client ID for this secret."
+            );
+            anyhow::ensure!(
+                id.is_empty() || !secret.is_empty() || self.saved_secret && id == self.original_id,
+                "Enter the OAuth client secret for this client ID."
+            );
+        }
+        if id != self.original_id {
+            edits.push((
+                path("client_id"),
+                if id.is_empty() {
+                    Value::Remove
+                } else {
+                    Value::Str(id)
+                },
+            ));
+        }
+        if !secret.is_empty() {
+            edits.push((path("client_secret"), Value::Str(secret)));
+        }
+        Ok(())
+    }
+}

@@ -1083,3 +1083,19 @@ async fn named_settings_backups_coexist_list_and_delete_only_the_selected_backup
     assert!(settings_backup_filename("", jiff::Timestamp::now()).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn private_changes_are_bounded_isolated_and_addressed_by_ciphertext() -> Result<()> {
+    let (_dir, paths, _, s, _) = fixture()?;
+    let mut storage = Storage { s, remote: Fake::default() };
+    let id = storage.put_change(&paths, "tasks", b"encrypted").await?;
+    assert_eq!(storage.list_changes("tasks").await?, std::slice::from_ref(&id));
+    assert!(storage.list_changes("mail").await?.is_empty());
+    assert!(storage.list_settings_backups().await?.is_empty());
+    assert_eq!(storage.get_change("tasks", &id).await?, b"encrypted");
+    assert!(storage.get_change("tasks", "../bad").await.is_err());
+    assert!(storage.list_changes("../files").await.is_err());
+    storage.s.read_only = true;
+    assert!(storage.put_change(&paths, "tasks", b"new").await.is_err());
+    Ok(())
+}

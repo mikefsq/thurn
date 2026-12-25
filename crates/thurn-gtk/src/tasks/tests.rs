@@ -168,7 +168,7 @@ fn task_window_workflow() -> Result<()> {
     w.prefs.borrow_mut().collapsed.insert(project.clone());
     w.window.close();
     wait(|| g.windows.tasks.borrow().is_none());
-    assert!(db.state("", PREFS)?.is_some());
+    assert!(db.state("", thurn_app::tasks::PREFS)?.is_some());
     let again = g.tasks_window();
     assert!(again.prefs.borrow().collapsed.contains(&project));
     let row = again.nav.row_at_index((VIEWS.len() + 1) as i32).unwrap();
@@ -1246,7 +1246,7 @@ fn review_and_today_keep_the_current_position() -> Result<()> {
     assert!(w.busy.get());
     w.complete(&[1], true, false);
     wait(|| !w.busy.get() && row(3).height() > 0);
-    assert_eq!(w.undo.borrow().len(), 1);
+    assert_eq!(w.undo.len(), 1);
     assert!(check().is_active());
     assert_eq!(y(), before);
     assert!(w.clear_done.is_visible());
@@ -1325,7 +1325,7 @@ fn today_offline_completion_and_rejection() -> Result<()> {
     wait(|| !w.busy.get());
     assert!(!check().is_active());
     assert!(w.status.text().contains("cannot edit"), "{}", w.status.text());
-    assert!(w.undo.borrow().is_empty());
+    assert!(w.undo.is_empty());
     w.window.close();
     Ok(())
 }

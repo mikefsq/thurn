@@ -1,5 +1,5 @@
 use super::*;
-use thurn_mail::sharing::Pending;
+use thurn_app::outgoing::attachments;
 pub(super) type Picker = std::rc::Weak<Compose>;
 
 pub(super) fn upload_button(panel: &Panel, account: &thurn_mail::sharing::Settings) -> gtk::Button {
@@ -50,11 +50,7 @@ pub(super) fn share_controls(
         return;
     };
     let cfg = gui.cfg();
-    let senders: Vec<_> = cfg
-        .mail_accounts()
-        .filter(|a| !a.mail_archived && accounts.sending(&a.name, Some(id)).is_ok_and(|s| s.is_some()))
-        .map(|a| a.name.clone())
-        .collect();
+    let senders = attachments::senders(&cfg, accounts, id);
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     actions.append(&bar);
     let labels: Vec<_> = senders.iter().map(|s| cfg.account_label(s)).collect();
@@ -76,6 +72,8 @@ pub(super) fn share_controls(
     });
     add.add_css_class("suggested-action");
     bar.append(&add);
+    let Ok(account) = accounts.find(id) else { return };
+    let target = account.target();
     let (p, rows, id) = (panel.clone(), rows.clone(), id.to_owned());
     add.connect_clicked(move |_| {
         let (Some(w), Some(gui)) = (p.parent.upgrade(), p.gui.upgrade()) else {
@@ -90,9 +88,10 @@ pub(super) fn share_controls(
         if selected.is_empty() {
             return p.say("Select a file first.", false);
         }
-        if selected.len() > 32 {
-            return p.say("Choose up to 32 files.", true);
-        }
+        let revoked = match attachments::confirm_reissue(selected.iter()) {
+            Ok(revoked) => revoked,
+            Err(e) => return p.say(&e.to_string(), true),
+        };
         let composer = picker.as_ref().and_then(|c| c.upgrade());
         let mail = if let Some(c) = &composer {
             c.sharing_sender()
@@ -104,13 +103,13 @@ pub(super) fn share_controls(
         } else {
             return;
         };
-        let (id, p) = (id.clone(), p.clone());
+        let (id, p, target) = (id.clone(), p.clone(), target.clone());
         glib::spawn_future_local(async move {
-            if selected.iter().any(|o| o.state() == State::Revoked) {
+            if revoked {
                 let dlg = gtk::AlertDialog::builder()
                     .message("Share revoked files again?")
                     .detail(
-                        "Sending will create new links. Previously revoked URLs will stay invalid.",
+                        "Including these files will create new links. Previously revoked URLs will stay invalid.",
                     )
                     .buttons(["Cancel", "Include Files"])
                     .cancel_button(0)
@@ -120,14 +119,14 @@ pub(super) fn share_controls(
                     return;
                 }
             }
+            w.set_sensitive(false);
+            w.set_deletable(false);
+            p.say("Preparing shared links…", false);
+            let result = attachments::include_selection(&gui, &mail, &id, &target, selected).await;
+            w.set_sensitive(true);
+            w.set_deletable(true);
             let attach = || -> anyhow::Result<()> {
-                let s = Accounts::load(&gui.paths)?
-                    .sending(&mail, Some(&id))?
-                    .ok_or_else(|| anyhow::anyhow!("Sharing disabled for this sender"))?;
-                let files = selected
-                    .iter()
-                    .map(|o| Pending::stored(&gui.paths, &s, o))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let files = result?;
                 if let Some(c) = composer {
                     c.include_stored(&mail, files)?;
                 } else {
@@ -139,7 +138,10 @@ pub(super) fn share_controls(
             };
             match attach() {
                 Ok(()) => w.close(),
-                Err(e) => p.say(&format!("{e:#}"), true),
+                Err(e) => {
+                    p.say(&format!("{e:#}"), true);
+                    p.reload();
+                }
             }
         });
     });

@@ -1,13 +1,13 @@
 //! Small calendar dialogs.
+use thurn_app::events::{collections, invitations};
 use super::{editor::{date_of, fields, hex, picked}, feed, jobs, tasks, ui};
 use crate::{Gui, addresses::strings, windows::{Frame, Screen}};
-use jiff::{ToSpan, civil::{Date, DateTime}};
+use jiff::{ToSpan, civil::Date};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, OnceLock}};
-use thurn_app::{accounts, config::LOCAL_PIM, events::{save::Scope, text::{palette, repeat_day, repeat_until}}, jobs::work, runtime};
+use thurn_app::{config::LOCAL_PIM, events::{save::Scope, text::{palette, repeat_day, repeat_until}}, jobs::work, runtime};
 use thurn_ical::ical::RRule;
-use thurn_mail::{compose::parse_addrs, send::block_on};
-use thurn_pim::{calendar::{self as cal, CollectionKind, DAY_CODES, NTH, Object, Occurrence, Tz}, graph_calendar, invite};
+use thurn_pim::calendar::{self as cal, CollectionKind, DAY_CODES, NTH, Object, Occurrence, Tz};
 
 crate::screen!(crate::ui::calendar => RepeatDialog, ProposeDialog, DelegateDialog, NewCollection, NewSubscription, LinkDialog);
 
@@ -97,18 +97,14 @@ pub fn propose(g: &Gui, o: &Object, occ: &Occurrence, route: &str, graph: bool) 
     let frame = g.open_modal(&d, parent(g).as_ref());
     let (o, occ) = (o.clone(), occ.clone());
     d.on_accepted(on(g, &d, &frame, move |g, d, frame| {
-        let read = |text: slint::SharedString| DateTime::strptime("%Y-%m-%d %H:%M", text.trim()).ok().and_then(|t| Tz::LOCAL.strict(t));
-        let (Some(start), Some(end)) = (read(d.get_start()), read(d.get_end())) else {
-            return g.alert_in(Some(frame), "Use times like 2026-12-10 15:00", "");
+        let proposal = match invitations::Proposal::parse(&d.get_start(), &d.get_end()) {
+            Ok(proposal) => proposal,
+            Err(e) => return g.alert_in(Some(frame), e, ""),
         };
-        if end <= start { return g.alert_in(Some(frame), "Choose an end after the start.", ""); }
         let Some(c) = feed::calendar(g, o.calendar) else { return };
         let (cfg, paths, o, occ, text) = (g.cfg(), g.paths.clone(), o.clone(), occ.clone(), d.get_comment().to_string());
         frame.close();
-        let instance = occ.instance.filter(|_| occ.recurring);
-        jobs::run(g, "Proposing", move || {
-            block_on(invite::propose(&cfg, &paths, &o, &c, &occ.uid, instance, occ.end - occ.start, start, end, &text)).map_err(|e| format!("{e:#}"))
-        });
+        jobs::run(g, "Proposing", move || proposal.send(&cfg, &paths, &o, &c, &occ, &text));
     }));
 }
 
@@ -124,12 +120,14 @@ pub fn delegate(g: &Gui, o: &Object, occ: &Occurrence, route: &str, graph: bool)
     let frame = g.open_modal(&d, parent(g).as_ref());
     let o = o.clone();
     d.on_accepted(on(g, &d, &frame, move |g, d, frame| {
-        let list = parse_addrs(&d.get_to());
-        let [to] = list.as_slice() else { return g.alert_in(Some(frame), "Enter one recipient address.", "") };
+        let to = match invitations::recipient(&d.get_to()) {
+            Ok(to) => to,
+            Err(e) => return g.alert_in(Some(frame), e, ""),
+        };
         let Some(c) = feed::calendar(g, o.calendar) else { return };
-        let (cfg, paths, o, to, text) = (g.cfg(), g.paths.clone(), o.clone(), to.clone(), d.get_comment().to_string());
+        let (cfg, paths, o, to, text) = (g.cfg(), g.paths.clone(), o.clone(), to, d.get_comment().to_string());
         frame.close();
-        jobs::run(g, "Delegating", move || block_on(invite::delegate(&cfg, &paths, &o, &c, &to, &text)).map_err(|e| format!("{e:#}")));
+        jobs::run(g, "Delegating", move || invitations::delegate(&cfg, &paths, &o, &c, &to, &text));
     }));
 }
 
@@ -186,15 +184,14 @@ pub fn new_collection(g: &Gui, local: bool, kind: CollectionKind) {
             w.set_targets(ModelRc::default());
             let Some(key) = accounts.get(w.get_place() as usize) else { return };
             let Ok(account) = cfg.pim_account(key) else { return };
-            if key == LOCAL_PIM || graph_calendar::uses_graph(&account) || cal::google_dav(&account)
-                || (task && cal::task_service(&account).is_some_and(cal::Service::native_tasks)) {
+            if !collections::needs_location(&account, kind) {
                 homes.borrow_mut().push(None);
                 return w.set_ready(true);
             }
             w.set_target_note("Finding writable locations…".into());
             let (homes, paths, asked, d) = (homes.clone(), paths.clone(), asked.clone(), d.clone());
             runtime::spawn(async move {
-                let result = work("locations", move || block_on(cal::creation_targets_for(&account, &paths, kind))).await;
+                let result = work("locations", move || collections::creation_targets(&account, &paths, kind)).await;
                 let Some(w) = d.upgrade().filter(|_| asked.get() == ask) else { return };
                 let choices = match result {
                     Ok(Ok(v)) if !v.is_empty() => v,
@@ -221,9 +218,9 @@ pub fn new_collection(g: &Gui, local: bool, kind: CollectionKind) {
         let created = Arc::new(OnceLock::new());
         let list = created.clone();
         jobs::run_then(g, "Creating collection", move |g| if task && let Some(id) = list.get() { tasks::show_tasks_list(g, *id); }, move || {
-            block_on(cal::create_collection(&account, &paths, kind, home.as_deref(), &name, &colour)).map(|c| {
-                let _ = created.set(c.task_list_id());
-                format!("Created {} · {}", c.name, c.contents())
+            collections::create(&account, &paths, kind, home.as_deref(), &name, &colour).map(|(id, message)| {
+                let _ = created.set(id);
+                message
             }).map_err(|e| format!("{e:#}"))
         });
     }));
@@ -244,8 +241,7 @@ pub fn new_subscription(g: &Gui) {
         let (paths, colour) = (g.paths.clone(), hex(d.get_tint()));
         frame.close();
         jobs::run_config(g, "Subscribing", move || {
-            let cfg = accounts::add_subscription(&paths.config_file, &name, &url, Some(&colour), Some(refresh)).map_err(|e| format!("{e:#}"))?;
-            block_on(cal::sync_subscriptions(&cfg, &paths, true)).map(|_| format!("Subscribed to {name}")).map_err(|e| format!("{e:#}"))
+            collections::subscribe(&paths, &name, &url, &colour, refresh).map_err(|e| format!("{e:#}"))
         });
     }));
 }

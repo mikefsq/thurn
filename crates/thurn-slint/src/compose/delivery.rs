@@ -1,11 +1,11 @@
 //! Send, Send Later, drafts and templates, with every question before a message leaves.
 use super::window::{Compose, SendState};
 use crate::{Gui, addresses::strings, ui::compose as area};
-use jiff::{Timestamp, ToSpan, Zoned, civil::{Date, Weekday}};
+use jiff::{Timestamp, Zoned, civil::Date};
 use slint::ComponentHandle;
-use std::{rc::Rc, time::Duration};
-use thurn_app::{jobs, outgoing::{Composer, fmt_when, next_send_time}, runtime};
-use thurn_mail::{actions::FolderOp, compose::Draft, crypto, send::{self, ComposeAction}, sync::Cmd};
+use std::rc::Rc;
+use thurn_app::{jobs, outgoing::{delivery::{self, Next, presets}, Composer, fmt_when, next_send_time}, runtime};
+use thurn_mail::{compose::Draft, send::ComposeAction};
 use thurn_pim::calendar::Tz;
 
 #[cfg(test)]
@@ -26,36 +26,35 @@ impl Composer for Compose {
 
 impl Compose {
     pub(super) fn send(self: &Rc<Self>) {
-        if self.state.get() != SendState::Editing { return; }
-        let mut d = self.collect();
-        d.send_at = None;
-        if let Err(e) = d.check() { return self.say(&format!("Cannot send: {e:#}"), true); }
-        self.set_state(SendState::Confirming);
-        let c = self.clone();
-        // This snapshot is what gets sent. A late file dialog or paste must not change it.
-        runtime::spawn(async move {
-            let Some(g) = c.gui.upgrade() else { return };
-            if c.may_retry(&g, &d).await && c.may_miss_attachment(&g, &d).await { c.unlock_then_queue(&g, d).await; }
-        });
+        self.review(None);
     }
 
-    /// Ask when an earlier try of this message may have arrived.
-    async fn may_retry(&self, g: &Rc<Gui>, d: &Draft) -> bool {
-        match send::unconfirmed_id(&g.paths, d) {
-            Ok(None) => true,
-            Ok(Some(id)) => self.review_retry(g, d, &id).await,
-            Err(e) => {
-                self.edit_again();
-                self.say(&format!("Cannot check the previous delivery attempt. {e}"), true);
-                false
+    fn review(self: &Rc<Self>, at: Option<i64>) {
+        if self.state.get() != SendState::Editing { return; }
+        let Some(g) = self.gui.upgrade() else { return };
+        let mut d = self.collect();
+        let retry = match delivery::prepare(&g.paths, &mut d, at) {
+            Ok(id) => id,
+            Err(e) => return self.say(&e, true),
+        };
+        self.set_state(SendState::Confirming);
+        let c = self.clone();
+        runtime::spawn(async move {
+            if let Some(id) = retry && !c.review_retry(&g, &d, &id).await { return; }
+            match delivery::after_retry(&d) {
+                Next::Schedule => {
+                    c.set_state(SendState::Editing);
+                    c.submit(d, ComposeAction::Schedule);
+                }
+                Next::ConfirmMissing(word) if !c.confirm_missing(&g, &word).await => {}
+                _ => c.unlock_then_queue(&g, d).await,
             }
-        }
+        });
     }
 
     pub(super) async fn review_retry(&self, g: &Rc<Gui>, d: &Draft, id: &str) -> bool {
         let (found, detail) = g.unconfirmed_send(&d.account, id);
-        let mut choices = vec!["Keep Editing", if d.send_at.is_some() { "Schedule Another Copy" } else { "Send Another Copy" }];
-        if found.is_some() { choices.push("View Sent Copy"); }
+        let choices = delivery::retry_choices(d.send_at.is_some(), found.is_some());
         let answer = g.choose(Some(&self.frame), "The previous send was unconfirmed", detail, &choices, None).await;
         if answer == 1 { return true; }
         self.edit_again();
@@ -63,8 +62,7 @@ impl Compose {
         false
     }
 
-    async fn may_miss_attachment(self: &Rc<Self>, g: &Rc<Gui>, d: &Draft) -> bool {
-        let Some(word) = d.forgotten_attachment() else { return true };
+    async fn confirm_missing(self: &Rc<Self>, g: &Rc<Gui>, word: &str) -> bool {
         let detail = format!("Your message says “{word}”, but nothing is attached.");
         match g.choose(Some(&self.frame), "Send without an attachment?", &detail, &["Cancel", "Attach…", "Send Anyway"], Some(1)).await {
             2 => return true,
@@ -75,21 +73,13 @@ impl Compose {
     }
 
     async fn unlock_then_queue(self: &Rc<Self>, g: &Rc<Gui>, d: Draft) {
-        let (security, from) = (d.security.clone(), d.from.email.clone());
+        let unlock = delivery::unlock(&d);
         #[cfg(test)]
-        let fake = UNLOCK.take();
-        let needed = crypto::needs_unlock(&security, &from);
-        #[cfg(test)]
-        let needed = needed || fake.is_some();
-        if needed {
+        let unlock = UNLOCK.take().map(delivery::test_unlock).or_else(|| unlock.map(|f| Box::pin(f) as _));
+        if let Some(unlock) = unlock {
             self.set_state(SendState::Unlocking);
             self.say("Signing: GnuPG is asking for your passphrase…", false);
-            let result = jobs::work("unlock", move || {
-                #[cfg(test)]
-                if let Some(rx) = fake { return rx.recv().unwrap_or_else(|_| Err("Signing stopped before it finished.".into())); }
-                crypto::unlock(&security, &from).map_err(|e| format!("{e:#}"))
-            }).await;
-            if let Err(e) = result.unwrap_or_else(|_| Err("Signing stopped before it finished.".into())) {
+            if let Err(e) = unlock.await {
                 self.edit_again();
                 return self.say(&e, true);
             }
@@ -104,13 +94,13 @@ impl Compose {
         let Some(g) = self.gui.upgrade() else { return };
         let sending = matches!(action, ComposeAction::Send);
         if self.state.get() != (if sending { SendState::Queued } else { SendState::Editing }) { return; }
-        if sending && !g.network.online() {
-            self.edit_again();
-            return self.say("Offline · Save this draft or use Send Later", false);
-        }
+        let status = match delivery::submitting(&draft, sending, g.network.online()) {
+            Ok(text) => text,
+            Err(error) => { self.edit_again(); return self.say(error, false); }
+        };
         self.set_state(SendState::Submitting);
         let destination = self.account_label();
-        self.say(if !sending { "Saving to Drafts…" } else if draft.shared.iter().any(|p| !p.has_link()) { "Uploading shared files…" } else { "Sending…" }, false);
+        self.say(status, false);
         #[cfg(test)]
         let result = match SUBMIT.take() {
             Some(rx) => { SUBMITTED.with_borrow_mut(|sent| sent.extend(draft.recipients())); rx }
@@ -144,34 +134,10 @@ impl Compose {
     pub(super) fn save_template(self: &Rc<Self>) {
         if self.state.get() != SendState::Editing { return; }
         let Some(g) = self.gui.upgrade() else { return };
-        let d = self.collect();
-        match send::save_template(&g.store, &d) {
-            Ok(Some(_)) => {
-                g.engine.sync_now();
-                return self.say("Template saved.", false);
-            }
-            Ok(None) => {}
-            Err(e) => return self.say(&format!("Not saved: {e:#}"), true),
-        }
-        let parent = g.store.special_folder(&d.account, "drafts").ok().flatten()
-            .and_then(|(_, n)| n.rsplit_once(['/', '.']).map(|(p, _)| p.to_owned()));
-        g.engine.send(&d.account, Cmd::Folder(FolderOp::Create { parent, name: "Templates".into() }));
-        self.say("Making a Templates folder…", false);
         let weak = Rc::downgrade(self);
-        runtime::spawn(async move {
-            for _ in 0..41 {
-                runtime::sleep(Duration::from_millis(700)).await;
-                let Some(c) = weak.upgrade() else { return };
-                let Some(g) = c.gui.upgrade() else { return };
-                if !matches!(g.store.special_folder(&d.account, "templates"), Ok(Some(_))) { continue; }
-                match send::save_template(&g.store, &d) {
-                    Ok(Some(_)) => c.say("Saved as a template in the new Templates folder.", false),
-                    Ok(None) => c.say("No Templates folder to save in.", true),
-                    Err(e) => c.say(&format!("Not saved: {e:#}"), true),
-                }
-                return g.engine.sync_now();
-            }
-            if let Some(c) = weak.upgrade() { c.say("Create a Templates folder under Folder → New Folder, then save again.", true); }
+        let open = weak.clone();
+        g.save_template(self.collect(), move || open.upgrade().is_some(), move |text, error| {
+            if let Some(c) = weak.upgrade() { c.say(text, error); }
         });
     }
 
@@ -219,31 +185,8 @@ impl Compose {
     }
 
     fn schedule(self: &Rc<Self>, at: i64) {
-        if self.state.get() != SendState::Editing { return; }
-        let mut d = self.collect();
-        if let Err(e) = d.check() { return self.say(&format!("Cannot send it later: {e:#}"), true); }
-        d.send_at = Some(at);
-        self.set_state(SendState::Confirming);
-        let c = self.clone();
-        runtime::spawn(async move {
-            let Some(g) = c.gui.upgrade() else { return };
-            if !c.may_retry(&g, &d).await { return; }
-            c.set_state(SendState::Editing);
-            c.submit(d, ComposeAction::Schedule);
-        });
+        self.review(Some(at));
     }
-}
-
-fn presets(now: &Zoned) -> Vec<(&'static str, i64)> {
-    let at = |days: i64, hour| Tz::LOCAL.strict((now.date() + days.days()).at(hour, 0, 0, 0)).map(|t| t.as_second());
-    let monday = (1i64..=7).find(|n| (now.date() + n.days()).weekday() == Weekday::Monday).unwrap();
-    [
-        ("In 1 hour", Some(now.timestamp().as_second() + 3600)),
-        ("This evening, 18:00", at(0, 18).filter(|_| now.hour() < 17)),
-        ("Tomorrow morning, 08:00", at(1, 8)),
-        ("Tomorrow afternoon, 13:00", at(1, 13)),
-        ("Monday morning, 08:00", at(monday, 8)),
-    ].into_iter().filter_map(|(label, t)| Some((label, t?))).collect()
 }
 
 fn day(ui: &area::SendLaterDialog) -> Option<Date> {
@@ -265,11 +208,4 @@ fn refresh(ui: &area::SendLaterDialog) {
         Some(_) => "Choose a future time".into(),
         None => "Choose a valid local time".into(),
     }.into());
-}
-
-#[test]
-fn presets_follow_the_clock() {
-    let labels = |t: &str| presets(&t.parse().unwrap()).iter().map(|p| p.0).collect::<Vec<_>>();
-    assert_eq!(labels("2026-12-21T10:00:00[UTC]").len(), 5);
-    assert!(!labels("2026-12-21T17:00:00[UTC]").contains(&"This evening, 18:00"));
 }

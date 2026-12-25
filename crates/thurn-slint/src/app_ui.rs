@@ -44,21 +44,18 @@ fn wake() {
 
 impl Gui {
     pub fn tick(&self) {
-        if self.engine.available() && !self.engine.applying.get() && self.network.online() {
-            #[cfg(feature = "contacts")]
-            if !crate::contacts::busy(self) { self.refresh_contacts_if_due(); }
-            #[cfg(feature = "calendar")]
-            if !crate::calendar::busy(self) { self.refresh_calendar_if_due(); }
-        }
-        self.flush_sends(Instant::now());
-        self.handle_events(Duration::from_millis(6));
-        self.reload_stale_folders();
+        #[cfg(feature = "contacts")]
+        let contacts = !crate::contacts::busy(self);
+        #[cfg(not(feature = "contacts"))]
+        let contacts = false;
+        #[cfg(feature = "calendar")]
+        let calendar = !crate::calendar::busy(self);
+        #[cfg(not(feature = "calendar"))]
+        let calendar = cfg!(feature = "tasks");
+        self.process_pending(contacts, calendar);
         #[cfg(feature = "mail")]
         crate::mail::tick(self);
-        self.expire_undo();
-        let sends = self.outbox.pending.borrow().iter().map(|p| p.due).min()
-            .map(|due| due.min(Instant::now() + Duration::from_secs(1)));
-        if let Some(at) = self.next_deadline().into_iter().chain(sends).min() { self.wake_at(at); }
+        if let Some(at) = self.next_deadline() { self.wake_at(at); }
     }
 
     pub fn status(&self, text: &str, error: bool) { Ui::status(self, text, error); }
@@ -169,6 +166,11 @@ impl Ui for Gui {
         #[cfg(feature = "mail")]
         crate::mail::calendar_synced(self);
     }
+    fn linked_deadlines_changed(&self) {
+        self.tasks_changed();
+        #[cfg(all(feature = "tasks", not(feature = "calendar")))]
+        self.refresh_tasks();
+    }
     fn contacts_synced(&self, status: &str) {
         #[cfg(feature = "contacts")]
         crate::contacts::synced(self, status);
@@ -178,6 +180,19 @@ impl Ui for Gui {
         crate::contacts::loaded(self, address_books);
         #[cfg(feature = "mail")]
         crate::mail::contacts_loaded(self);
+    }
+    #[cfg(feature = "mail")]
+    fn mail_preferences_changed(&self, prefs: thurn_app::ui_state::MailPreferences) {
+        let changed = self.threaded.replace(prefs.threads) != prefs.threads;
+        self.state.borrow_mut().apply_mail_preferences(prefs);
+        if changed {
+            crate::mail::list::threading_changed(self);
+            self.commands_changed();
+        }
+    }
+    #[cfg(feature = "settings")]
+    fn private_sync_finished(&self, failed: bool) {
+        crate::settings::accounts::private_sync::background_finished(self, failed);
     }
     fn settings_applying(&self) {
         #[cfg(feature = "settings")]
@@ -192,4 +207,37 @@ impl Ui for Gui {
         #[cfg(feature = "settings")]
         crate::settings::import_complete(self, notes);
     }
+}
+
+#[cfg(all(test, feature = "tasks"))]
+#[test]
+fn task_refresh_runs_after_reconnect_without_a_calendar_window() -> anyhow::Result<()> {
+    let s = crate::testing::Session::new(0)?;
+    let g = &s.gui;
+    g.calendar_sync.request_for("first".into());
+    g.tick();
+    assert!(g.calendar_sync.pending(), "offline work must remain queued");
+    g.set_online(true);
+    g.tick();
+    assert!(!g.calendar_sync.pending(), "task refresh was left pending");
+    g.set_online(false);
+    Ok(())
+}
+
+#[cfg(all(test, not(feature = "mail"), any(feature = "calendar", feature = "contacts", feature = "tasks")))]
+#[test]
+fn standalone_starts_without_mail_and_reconnects_only_enabled_services() -> anyhow::Result<()> {
+    let s = crate::testing::Session::new(0)?;
+    let g = &s.gui;
+    assert!(g.engine.current.borrow().is_none());
+    g.show_main();
+    assert!(!g.frames.all().is_empty());
+    g.set_online(true);
+    assert_eq!(g.calendar_sync.pending(), g.services.calendar);
+    assert_eq!(g.contact_sync.pending(), g.services.contacts);
+    g.set_online(false);
+    g.reload_sync(None);
+    assert!(!g.engine.applying.get());
+    assert!(g.engine.current.borrow().is_none());
+    Ok(())
 }

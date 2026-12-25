@@ -331,3 +331,17 @@ pub fn import_calendar(
         Ok(items.len())
     })
 }
+
+impl Store {
+    /// A deleted sync list cannot remove a mixed calendar or concurrent additions.
+    pub fn remove_empty_local_collection(&self, url: &str, contacts: bool) -> Result<()> {
+        if contacts {
+            self.db.execute("DELETE FROM books WHERE account=?1 AND url=?2
+                AND NOT EXISTS(SELECT 1 FROM cards WHERE book=books.id)", params![LOCAL_PIM, url])?;
+        } else if self.db.execute("DELETE FROM calendars WHERE account=?1 AND url=?2 AND components='VTODO'
+                AND NOT EXISTS(SELECT 1 FROM events WHERE calendar=calendars.id)", params![LOCAL_PIM, url])? > 0 {
+            self.events_changed();
+        }
+        Ok(())
+    }
+}

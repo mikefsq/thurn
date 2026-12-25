@@ -7,9 +7,10 @@ use slint::{ComponentHandle, SharedString};
 use std::{cell::RefCell, collections::HashMap};
 use thurn_app::{
     events::{layout::wall_minutes, text::hm},
-    tasks::availability::{Period, boundary},
+    events::tasks as planning,
+    tasks::availability::Period,
 };
-use thurn_pim::calendar::{self as cal, TaskEdit, TaskItem, WorkBlock};
+use thurn_pim::calendar::{self as cal, TaskItem, WorkBlock};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -26,20 +27,7 @@ fn index(id: i32) -> usize {
 pub(super) fn load(g: &Gui) {
     let state = &g.calendar.work;
     let cals = g.calendar.cals.borrow();
-    let lists: Vec<_> = cals
-        .iter()
-        .filter(|c| c.has_tasks() && c.tasks_visible(&g.store).unwrap_or(false))
-        .cloned()
-        .collect();
-    let items: Vec<_> = cal::tasks(&lists, &g.calendar.task_objects.borrow())
-        .into_iter()
-        .filter(|t| !t.done && !t.cancelled)
-        .filter_map(|task| {
-            let c = lists.iter().find(|c| c.id == task.calendar)?;
-            let workflow = cal::Workflow::read(&g.store, c, &task).ok()?;
-            Some(TaskItem { task, workflow })
-        })
-        .collect();
+    let items = planning::work_items(&g.store, &cals, &g.calendar.task_objects.borrow());
     state
         .ids
         .replace(items.iter().enumerate().map(|(i, r)| (r.id(), i)).collect());
@@ -94,23 +82,9 @@ pub(super) fn busy(g: &Gui, events: impl Iterator<Item = Period>) {
     g.calendar.work.busy.replace(events.collect());
 }
 
-fn overlaps((a, b): Period, (c, d): Period) -> bool {
-    a < d && c < b && c < d
-}
-
 fn conflict(g: &Gui, i: usize, span: Period) -> bool {
     let state = &g.calendar.work;
-    state
-        .busy
-        .borrow()
-        .iter()
-        .any(|&other| overlaps(span, other))
-        || state.items.borrow().iter().enumerate().any(|(j, r)| {
-            i != j
-                && r.work_block()
-                    .and_then(WorkBlock::bounds)
-                    .is_some_and(|p| overlaps(span, p))
-        })
+    planning::conflict(&state.items.borrow(), &state.busy.borrow(), i, span)
 }
 
 pub(super) fn blocks(g: &Gui, day: Date) -> Vec<(i64, i64, ui::Timed)> {
@@ -186,37 +160,8 @@ fn placement(g: &Gui, id: i32, day: i32, minute: i64) -> Option<(WorkBlock, bool
     if !writable(g, row) {
         return None;
     }
-    let minutes = row
-        .work_block()
-        .map(|b| b.minutes)
-        .or(row.workflow.estimate_minutes)
-        .unwrap_or(30);
-    if minute < 0 || minute + i64::from(minutes) > 1440 {
-        return None;
-    }
-    let start = feed::at(g, date, minute)?;
-    let block = WorkBlock {
-        start: start.instant.as_second(),
-        minutes,
-    };
+    let block = planning::placement(row, g.calendar.tz.get(), date, minute, Timestamp::now())?;
     let span = block.bounds()?;
-    if span.0 < Timestamp::now()
-        || feed::at(g, date, minute + i64::from(minutes))?.instant != span.1
-        || row
-            .task
-            .start
-            .as_ref()
-            .and_then(|d| boundary(d, false))
-            .is_some_and(|at| span.0 < at)
-        || row
-            .task
-            .deadline
-            .as_ref()
-            .and_then(|d| boundary(d, true))
-            .is_some_and(|at| span.1 > at)
-    {
-        return None;
-    }
     Some((block, conflict(g, index(id), span)))
 }
 
@@ -281,46 +226,11 @@ fn save(g: &Gui, id: i32, day: i32, at: i64) {
     let Some(c) = feed::calendar(g, row.task.calendar) else {
         return;
     };
-    let mut flow = row.workflow.clone();
-    let mut edit = TaskEdit::default();
-    flow.work_block = Some(block);
-    if c.task_capabilities().is_some_and(|caps| caps.planned) {
-        flow.planned = None;
-        if row.planned() != block.day() {
-            edit.planned = Some(block.day());
-        }
-    } else {
-        flow.planned = block.day().map(|d| d.to_string());
-    }
-    let remote = !c.is_local() && edit.planned.is_some();
-    let (paths, cfg) = (g.paths.clone(), g.cfg());
-    jobs::run_then(
-        g,
-        "Planning work",
-        move |g| {
-            if remote {
-                g.calendar_sync.request_for(c.account);
-            }
-            #[cfg(feature = "mail")]
-            crate::mail::shell::refresh_side(g, "tasks");
-        },
-        move || {
-            cal::save_tasks(
-                &paths,
-                &cfg,
-                &[cal::TaskAction::Edit(Box::new(row), edit, flow)],
-            )
-            .map(|_| {
-                if conflict {
-                    "Work time overlaps another commitment."
-                } else {
-                    "Work time planned on this device."
-                }
-                .to_owned()
-            })
-            .map_err(|e| format!("{e:#}"))
-        },
-    );
+    let job = planning::Write::reserve(&c, row, block, conflict).prepare(g);
+    jobs::run_then(g, "Planning work", move |_g| {
+        #[cfg(feature = "mail")]
+        crate::mail::shell::refresh_side(_g, "tasks");
+    }, job);
 }
 
 pub(super) fn bind(g: &Gui, w: &ui::CalendarWindow) {

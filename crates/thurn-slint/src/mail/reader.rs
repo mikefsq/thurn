@@ -3,7 +3,6 @@ use crate::{Gui, mail::{list, message_window}, ui::mail::{MainWindow, MessageWin
 use slint::{ComponentHandle, Global};
 use std::{cell::OnceCell, rc::Rc, time::{Duration, Instant}};
 use thurn_app::{config::view_choice, ui_state};
-use thurn_store::store::{Row, SEEN};
 
 mod files;
 mod find;
@@ -170,13 +169,10 @@ pub fn tick(gui: &Gui) -> Option<Instant> {
         p.shown_at.set(None);
         if !p.ready() || !p.window && !visible(gui) { continue; }
         let Some(old) = p.row() else { continue };
-        if let Ok(Some(row)) = gui.store.row(old.id) && same(&row, &old) && row.flags & SEEN == 0 { gui.set_flags(vec![row], SEEN, true); }
+        gui.mark_shown_read(&old);
     }
     next
 }
-
-/// The stored message is still the one a window shows.
-pub fn same(a: &Row, b: &Row) -> bool { a.folder_id == b.folder_id && a.message_id == b.message_id }
 
 /// Text size of message bodies changed.
 pub fn set_zoom(gui: &Gui, zoom: f64) { for p in panes(gui) { p.set_zoom(zoom); } }

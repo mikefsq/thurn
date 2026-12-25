@@ -255,7 +255,7 @@ impl View {
 
     /// Logical size, no wider than the text.
     fn picture_size(&self, doc: &Doc, picture: usize) -> (f32, f32) {
-        let image = &doc.pictures[picture].image;
+        let image = &doc.pictures[picture].image.0;
         let (w, h) = (image.width as f32, image.height as f32);
         let k = ((self.inner_width() / self.look.scale - INDENT) / w).min(1.);
         (w * k, h * k)
@@ -432,7 +432,7 @@ impl View {
                 Ink::Picture(i) => {
                     let (w, h) = self.picture_size(doc, i);
                     let k = f64::from(self.look.scale);
-                    let image = &doc.pictures[i].image;
+                    let image = &doc.pictures[i].image.0;
                     let size = Affine::scale_non_uniform(f64::from(w) * k / f64::from(image.width), f64::from(h) * k / f64::from(image.height));
                     for g in glyphs.positioned_glyphs() {
                         let y = f64::from(glyphs.baseline()) - f64::from(h) * k / 2.;

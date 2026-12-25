@@ -3,6 +3,10 @@
 
 pub use crate::oauth::credentials;
 
+pub mod setup;
+mod input;
+pub use input::{AccountInput, AccountKind, InputError};
+pub mod remote_backup;
 mod archive;
 pub use archive::*;
 mod spec;
@@ -11,8 +15,12 @@ mod edit;
 pub use edit::*;
 pub use crate::config::edit::{add_rule_examples, set_rules};
 pub use crate::store::local::{add_local, create_local};
+mod registration;
+pub use registration::ClientRegistration;
 mod google;
 pub use google::*;
+mod connection;
+pub use connection::ConnectionTest;
 mod doctor;
 pub use doctor::*;
 mod keyring;
@@ -21,7 +29,7 @@ mod backup;
 pub use backup::*;
 
 use crate::Paths;
-use crate::oauth::store_key::{self, Key, Entry, Inventory};
+use crate::oauth::store_key::{self, Inventory};
 use crate::platform::filesystem::{stage, replace_private as write_private};
 use crate::config::{Account, Config, Security};
 use anyhow::{Context, Result, bail};

@@ -1,10 +1,11 @@
 //! Invitations, answers and cancellations. Only a click sends mail, from the invited address.
+use thurn_app::events::invitations::{self, Job, Offer};
 use super::{links::{escape, markdown}, pane::{Pane, model, on}};
 use crate::{Gui, ui::mail::{Choice, Invitation}};
 use slint::SharedString;
-use std::{cell::{Cell, RefCell}, rc::Rc, sync::Arc};
-use thurn_app::{config::Config, events::text::invitation_time, jobs, runtime};
-use thurn_mail::{compose::Addr, send::block_on};
+use std::{cell::{Cell, RefCell}, rc::Rc};
+use thurn_app::{events::text::invitation_time};
+use thurn_mail::compose::Addr;
 use thurn_pim::{calendar::{Calendar, Object}, invite::{self, InvitationPreview, Invite}};
 
 thread_local! {
@@ -178,11 +179,11 @@ impl Pane {
                             let (id, yes, no) = (c.id, inv.clone(), inv);
                             primary = act(move |_, g| {
                                 let inv = yes.clone();
-                                g.invite_job("Moving the event", move |cfg, paths| block_on(invite::accept_counter(&cfg, &paths, &inv, id)));
+                                g.invite_job(Job::proposal(inv, id, None));
                             });
                             secondary = act(move |p, g| {
                                 let (inv, text) = (no.clone(), p.ui.get_comment());
-                                g.invite_job("Declining the proposal", move |cfg, paths| block_on(invite::decline_counter(&cfg, &paths, &inv, id, &text)));
+                                g.invite_job(Job::proposal(inv, id, Some(text.to_string())));
                             });
                         }
                     },
@@ -211,8 +212,7 @@ impl Pane {
                             bar.note = format!("In {}. Nothing is sent.", c.name).into();
                             primary = act(move |_, g| {
                                 let (inv, o, id) = (inv.clone(), o.clone(), c.id);
-                                g.invite_job(if cancel { "Removing the event" } else { "Updating the event" },
-                                    move |cfg, paths| block_on(invite::apply_change(&cfg, &paths, &inv, id, Some(&o))));
+                                g.invite_job(Job::apply(inv, id, o));
                             });
                         }
                     },
@@ -251,14 +251,7 @@ impl Pane {
             Ok(list) => list,
             Err(e) => return self.lookup_failed(bar, &e, act(move |p, g| p.show_request(g, request.clone()))),
         };
-        let mine = request.me.as_ref().and_then(|(a, m)| cfg.account(a).ok()?.identity(&m.email)?.calendar.clone());
-        let pick = targets.iter().position(|(c, _)| Some(c.id) == request.preferred.get())
-            .or_else(|| targets.iter().position(|(c, o)| o.is_some() && c.account == request.account))
-            .or_else(|| targets.iter().position(|(_, o)| o.is_some()))
-            .or_else(|| mine.and_then(|want| targets.iter().position(|(c, _)| format!("{}/{}", c.account, c.name) == want)
-                .or_else(|| targets.iter().position(|(c, _)| c.name == want))))
-            .or_else(|| targets.iter().position(|(c, _)| c.id == LAST.get()))
-            .unwrap_or(0);
+        let pick = invitations::select(&cfg, &targets, &request.account, request.me.as_ref(), request.preferred.get(), LAST.get());
         bar.calendars = model(targets.iter().map(|(c, _)| SharedString::from(format!("{} ({})", c.name, g.account_label(&c.account)))));
         bar.calendar = pick as i32;
         self.invite.targets.replace(targets);
@@ -301,16 +294,13 @@ impl Pane {
             bar.enabled = false;
             p.ui.set_invite(bar);
             LAST.set(target.id);
-            let (mail, from) = request.me.clone().unwrap_or_else(|| (request.account.clone(), Addr { name: None, email: String::new() }));
-            let (inv, target) = (request.inv.clone(), target.clone());
-            g.invite_job("Saving to the calendar", move |cfg, paths| block_on(invite::save_from_preview(&cfg, &paths, &inv, &mail, &from, &target, id)));
+            g.invite_job(Job::save(request.inv.clone(), &request.account, request.me.clone(), target.clone(), id));
         });
-        match &saved {
-            None => (bar.primary, bar.primary_tip, primary) = ("Add to Calendar".into(), SAVE.into(), save),
-            Some(o) if invite::can_update(&cfg, inv, &cal, o) => (bar.secondary, bar.secondary_tip, secondary) = ("Update Event".into(), SAVE.into(), save),
-            Some(o) => if let Some(reason) = invite::update_refused(&cfg, inv, &cal, o) {
-                lines.push(format!("This message has a newer version of the event, which is not applied. {reason}."));
-            },
+        match invitations::offer(&cfg, inv, &cal, saved.as_ref()) {
+            Offer::Add => (bar.primary, bar.primary_tip, primary) = ("Add to Calendar".into(), SAVE.into(), save),
+            Offer::Update => (bar.secondary, bar.secondary_tip, secondary) = ("Update Event".into(), SAVE.into(), save),
+            Offer::Keep(Some(reason)) => lines.push(format!("This message has a newer version of the event, which is not applied. {reason}.")),
+            Offer::Keep(None) => {}
         }
         if people.len() > 1 {
             lines.push(format!("Invited: {}", people.iter().map(|x| format!("{} ({})", x.name.as_deref().unwrap_or(&x.email), x.status())).collect::<Vec<_>>().join(", ")));
@@ -325,20 +315,10 @@ impl Pane {
 
 impl Gui {
     /// Calendar work off the main thread. Shown invitations follow the result.
-    fn invite_job(self: &Rc<Self>, what: &str, job: impl FnOnce(Arc<Config>, thurn_base::Paths) -> anyhow::Result<String> + Send + 'static) {
-        self.status(&format!("{what}…"), false);
-        let (cfg, paths, weak) = (self.cfg(), self.paths.clone(), self.weak());
-        runtime::spawn(async move {
-            let result = jobs::work("invitation", move || job(cfg, paths)).await;
+    fn invite_job(self: &Rc<Self>, job: Job) {
+        let weak = self.weak();
+        self.run_invitation(job, move || {
             let Some(g) = weak.upgrade() else { return };
-            match result {
-                Ok(Ok(text)) => {
-                    g.status(&text, false);
-                    g.record_activity(&format!("calendar: {text}"), false);
-                }
-                Ok(Err(e)) => g.status(&format!("{e:#}"), true),
-                Err(e) => g.status(&e, true),
-            }
             super::calendar_synced(&g);
             if super::main(&g).is_some_and(|p| p.invite_stale()) { super::refresh_message(&g); }
             g.calendar_reload();

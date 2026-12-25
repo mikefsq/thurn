@@ -3,7 +3,7 @@
 use super::*;
 use crate::ui::tasks::{TagChangeWindow, TagList, TaskChoiceWindow, TaskPlanner};
 use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 pub use thurn_app::tasks::organize::*;
 
 crate::screen!(crate::ui::tasks => TagChangeWindow, TaskChoiceWindow);
@@ -58,9 +58,7 @@ impl TaskWindow {
     pub(super) fn folder(self: &Rc<Self>, id: Option<String>) {
         let initial = id.as_ref().and_then(|k| self.prefs.borrow().organize.folders.get(k).cloned()).unwrap_or_default();
         self.ask("Project Folder", "Name on this device", &initial, "Save", move |w, s| {
-            let taken = w.prefs.borrow().organize.folders.iter()
-                .any(|(k, v)| Some(k) != id.as_ref() && v.to_lowercase() == s.to_lowercase());
-            if taken { return w.say("Choose a unique folder name."); }
+            if !w.prefs.borrow().organize.folder_name_available(id.as_deref(), s) { return w.say("Choose a unique folder name."); }
             let key = id.clone().unwrap_or_else(thurn_base::ids::new_uid);
             w.reorganize(|c| { c.folders.insert(key, s.into()); });
         });
@@ -70,8 +68,7 @@ impl TaskWindow {
         let initial = id.as_ref().and_then(|k| self.prefs.borrow().organize.tags.get(k).map(|t| t.name.clone())).unwrap_or_default();
         let title = if id.is_some() { "Rename Tag" } else { "New Tag" };
         self.ask(title, "Tag name", &initial, "Continue", move |w, s| {
-            let taken = w.prefs.borrow().organize.find(s).is_some_and(|k| Some(k) != id);
-            if s.contains(',') || taken { return w.say("Choose a unique tag name without commas."); }
+            if !w.prefs.borrow().organize.tag_name_available(id.as_deref(), s) { return w.say("Choose a unique tag name without commas."); }
             match &id {
                 Some(id) => w.change_tag(id, Some(s.to_owned())),
                 None => w.reorganize(|c| { c.insert(s, &parent); }),
@@ -83,8 +80,7 @@ impl TaskWindow {
         if !self.ready() { return; }
         let Some(tag) = self.prefs.borrow().organize.tags.get(key).cloned() else { return };
         let m = self.model();
-        let mut scopes = BTreeMap::new();
-        for r in m.items.iter().filter(|r| has(r, &tag.name)) { *scopes.entry(m.index(r.task.calendar)).or_insert(0usize) += 1; }
+        let scopes = m.tag_scopes(&tag.name);
         if scopes.is_empty() && new.is_some() {
             self.finish_tag(key, &tag.name, new.as_deref());
             self.navigation();
@@ -94,15 +90,13 @@ impl TaskWindow {
         let Ok(d) = TagChangeWindow::new() else { return };
         let mut ids = vec![];
         let lists = Rc::new(VecModel::default());
-        for (i, count) in scopes {
+        for TagScope {list: i, count, writable, selected} in scopes {
             let c = &m.lists[i];
-            let writable = c.task_capabilities().is_some_and(|a| a.categories)
-                && m.items.iter().filter(|r| r.task.calendar == c.id && has(r, &tag.name)).all(|r| r.task.check_edit(c).is_ok());
             ids.push(c.id);
             lists.push(TagList {
                 text: format!("{} · {count} tasks{}", m.labels[i], if writable { "" } else { " · read only" }).into(),
                 writable,
-                on: writable && !m.items.iter().any(|r| r.task.calendar != c.id && has(r, &tag.name)),
+                on: selected,
             });
         }
         let children = self.prefs.borrow().organize.tags.values().filter(|t| t.parent == key).count();
@@ -147,7 +141,7 @@ impl TaskWindow {
         self.save_batch(actions, false, None, move |w| {
             if partial { return; }
             let undo = w.prefs.borrow().organize.tag_undo(&key, new.clone());
-            if let Some(entry) = w.undo.borrow_mut().last_mut() { entry.tag = undo; }
+            w.undo.set_tag(undo);
             w.finish_tag(&key, &old, new.as_deref());
         });
     }
@@ -194,10 +188,7 @@ impl TaskWindow {
                 command("Remove Folder · Keep Projects", move |w| {
                     if !w.ready() { return; }
                     w.prefs.borrow_mut().view = "Projects".into();
-                    w.reorganize(|c| {
-                        c.folders.remove(&b);
-                        c.filing.retain(|_, v| *v != b);
-                    });
+                    w.reorganize(|c| c.remove_folder(&b));
                 }),
             ];
         }
@@ -255,9 +246,7 @@ impl TaskWindow {
             "Inspect Project" => self.show_details(),
             "Rename Project" => self.inline(),
             "Pause Project" | "Resume Project" => {
-                let mut flow = r.workflow.clone();
-                flow.paused = !flow.paused;
-                self.submit(vec![TaskAction::Edit(Box::new(r.clone()), TaskEdit::default(), flow)], false);
+                self.submit(vec![inline::toggle_pause(r)], false);
             }
             "Complete Project" | "Reopen Project" => self.complete(&[i], !r.finished(), false),
             _ => self.delete(action == "Delete Subtree…"),
@@ -265,34 +254,12 @@ impl TaskWindow {
     }
 
     fn move_definition(self: &Rc<Self>, id: &str, project: bool) {
-        let cat = self.prefs.borrow().organize.clone();
-        let mut entries = vec![(String::new(), "Top level".to_owned())];
-        if project {
-            entries.extend(cat.folders);
-        } else {
-            for k in cat.ordered() {
-                // A tag cannot move inside itself.
-                let inside = std::iter::successors(Some(k.as_str()), |p| cat.tags.get(*p).map(|t| t.parent.as_str()))
-                    .take(cat.tags.len() + 1).any(|p| p == id);
-                if !inside {
-                    let path = cat.path(&k);
-                    entries.push((k, path));
-                }
-            }
-        }
+        let entries = self.prefs.borrow().organize.destinations(id, project);
         let names = entries.iter().map(|(_, name)| name.clone()).collect();
         let key = id.to_owned();
         self.choose_place("Move on This Device", "", names, "Change local organization", move |w, i| {
             let Some((k, _)) = entries.get(i) else { return };
-            w.reorganize(|c| {
-                if !project {
-                    if let Some(tag) = c.tags.get_mut(&key) { tag.parent = k.clone(); }
-                } else if k.is_empty() {
-                    c.filing.remove(&key);
-                } else {
-                    c.filing.insert(key.clone(), k.clone());
-                }
-            });
+            w.reorganize(|c| c.place(&key, project, k));
         });
     }
 
@@ -361,21 +328,9 @@ impl TaskWindow {
             self.reorganize(|c| if let Some(t) = c.tags.get_mut(&key) { t.order = ids });
             return true;
         };
-        let visible: HashSet<_> = ids.iter().cloned().collect();
-        if visible.len() != ids.len() {
+        if !self.prefs.borrow_mut().saved[index].reorder(key, ids) {
             self.say("Resolve duplicate task IDs before ordering this view.");
             return false;
-        }
-        {
-            let mut p = self.prefs.borrow_mut();
-            let order = p.saved[index].orders.entry(key).or_default();
-            let mut unique = HashSet::new();
-            order.retain(|id| unique.insert(id.clone()));
-            let mut new = ids.into_iter();
-            for old in order.iter_mut().filter(|old| visible.contains(*old)) {
-                if let Some(id) = new.next() { *old = id; }
-            }
-            order.extend(new);
         }
         self.draw();
         self.persist();

@@ -229,3 +229,27 @@ fn notification_text_cannot_form_markup() {
     assert_eq!(s, "\u{2039}a href=\"https://x\"\u{203a}Q\u{ff06}A\u{2039}/a\u{203a}fdp.exe  next");
     assert!(!s.contains(['<', '>', '&', '\u{202e}', '\r', '\n', '\u{200b}']));
 }
+
+impl App {
+    pub fn mark_folder_read(&self, folder: Folder, refresh: impl FnOnce() + 'static) {
+        let (weak, paths, cfg) = (self.weak.clone(), self.paths.clone(), self.cfg());
+        self.set_status("Marking folder read…", false);
+        runtime::spawn(async move {
+            let name = folder.name.clone();
+            let result = jobs::work("mail", move || {
+                crate::actions::mark_folder_read(&Store::open(&paths)?, &paths, &cfg, &folder.account, &folder.name)
+            }).await;
+            let Some(app) = weak.upgrade() else { return };
+            match result {
+                Ok(Ok(n)) => {
+                    app.set_status(&format!("{name}: {n} marked read"), false);
+                    app.engine.sync_now();
+                }
+                Ok(Err(e)) => app.set_status(&format!("{e:#}"), true),
+                Err(_) => app.set_status("Could not mark the folder read", true),
+            }
+            app.reload_folders();
+            refresh();
+        });
+    }
+}

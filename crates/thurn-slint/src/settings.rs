@@ -144,6 +144,7 @@ pub fn say(gui: &Gui, text: &str, error: bool) {
     if let Some(w) = window(gui) {
         w.set_status(text.into());
         w.set_status_error(error);
+        crate::system::repaint(w.window());
     }
 }
 

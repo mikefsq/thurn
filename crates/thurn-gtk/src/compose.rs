@@ -1,7 +1,7 @@
 //! Compose mail from any configured identity. Supports address completion, message
 //! security, attached or dropped files, drafts, and delayed sending with undo.
 
-use thurn_app::outgoing::{fmt_when, next_send_time, start_rich};
+use thurn_app::outgoing::{delivery::{self, Next}, fmt_when, next_send_time, start_rich};
 mod quote;
 mod recovery;
 mod storage;
@@ -59,7 +59,7 @@ pub struct Compose {
     toggle: gtk::Button,
     audience: gtk::Label,
     pristine: RefCell<String>,
-    recovery: recovery::Autosave,
+    recovery: Rc<recovery::Autosave>,
     state: Cell<SendState>,
     /// Address suggestions for To, Cc and Bcc.
     completion: Rc<crate::complete::AddressCompletion>,
@@ -616,8 +616,7 @@ impl Compose {
         d.body = body;
         d.html = self.editor.is_rich().then(|| self.editor.to_html());
         d.inline = if self.editor.is_rich() { self.editor.inline_parts() } else { vec![] };
-        let recipients = d.recipients();
-        thurn_mail::crypto::resolve(&mut d.security, &recipients);
+        d.resolve_security();
         d
     }
 
@@ -625,13 +624,7 @@ impl Compose {
         self.updating_security.set(true);
         let d = self.draft.borrow();
         let s = &d.security;
-        self.security.set_selected(match (s.sign, s.encrypt, s.auto) {
-            (_, _, true) => 3,
-            (true, true, _) => 2,
-            (true, false, _) => 1,
-            (false, true, _) => 4,
-            _ => 0,
-        });
+        self.security.set_selected(delivery::security_index(&d) as u32);
         self.protocol.set_selected(if s.protocol == Protocol::Smime { 1 } else { 0 });
         drop(d);
         self.updating_security.set(false);
@@ -723,11 +716,7 @@ impl Compose {
         let addr = self.sender();
         let draft = self.draft.borrow();
         let cfg = gui.cfg();
-        let id = cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
-        let configured = id.is_some_and(|i| i.sign || i.encrypt != thurn_mail::crypto::EncryptPolicy::Never
-            || i.pgp_key.is_some() || i.smime_key.is_some());
-        let policy = &draft.security;
-        self.security_row.set_visible(configured || policy.sign || policy.encrypt || policy.auto
+        self.security_row.set_visible(draft.security_configured(&cfg, &addr.email)
             || self.personal_keys.borrow().contains(&addr.email.to_ascii_lowercase()));
     }
 
@@ -746,18 +735,9 @@ impl Compose {
         let addr = self.sender();
         let mut draft = self.draft.borrow_mut();
         let cfg = gui.cfg();
-        let id = cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
-        draft.message_security = true;
-        let sec = &mut draft.security;
-        sec.protocol = if self.protocol.selected() == 1 { Protocol::Smime } else { Protocol::Pgp };
-        sec.key = id.and_then(|i| i.key_for(sec.protocol));
-        (sec.sign, sec.encrypt, sec.auto) = match self.security.selected() {
-            1 => (true, false, false),
-            2 => (true, true, false),
-            3 => (sec.sign, false, true),
-            4 => (false, true, false),
-            _ => (false, false, false),
-        };
+        let Some(&mode) = delivery::SECURITY_MODES.get(self.security.selected() as usize) else { return };
+        let protocol = if self.protocol.selected() == 1 { Protocol::Smime } else { Protocol::Pgp };
+        draft.choose_security(&cfg, &addr.email, protocol, mode);
         drop(draft);
         self.update_security_visibility();
     }
@@ -867,7 +847,7 @@ impl Compose {
         glib::spawn_future_local(async move {
             let work = files.clone();
             let result = gio::spawn_blocking(move ||
-                thurn_mail::send::block_on(thurn_mail::sharing::Pending::prepare(&paths, &settings, &work))
+                thurn_app::outgoing::attachments::prepare_deferred(&paths, &settings, &work)
             ).await;
             c.edit_again();
             match result.unwrap_or_else(|_|Err(anyhow::anyhow!("File preparation stopped"))) {
@@ -1026,21 +1006,17 @@ impl Compose {
     }
 
     fn send(self: &Rc<Self>) {
-        if self.state.get() != SendState::Editing { return; }
-        let mut d = self.collect();
-        d.send_at = None;
-        if let Err(e) = d.check() {
-            return self.say(&format!("Cannot send: {e:#}"), true);
-        }
-        self.review_delivery(d, Self::check_attachment);
+        self.review_delivery(None);
     }
 
-    fn review_delivery(self: &Rc<Self>, d: Draft, proceed: fn(&Rc<Self>, Draft)) {
+    fn review_delivery(self: &Rc<Self>, at: Option<i64>) {
+        if self.state.get() != SendState::Editing { return; }
         let Some(g) = self.gui.upgrade() else { return };
-        match thurn_mail::send::unconfirmed_id(&g.paths, &d) {
-            Ok(Some(id)) => self.review_retry(d, &id, proceed),
-            Ok(None) => proceed(self, d),
-            Err(e) => self.say(&format!("Cannot check the previous delivery attempt. {e}"), true),
+        let mut d = self.collect();
+        match delivery::prepare(&g.paths, &mut d, at) {
+            Ok(Some(id)) => self.review_retry(d, &id, Self::after_retry),
+            Ok(None) => self.after_retry(d),
+            Err(e) => self.say(&e, true),
         }
     }
 
@@ -1048,9 +1024,7 @@ impl Compose {
         let Some(g) = self.gui.upgrade() else { return };
         let (found, detail) = g.unconfirmed_send(&d.account, id);
         self.state.set(SendState::Confirming);
-        let mut choices = vec!["Keep Editing", "Send Another Copy"];
-        if d.send_at.is_some() { choices[1] = "Schedule Another Copy"; }
-        if found.is_some() { choices.push("View Sent Copy"); }
+        let choices = delivery::retry_choices(d.send_at.is_some(), found.is_some());
         let ask = gtk::AlertDialog::builder().message("The previous send was unconfirmed").detail(detail)
             .buttons(choices).cancel_button(0).default_button(0).modal(true).build();
         let weak = self.weak();
@@ -1065,8 +1039,12 @@ impl Compose {
         });
     }
 
-    fn check_attachment(self: &Rc<Self>, d: Draft) {
-        let Some(word) = d.forgotten_attachment() else { return self.unlock_then_queue(d) };
+    fn after_retry(self: &Rc<Self>, d: Draft) {
+        let word = match delivery::after_retry(&d) {
+            Next::Schedule => return self.submit(d, thurn_mail::send::ComposeAction::Schedule),
+            Next::SignAndQueue => return self.unlock_then_queue(d),
+            Next::ConfirmMissing(word) => word,
+        };
         self.state.set(SendState::Confirming);
         let ask = gtk::AlertDialog::builder()
             .message("Send without an attachment?")
@@ -1085,29 +1063,15 @@ impl Compose {
     // pending clipboard or file picker callback must not change what is sent.
     fn unlock_then_queue(self: &Rc<Self>, d: Draft) {
         self.window.set_sensitive(false);
+        let unlock = delivery::unlock(&d);
         #[cfg(test)]
-        let fake = UNLOCK.take();
-        let unlock = thurn_mail::crypto::needs_unlock(&d.security, &d.from.email);
-        #[cfg(test)]
-        let unlock = unlock || fake.is_some();
-        if !unlock {
-            return self.enqueue(d);
-        }
+        let unlock = UNLOCK.take().map(delivery::test_unlock).or_else(|| unlock.map(|f| Box::pin(f) as _));
+        let Some(unlock) = unlock else { return self.enqueue(d); };
         self.state.set(SendState::Unlocking);
         self.say("Signing: GnuPG is asking for your passphrase…", false);
         let c = self.clone();
         glib::spawn_future_local(async move {
-            let (sec, from) = (d.security.clone(), d.from.email.clone());
-            let result = crate::jobs::work("unlock", move || {
-                #[cfg(test)]
-                if let Some(rx) = fake { return rx.recv().ok(); }
-                Some(thurn_mail::crypto::unlock(&sec, &from).map_err(|e| format!("{e:#}")))
-            }).await.ok().flatten();
-            let error = match result {
-                Some(Ok(())) => return c.enqueue(d),
-                Some(Err(e)) => e,
-                None => "Signing stopped before it finished.".to_owned(),
-            };
+            let Err(error) = unlock.await else { return c.enqueue(d); };
             c.edit_again();
             c.say(&error, true);
         });
@@ -1155,7 +1119,7 @@ impl Compose {
     /// Send Later…: a few usual times, or a day and time of your own.
     fn send_later_dialog(self: &Rc<Self>) {
         if self.state.get() != SendState::Editing { return; }
-        use jiff::{Timestamp, ToSpan, civil::Weekday};
+        use jiff::Timestamp;
         use thurn_pim::calendar::Tz;
         let dlg = gtk::Window::builder().title("Send Later").transient_for(&self.window).modal(true).destroy_with_parent(true).build();
         crate::dialogs::dismiss_on_escape(&dlg);
@@ -1164,19 +1128,7 @@ impl Compose {
             .label("Thurn or its sync process must be running to send on time. Otherwise delivery starts at the next sync.").build();
         b.append(&note);
         let now = jiff::Zoned::now();
-        let at = |days: i64, hour| {
-            Tz::LOCAL.strict((now.date() + days.days()).at(hour, 0, 0, 0)).map(|t| t.as_second())
-        };
-        let monday = (1i64..=7).find(|n| (now.date() + n.days()).weekday() == Weekday::Monday).unwrap();
-        let mut presets: Vec<(String, Option<i64>)> = vec![("In 1 hour".into(), Some(now.timestamp().as_second() + 3600))];
-        if now.hour() < 17 {
-            presets.push(("This evening, 18:00".into(), at(0, 18)));
-        }
-        presets.push(("Tomorrow morning, 08:00".into(), at(1, 8)));
-        presets.push(("Tomorrow afternoon, 13:00".into(), at(1, 13)));
-        presets.push(("Monday morning, 08:00".into(), at(monday, 8)));
-        for (label, t) in presets {
-            let Some(t) = t else { continue };
+        for (label, t) in delivery::presets(&now) {
             let btn = gtk::Button::with_label(&format!("{label}   ({})", fmt_when(t)));
             btn.set_halign(gtk::Align::Fill);
             if let Some(l) = btn.child().and_downcast::<gtk::Label>() {
@@ -1289,58 +1241,18 @@ impl Compose {
 
     /// Keep the message in Drafts, to be sent at `at`.
     fn schedule(self: &Rc<Self>, at: i64) {
-        if self.state.get() != SendState::Editing { return; }
-        let mut d = self.collect();
-        if let Err(e) = d.check() {
-            self.say(&format!("Cannot send it later: {e:#}"), true);
-            return;
-        }
-        d.send_at = Some(at);
-        self.review_delivery(d, |c, d| c.submit(d, thurn_mail::send::ComposeAction::Schedule));
+        self.review_delivery(Some(at));
     }
 
     /// Create Templates if necessary and keep the draft open after saving a template.
     fn save_template(self: &Rc<Self>) {
         if self.state.get() != SendState::Editing { return; }
         let Some(g) = self.gui.upgrade() else { return };
-        let d = self.collect();
-        match thurn_mail::send::save_template(&g.store, &d) {
-            Ok(Some(_)) => {
-                g.engine.sync_now();
-                self.say("Template saved.", false);
-            }
-            Ok(None) => {
-                // Create a missing Templates folder alongside Drafts before saving.
-                let parent = g
-                    .store
-                    .special_folder(&d.account, "drafts")
-                    .ok()
-                    .flatten()
-                    .and_then(|(_, n)| n.rsplit_once(['/', '.']).map(|(p, _)| p.to_string()));
-                g.engine.send(&d.account, thurn_mail::sync::Cmd::Folder(thurn_mail::actions::FolderOp::Create { parent, name: "Templates".into() }));
-                self.say("Making a Templates folder…", false);
-                let (w, tries) = (Rc::downgrade(self), Rc::new(Cell::new(0)));
-                glib::timeout_add_local(std::time::Duration::from_millis(700), move || {
-                    let (Some(c), Some(g)) = (w.upgrade(), w.upgrade().and_then(|c| c.gui.upgrade())) else { return glib::ControlFlow::Break };
-                    tries.set(tries.get() + 1);
-                    if let Ok(Some(_)) = g.store.special_folder(&d.account, "templates") {
-                        match thurn_mail::send::save_template(&g.store, &d) {
-                            Ok(Some(_)) => c.say("Saved as a template in the new Templates folder.", false),
-                            Ok(None) => c.say("No Templates folder to save in.", true),
-                            Err(e) => c.say(&format!("Not saved: {e:#}"), true),
-                        }
-                        g.engine.sync_now();
-                        return glib::ControlFlow::Break;
-                    }
-                    if tries.get() > 40 {
-                        c.say("Create a Templates folder under Folder → New Folder, then save again.", true);
-                        return glib::ControlFlow::Break;
-                    }
-                    glib::ControlFlow::Continue
-                });
-            }
-            Err(e) => self.say(&format!("Not saved: {e:#}"), true),
-        }
+        let weak = Rc::downgrade(self);
+        let open = weak.clone();
+        g.save_template(self.collect(), move || open.upgrade().is_some(), move |text, error| {
+            if let Some(c) = weak.upgrade() { c.say(text, error); }
+        });
     }
 
     fn postpone(self: &Rc<Self>) {
@@ -1354,15 +1266,14 @@ impl Compose {
         let Some(g) = self.gui.upgrade() else { return };
         let sending = matches!(action, thurn_mail::send::ComposeAction::Send);
         if self.state.get() != (if sending { SendState::Queued } else { SendState::Editing }) { return; }
-        if sending && !g.network.online() {
-            self.edit_again();
-            self.say("Offline · Save this draft or use Send Later", false);
-            return;
-        }
+        let status = match delivery::submitting(&draft, sending, g.network.online()) {
+            Ok(text) => text,
+            Err(error) => { self.edit_again(); return self.say(error, false); }
+        };
         self.state.set(SendState::Submitting);
         self.window.set_sensitive(false);
         let destination = self.draft_account();
-        self.say(if !sending { "Saving to Drafts…" } else if !draft.shared.is_empty() { "Uploading shared files…" } else { "Sending…" }, false);
+        self.say(status, false);
         #[cfg(test)]
         let result = if let Some(rx) = SUBMIT.take() {
             SUBMITTED.with_borrow_mut(|sent| sent.extend(draft.recipients()));

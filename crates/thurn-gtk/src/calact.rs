@@ -227,7 +227,7 @@ impl CalActivity {
                     let Some(me) = w.upgrade() else { return };
                     let Some(g) = me.gui.upgrade() else { return };
                     let e3 = e2.clone();
-                    g.invite_job("Sending your answer", move |cfg, paths| thurn_mail::send::block_on(invite::send_elsewhere(&cfg, &paths, &e3)));
+                    g.invite_job(thurn_app::events::invitations::Job::elsewhere(e3));
                 });
                 let (w, e2) = (Rc::downgrade(self), e.clone());
                 keep.connect_clicked(move |_| {

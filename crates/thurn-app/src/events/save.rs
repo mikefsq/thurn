@@ -98,3 +98,48 @@ pub fn scopes(series_only: bool, repeat_changed: bool, has_guests: bool) -> (&'s
             has_guests.then_some("Only Entire Series offers to send invitations. Other choices keep the guest list unchanged."))
     }
 }
+
+/// Preserve the event's wall clock and zone when dragging across days.
+pub fn shifted(occ: &Occurrence, day: jiff::civil::Date) -> Option<(CalendarTime, CalendarTime)> {
+    let by = day - occ.start.date();
+    if by.is_zero() {
+        return None;
+    }
+    let zone = occ.tzid.as_deref().map_or(occ.start.zone, cal::zone);
+    let moved = |t: CalendarTime| cal::at_local(zone, t.in_zone(zone).datetime() + by);
+    Some((moved(occ.start)?, moved(occ.end)?))
+}
+
+/// All-day end dates in the editor are inclusive. Calendar times use exclusive ends.
+pub fn reschedule_edit(
+    occ: &Occurrence,
+    start: CalendarTime,
+    end: CalendarTime,
+    display: cal::Tz,
+    default_zone: Option<String>,
+) -> (Edit, cal::Tz) {
+    use jiff::civil::Time;
+    let zone = occ.tzid.as_deref().map_or(display, cal::zone);
+    let (from, to) = if occ.all_day {
+        (
+            start.date().to_datetime(Time::MIN),
+            super::layout::last_day(end)
+                .max(start.date())
+                .to_datetime(Time::MIN),
+        )
+    } else {
+        (start.in_zone(zone).datetime(), end.in_zone(zone).datetime())
+    };
+    let edit = Edit {
+        summary: occ.summary.clone(),
+        location: occ.location.clone(),
+        description: occ.description.clone(),
+        all_day: occ.all_day,
+        start: from,
+        end: to,
+        repeat: cal::Repeat::Keep,
+        tz: occ.tzid.clone().or(default_zone),
+        ..Default::default()
+    };
+    (edit, zone)
+}

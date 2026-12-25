@@ -50,10 +50,21 @@ thread_local! {
 }
 
 impl Gui {
+    pub const SERVICES: thurn_app::pim::Services = thurn_app::pim::Services {
+        mail: cfg!(feature = "mail"),
+        calendar: cfg!(any(feature = "calendar", feature = "tasks")),
+        contacts: cfg!(feature = "contacts"),
+    };
+
     /// Attach to a started App and install every area. No window is shown yet.
     pub fn new(app: Rc<App>) -> anyhow::Result<Rc<Self>> {
-        let state_path = app.paths.data_dir.join("slint-state");
-        let state = first_state(&app, &state_path);
+        let name = if app.services.mail { "slint-state".into() } else {
+            format!("slint-state-{}{}{}", u8::from(cfg!(feature = "calendar")),
+                u8::from(cfg!(feature = "tasks")), u8::from(app.services.contacts))
+        };
+        let state_path = app.paths.data_dir.join(name);
+        let mut state = first_state(&app, &state_path);
+        app.load_mail_preferences(&mut state)?;
         let gui = Rc::new_cyclic(|weak| Self {
             weak: weak.clone(),
             app,
@@ -110,7 +121,7 @@ impl Gui {
     pub fn save_state(&self) {
         #[cfg(feature = "mail")]
         self.collect_state();
-        self.state.borrow().save(&self.state_path);
+        self.save_window(&self.state.borrow(), &self.state_path);
     }
 
     /// Plan a tick at or before `at`.

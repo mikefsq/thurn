@@ -2,7 +2,7 @@
 //! week drops the request token, so a late calendar read cannot replace it.
 use super::*;
 use crate::ui::tasks::ScheduleView;
-use thurn_app::tasks::availability::{Period, boundary, by_event, gaps, slots};
+use thurn_app::tasks::{availability::{Period, boundary}, scheduling};
 
 const LENGTHS: [u16; 4] = [15, 30, 60, 90];
 
@@ -40,38 +40,24 @@ fn day_label(day: Date) -> String {
 
 impl Schedule {
     fn work(&mut self, view: &mut ScheduleView, bounds: Period, twelve: bool) {
-        let (from, to) = self.hours;
         view.options = outline::strings(LENGTHS.map(|n| format!("{n} minutes")).into_iter().chain(["Custom minutes".into()]));
         view.choices = Default::default();
         view.message = "".into();
         view.detail = "".into();
         view.apply = "".into();
         self.starts.clear();
-        if from >= to || to > 24 {
-            view.message = "Check your working hours in Calendar settings.".into();
-            return;
+        let mut windows = match scheduling::week(self.first, self.hours, bounds, &self.busy, view.minutes as u16) {
+            Ok(days) => days,
+            Err(e) => { view.message = e.to_string().into(); return; }
+        };
+        view.days = outline::strings(windows.iter().map(|day| {
+            let label = day_label(day.date);
+            if day.starts.is_empty() { format!("{label} · No times") } else { label }
+        }));
+        if view.day < 0 || view.day as usize >= windows.len() {
+            view.day = windows.iter().position(|d| !d.starts.is_empty()).unwrap_or(0) as i32;
         }
-        let length = view.minutes as u16;
-        let mut days = vec![];
-        let mut windows = vec![];
-        for i in 0..7 {
-            let day = self.first + i.days();
-            let hour = |h: u32| cal::Tz::LOCAL.resolve(day.at(0, 0, 0, 0) + i64::from(h).hours());
-            let mut periods = match (hour(from), hour(to)) {
-                (Some(a), Some(b)) => gaps((a.max(bounds.0), b.min(bounds.1)), &self.busy),
-                _ => vec![],
-            };
-            periods.retain(|(a, b)| *b >= *a + i64::from(length).minutes());
-            let starts = slots(&periods, length);
-            let label = day_label(day);
-            days.push(if starts.is_empty() { format!("{label} · No times") } else { label });
-            windows.push((periods, starts));
-        }
-        view.days = outline::strings(days);
-        if view.day < 0 {
-            view.day = windows.iter().position(|(_, starts)| !starts.is_empty()).unwrap_or(0) as i32;
-        }
-        let (free, starts) = windows.swap_remove(view.day as usize);
+        let scheduling::Day { free, starts, .. } = windows.swap_remove(view.day as usize);
         if starts.is_empty() {
             view.message =
                 "No time fits this day. Try a shorter duration or another day, or check the task dates.".into();
@@ -99,7 +85,7 @@ impl Schedule {
             view.message = "No upcoming events on visible calendars this week.".into();
             return;
         };
-        let precise = timed && !event.all_day && !matches!(start, Some(TaskDate::Day(_)));
+        let precise = scheduling::timed_deadline(event, start.as_ref(), timed);
         view.options = if precise {
             outline::strings(["At event start", "15 minutes before", "30 minutes before", "1 hour before"])
         } else {
@@ -107,16 +93,11 @@ impl Schedule {
         };
         let offset = if precise { [0, 15, 30, 60][view.option as usize] } else { i64::from(view.option) };
         self.before = offset;
-        let Some(due) = by_event(event.start.instant, precise, offset) else { return };
-        if !precise && matches!(start, Some(TaskDate::Time { .. })) {
-            view.message = "Choose a timed event to match the task’s start time.".into();
-            return;
-        }
+        let due = match scheduling::meeting_deadline(event, start.as_ref(), timed, offset, Timestamp::now()) {
+            Ok(due) => due,
+            Err(e) => { view.message = e.to_string().into(); return; }
+        };
         let Some(end) = boundary(&due, true) else { return };
-        if end <= Timestamp::now() || start.as_ref().and_then(|s| boundary(s, false)).is_some_and(|a| a >= end) {
-            view.message = "Choose a deadline in the future and after the task starts.".into();
-            return;
-        }
         let label = match &due {
             TaskDate::Day(day) => day_label(*day),
             TaskDate::Time { .. } => {
@@ -137,32 +118,18 @@ impl Form {
         let view = &mut self.view.availability;
         if s.event {
             s.meeting(view, start, self.timed, self.twelve_hour);
-            if let Some((_, end)) = self.block.and_then(cal::WorkBlock::bounds)
-                && let Some(limit) = s.deadline.as_ref().and_then(|d| boundary(d, true))
-                && end > limit
-            {
+            if scheduling::ends_late(self.block, s.deadline.as_ref()) {
                 view.message = format!("{} Your planned work ends after this deadline.", view.message).into();
             }
         } else {
-            let now = Timestamp::now();
-            let earliest = start.as_ref().and_then(|d| boundary(d, false)).unwrap_or(now).max(now);
-            let mut limit = shown_date(&self.fields["Deadline"].text, false)
-                .and_then(|d| boundary(&d, true))
-                .unwrap_or(Timestamp::MAX);
-            // The same parent deadline also constrains this task in the outline.
+            let deadline = shown_date(&self.fields["Deadline"].text, false);
             let parent = match &self.destination {
                 Some(picker::Destination::Existing(binding)) => binding.as_ref(),
                 Some(picker::Destination::Create(_)) => None,
                 None => self.parent.checked_sub(1).and_then(|i| self.parents.get(i)),
             };
-            if let Some(parent) = parent
-                && let Some(i) = self.model.items.iter().position(|r| r.task.binding.id == parent.id)
-                && let Some((_, j)) = self.model.context[i].dates.deadline
-                && let Some(at) = self.model.items[j].task.deadline.as_ref().and_then(|d| boundary(d, true))
-            {
-                limit = limit.min(at);
-            }
-            s.work(view, (earliest, limit), self.twelve_hour);
+            let bounds = scheduling::work_bounds(&self.model, parent, start.as_ref(), deadline.as_ref(), Timestamp::now());
+            s.work(view, bounds, self.twelve_hour);
         }
     }
 }
@@ -172,19 +139,13 @@ impl TaskWindow {
         let view = &mut f.view.availability;
         let today = cal::Tz::LOCAL.now().date();
         let event = if action == "week" { view.event } else { action == "event" };
-        let first = if action == "week" {
+        let previous = if action == "week" {
             let Some(s) = f.schedule.as_ref() else { return };
-            let Ok(day) = s.first.checked_add(index.signum().weeks()) else { return };
-            day.max(today)
-        } else if event {
-            today
-        } else {
-            f.fields["Planned"].text.parse::<Date>().unwrap_or(today).max(today)
-        };
-        let Ok(last) = first.checked_add(6.days()) else { return };
-        let minutes = if action == "week" { view.minutes as u16 } else {
-            f.estimate.or_else(|| f.block.map(|b| b.minutes)).unwrap_or(30).clamp(1, 1440)
-        };
+            Some((s.first, index, view.minutes as u16))
+        } else { None };
+        let planned = if event { None } else { f.fields["Planned"].text.parse().ok() };
+        let Some(scheduling::Window {first, last, minutes}) =
+            scheduling::Window::plan(today, planned, f.estimate, f.block, previous) else { return };
         let option = if event { 0 } else { LENGTHS.iter().position(|n| *n == minutes).unwrap_or(LENGTHS.len()) as i32 };
         *view = ScheduleView {
             open: true,
@@ -226,23 +187,11 @@ impl TaskWindow {
             let mut edit = w.editing.borrow_mut();
             let Some(f) = edit.as_mut() else { return };
             let Some(s) = f.schedule.as_mut() else { return };
-            if let Ok(Ok(mut events)) = result {
+            if let Ok(Ok(events)) = result {
                 if event {
-                    events.retain(
-                        |e| if e.all_day { e.start.date() >= first } else { e.start.instant > Timestamp::now() },
-                    );
-                    events.sort_by_key(|e| e.start.instant);
-                    s.events = events;
+                    s.events = scheduling::upcoming(events, first, Timestamp::now());
                 } else {
-                    s.busy.extend(events.iter().filter(|e| e.busy).map(|e| (e.start.instant, e.end.instant)));
-                    s.busy.extend(
-                        f.model
-                            .items
-                            .iter()
-                            .filter(|r| !r.finished() && r.task.binding.id != f.rows[0].task.binding.id)
-                            .filter_map(|r| r.work_block()?.bounds()),
-                    );
-                    s.busy.sort_unstable();
+                    s.busy = scheduling::busy(&events, &f.model.items, &f.rows[0].task.binding);
                 }
                 s.loaded = true;
                 f.refresh_schedule();
@@ -289,11 +238,7 @@ impl TaskWindow {
                 if s.event {
                     let Some(due) = s.deadline.clone() else { return };
                     let expected = date_text(&Some(due.clone()));
-                    let meeting = s.events.get(view.choice as usize).filter(|_| view.follow).map(|event| cal::MeetingDeadline {
-                        calendar: event.calendar, uid: event.uid.clone(), instance: event.instance,
-                        start: event.start.instant.as_second(), timed: matches!(due, TaskDate::Time { .. }),
-                        before: s.before, expected: expected.clone(),
-                    });
+                    let meeting = s.events.get(view.choice as usize).filter(|_| view.follow).map(|event| scheduling::link(event, &due, s.before));
                     changed = f.meeting != meeting;
                     changed |= f.set("Deadline", &expected);
                     f.meeting = meeting;

@@ -1,14 +1,14 @@
 use super::*;
 
 impl Gui {
-    /// Encrypt settings and credentials together with the export passphrase.
+    /// Encrypt account settings without transferring sign-ins.
     pub(super) fn export_accounts(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
         gtk::FileDialog::builder().title("Export Accounts").initial_name("thurn-accounts.age").modal(true).build().save(Some(&self.window), gio::Cancellable::NONE, move |r| {
             let (Some(g), Ok(f)) = (w.upgrade(), r) else { return };
             let Some(path) = f.path() else { return };
             let w2 = Rc::downgrade(&g);
-            passphrase(g.window.upcast_ref(), "Export Accounts", "Choose a backup passphrase. You’ll need it to restore your settings and sign-ins. Mail and stored files are excluded.", true, move |pass, keys| {
+            passphrase(g.window.upcast_ref(), "Export Accounts", "Choose a passphrase to protect your settings. Account passwords and OAuth sign-ins stay on this device.", true, move |pass, keys, _| {
                 let Some(g) = w2.upgrade() else { return };
                 let (paths, path, weak) = (g.paths.clone(), path.clone(), Rc::downgrade(&g));
                 g.set_status("Encrypting account backup…", false);
@@ -32,12 +32,13 @@ impl Gui {
             let (Some(g), Ok(f)) = (weak.upgrade(), r) else { return };
             let Some(path) = f.path() else { return };
             let weak = Rc::downgrade(&g);
-            passphrase(g.window.upcast_ref(), "Import Accounts", "Enter the backup passphrase to review this file before importing.", false, move |pass, _| {
+            passphrase(g.window.upcast_ref(), "Import Accounts", "Enter the backup passphrase to review this file before importing.", false, move |pass, _, mode| {
                 let Some(g) = weak.upgrade() else { return };
                 let (path, weak) = (path.clone(), Rc::downgrade(&g));
+                let paths = g.paths.clone();
                 g.set_status("Checking account backup…", false);
                 crate::jobs::run("account-import", move || {
-                    thurn_app::accounts::prepare_import(&path, &pass)
+                    thurn_app::accounts::review_backup(&paths, &path, &pass, mode, false)
                         .map(|snapshot| (snapshot.summary(), snapshot)).map_err(|e| format!("{e:#}"))
                 }, move |result| {
                     let Some(g) = weak.upgrade() else { return };
@@ -46,7 +47,7 @@ impl Gui {
                         Ok(snapshot) => snapshot,
                         Err(e) => return gtk::AlertDialog::builder().message("Could not open backup").detail(e).build().show(Some(&g.window)),
                     };
-                    let detail = format!("{summary}\n\nThis replaces accounts, preferences, signatures and rules. Thurn keeps .bak copies of existing settings files and restarts. Mail and stored files are not included.");
+                    let detail = format!("{summary}\n\nThis replaces the account list, shared preferences, signatures and rules. Thurn keeps .bak copies of existing settings files and restarts. Mail and stored files are not included.");
                     let weak = Rc::downgrade(&g);
                     crate::dialogs::confirm(g.window.upcast_ref(), "Replace settings with this backup?", &detail, "Import and Restart", move || {
                         let Some(g) = weak.upgrade() else { return };
@@ -74,11 +75,7 @@ impl Gui {
 
     /// Warn at startup about credentials stored unencrypted unless the warning is disabled.
     pub(crate) fn warn_plain_passwords(self: &Rc<Self>) {
-        let cfg = self.cfg();
-        let plain = cfg.plain_passwords();
-        if plain.is_empty() || !cfg.security.warn_plain_passwords() || (!thurn_auth::secrets::enabled() && !crate::demo_plain()) {
-            return;
-        }
+        let Some(plain) = self.plaintext_warning(crate::demo_plain()) else { return };
         let keyring = thurn_auth::secrets::available();
         let n = plain.len();
         let ask = gtk::AlertDialog::builder()
@@ -96,9 +93,8 @@ impl Gui {
         ask.choose(Some(&self.window), gio::Cancellable::NONE, move |r| {
             let Some(g) = w.upgrade() else { return };
             match r {
-                Ok(0) => match thurn_app::accounts::update(&g.paths.config_file, "", &[(vec!["security", "warn_plain_passwords"], thurn_app::accounts::Value::Bool(false))]) {
-                    Ok(cfg) => {
-                        std::sync::Arc::make_mut(&mut g.cfg.borrow_mut()).security.warn_plain_passwords = cfg.security.warn_plain_passwords;
+                Ok(0) => match g.dismiss_plaintext_warning() {
+                    Ok(()) => {
                         g.set_status("no more warnings about credentials in config.toml (Settings → General → Passwords turns them back on)", false);
                     }
                     Err(e) => g.set_status(&format!("{e:#}"), true),
@@ -117,7 +113,7 @@ impl Gui {
 }
 
 /// A passphrase (twice when making one).
-fn passphrase(parent: &gtk::Window, title: &str, label: &str, twice: bool, done: impl Fn(String, bool) + 'static) {
+fn passphrase(parent: &gtk::Window, title: &str, label: &str, twice: bool, done: impl Fn(String, bool, thurn_app::accounts::RestoreMode) + 'static) {
     let dlg = gtk::Window::builder().title(title).transient_for(parent).modal(true).default_width(420).resizable(false).build();
     let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
     margins(&b, 12);
@@ -127,10 +123,20 @@ fn passphrase(parent: &gtk::Window, title: &str, label: &str, twice: bool, done:
     let note = gtk::Label::builder().xalign(0.0).css_classes(["error"]).build();
     b.append(&one);
     b.append(&two);
+    let setup = gtk::CheckButton::with_label("Set up another device");
+    let recover = gtk::CheckButton::with_label("Recover this device");
+    if !twice {
+        recover.set_group(Some(&setup));
+        setup.set_active(true);
+        b.append(&setup);
+        b.append(&gtk::Label::builder().label("Keep local download limits, services, notifications and mail paths.").wrap(true).xalign(0.).build());
+        b.append(&recover);
+        b.append(&gtk::Label::builder().label("Use the backup’s device settings and mail paths.").wrap(true).xalign(0.).build());
+    }
     let keys = gtk::CheckButton::builder().label("Include file storage secret keys").visible(twice).build();
     b.append(&keys);
     b.append(&gtk::Label::builder().visible(twice).xalign(0.).wrap(true).css_classes(["dim"])
-        .label("Storage accounts and sharing rules are always included. Leave this off to enter the keys on the new device.").build());
+        .label("To restore storage accounts, sharing rules and any included keys, choose Recover this device in Import Accounts.").build());
     b.append(&note);
     let ok = gtk::Button::with_label(if twice { "Export" } else { "Review Backup" });
     ok.add_css_class("suggested-action");
@@ -151,16 +157,13 @@ fn passphrase(parent: &gtk::Window, title: &str, label: &str, twice: bool, done:
     ok.connect_clicked(move |_| {
         let Some(d) = window.upgrade() else { return };
         let p = one.text().to_string();
-        if twice && p.chars().count() < 8 {
-            return note.set_text("Enter at least 8 characters");
-        }
-        if twice && two.text() != p {
-            return note.set_text("The passphrases do not match");
+        if twice && let Err(message) = thurn_app::accounts::check_passphrase(&p, &two.text()) {
+            return note.set_text(message);
         }
         one.set_text("");
         two.set_text("");
         d.close();
-        done(p, keys.is_active());
+        done(p, keys.is_active(), thurn_app::accounts::RestoreMode::from_recovery(recover.is_active()));
     });
     dlg.present();
 }

@@ -1,7 +1,7 @@
 use crate::{Gui, ui::tools::{CheckState, DoctorRow, DoctorWindow}};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, rc::{Rc, Weak}};
-use thurn_app::{accounts::{Check, Step, full_doctor_plan}, activity::diagnostics_auth_error, diagnostics::DoctorReport, jobs};
+use thurn_app::{accounts::{Step, full_doctor_plan}, activity::diagnostics_auth_error, diagnostics::{self, DoctorReport, Event}, jobs};
 
 struct Doctor {
     gui: Weak<Gui>,
@@ -10,11 +10,6 @@ struct Doctor {
     /// Account or storage ID, whether it is storage, account to sign in.
     targets: RefCell<Vec<(String, bool, Option<String>)>>,
     report: RefCell<DoctorReport>,
-}
-
-enum Event {
-    Start(usize),
-    Done(usize, Check, bool),
 }
 
 pub fn open(gui: &Gui) {
@@ -70,16 +65,7 @@ impl Doctor {
         let (tx, rx) = async_channel::bounded(8);
         // A closed window drops the receiver, which ends the worker after its current check.
         let result = jobs::start("doctor", move || {
-            let (mut done, mut bad, mut skipped) = (0, 0, 0);
-            for (i, step) in plan.iter().enumerate() {
-                let skip = step.skipped();
-                if !skip && tx.send_blocking(Event::Start(i)).is_err() { break; }
-                let check = thurn_mail::send::block_on(step.run(&paths));
-                if skip { skipped += 1; } else { done += 1; }
-                if check.result.is_err() { bad += 1; }
-                if tx.send_blocking(Event::Done(i, check, skip)).is_err() { break; }
-            }
-            (done, bad, skipped)
+            diagnostics::run(&paths, &plan, |e| tx.send_blocking(e).is_ok())
         });
         let d = self.clone();
         thurn_app::runtime::spawn(async move {

@@ -14,7 +14,7 @@ pub(super) async fn wait_for_check(
             _ = sleep_until(local_check), if *local_pending => return true,
             kick = kicks.recv() => match kick {
                 Some(Kick::Local) => *local_pending = true,
-                Some(Kick::All | Kick::Folder(_)) => return true,
+                Some(Kick::All | Kick::Mail | Kick::Folder(_)) => return true,
                 None => return false,
             }
         }

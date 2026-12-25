@@ -3,7 +3,8 @@ use crate::{Gui, shared_files::{Panel, Source, confirm, work}, ui::tools::{Store
 use slint::{ComponentHandle, Model};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 use thurn_app::{sidebar::size_text, stored_files::{Op, change_all, count_text, matches_filter, state_name, upload}};
-use thurn_mail::{compose::Draft, send::block_on, sharing::{Accounts, Object, State, Storage}};
+use thurn_app::outgoing::attachments;
+use thurn_mail::{compose::Draft, sharing::{Accounts, Object, State}};
 
 struct Files {
     gui: Weak<Gui>,
@@ -34,7 +35,7 @@ pub fn manage(gui: &Gui, parent: Option<&Rc<Frame>>, id: &str) {
     let Ok(s) = accounts.find(id) else { return };
     let Ok(w) = StoredFilesWindow::new() else { return };
     let cfg = gui.cfg();
-    let senders: Vec<_> = cfg.mail_accounts().filter(|a| !a.mail_archived && accounts.sending(&a.name, Some(id)).is_ok_and(|s| s.is_some())).map(|a| a.name.clone()).collect();
+    let senders = attachments::senders(&cfg, &accounts, id);
     w.set_heading(format!("Stored Files — {}", s.name).into());
     w.set_accounts(super::model(accounts.storage.iter().map(|s| s.name.as_str().into())));
     w.set_account(accounts.storage.iter().position(|v| v.id == id).unwrap_or_default() as i32);
@@ -91,7 +92,7 @@ impl Files {
         w.set_count("Loading stored files…".into());
         let (this, paths, id) = (self.clone(), g.paths.clone(), self.id.clone());
         thurn_app::runtime::spawn(async move {
-            let result = work(move || block_on(async move { Storage::connect(&paths, &id)?.inventory().await })).await;
+            let result = work(move || thurn_app::stored_files::inventory(&paths, &id)).await;
             let Some(w) = this.window.upgrade() else { return };
             w.set_loading(false);
             match result {
@@ -215,12 +216,15 @@ impl Files {
         let Some(w) = self.window.upgrade() else { return };
         let selected = self.shown(|f, _| f.checked);
         if selected.is_empty() { return self.say("Select a file first.", false); }
-        if selected.len() > 32 { return self.say("Choose up to 32 files.", true); }
+        let revoked = match attachments::confirm_reissue(selected.iter()) {
+            Ok(revoked) => revoked,
+            Err(e) => return self.say(&e.to_string(), true),
+        };
         let Some(mail) = self.senders.get(w.get_sender() as usize).cloned() else { return };
         let this = self.clone();
         thurn_app::runtime::spawn(async move {
             let (Some(g), Some(frame)) = (this.gui.upgrade(), this.frame.upgrade()) else { return };
-            if selected.iter().any(|o| o.state() == State::Revoked) && g.choose(Some(&frame), "Share revoked files again?",
+            if revoked && g.choose(Some(&frame), "Share revoked files again?",
                 "Including these files will create new links. Previously revoked URLs will stay invalid.", &["Cancel", "Include Files"], None).await != 1 { return; }
             this.set_busy(true);
             this.say("Preparing shared links…", false);
@@ -234,15 +238,7 @@ impl Files {
     }
 
     async fn attach(&self, g: &Gui, mail: &str, selected: Vec<Object>) -> anyhow::Result<()> {
-        let s = Accounts::load(&g.paths)?.sending(mail, Some(&self.id))?
-            .ok_or_else(|| anyhow::anyhow!("Sharing disabled for this sender"))?;
-        let paths = g.paths.clone();
-        let files = work(move || block_on(async move {
-            let store = s.open(&paths)?;
-            let mut files = vec![];
-            for obj in selected { files.push(store.include(&paths, &obj, None).await?.1); }
-            anyhow::Ok(files)
-        })).await?;
+        let files = attachments::include_selection(g, mail, &self.id, &self.target, selected).await?;
         if !self.frame.upgrade().is_some_and(|f| f.is_open()) { return Ok(()); }
         let mut draft = Draft::new(&g.cfg(), mail)?;
         draft.shared = files;

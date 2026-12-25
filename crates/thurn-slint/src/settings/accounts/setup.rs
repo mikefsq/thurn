@@ -1,7 +1,7 @@
 //! Add Account: provider choice, one form per kind, checks before saving.
-use super::{Auth, Form, Kind, Provider, accounts, area, config, fill_list, form, frame, leave, open_link, registration::Registration, say, storage};
+use super::{Form, Kind, Provider, accounts, area, config, fill_list, form, frame, leave, open_link, registration::Registration, say, storage};
 use crate::{Gui, windows::Frame};
-use accounts::{DavSpec, Preset, PresetServices, Spec};
+use accounts::{DavSpec, Preset, Spec};
 use slint::{ComponentHandle, StyledText};
 use std::{cell::{Cell, RefCell}, rc::{Rc, Weak}};
 use thurn_app::{config::Config, jobs::work, oauth::{self, Cancellation}, runtime::spawn};
@@ -329,13 +329,13 @@ impl Setup {
     fn submit(self: &Rc<Self>) {
         self.clear();
         let (Some(gui), Some(w)) = (self.gui.upgrade(), self.window.upgrade()) else { return };
-        let spec = match self.spec(&w.get_rows()) {
+        let spec = match self.spec() {
             Ok(spec) => spec,
             Err((Some(key), text)) => return self.blame(&key, &text),
             Err((None, text)) => return self.status(&text, true),
         };
         let oauth = spec.oauth.is_some();
-        let check = oauth || spec.jmap_calendars && !spec.calendars_disabled;
+        let check = spec.needs_check();
         let cancel = Cancellation::default();
         self.pending.replace(Some(cancel.clone()));
         self.signing_in.set(oauth);
@@ -347,40 +347,28 @@ impl Setup {
         }
         let s = self.clone();
         spawn(async move {
-            let token = if check {
-                let (paths, spec, cancel) = (gui.paths.clone(), spec.clone(), cancel.clone());
-                work("setup", move || accounts::check_new_account(&paths, &spec, cancel)).await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Account setup interrupted")))
-            } else { Ok(None) };
-            // Closed, cancelled or on another page by now.
+            let added = accounts::setup::provision(&gui.paths, spec, &cancel, || s.window.upgrade().is_some()).await;
             if cancel.is_cancelled() { return; }
-            let added = token.and_then(|token| Ok((token, accounts::add(&gui.paths.config_file, &spec)?)));
             s.pending.take();
             match added {
-                Ok((token, cfg)) => s.added(&gui, token, cfg),
+                Ok(Some(added)) => s.added(&gui, added),
+                Ok(None) => {}
                 Err(e) => {
-                    let detail = format!("{e:#}");
                     s.offer_retry(oauth);
-                    s.status(if oauth && detail.contains("access_denied") && !detail.contains("AADSTS") {
-                        "Access was declined. Retry sign-in to grant access or choose a different account."
-                    } else { &detail }, true);
+                    s.status(&accounts::setup::failure(oauth, &e), true);
                 }
             }
         });
     }
 
-    fn added(&self, gui: &Gui, token: Option<oauth::Token>, cfg: Config) {
-        let Some(acct) = cfg.accounts.last().cloned() else { return };
+    fn added(&self, gui: &Gui, added: accounts::setup::Added) {
         self.close();
-        // Browser sign-ins end on the new page, also from the welcome screen.
-        if matches!(acct.auth, Auth::Oauth2 { .. }) && frame(gui).is_none() { super::super::show(gui, &acct.name); }
-        fill_list(gui, Some(&acct.name));
-        let Some(token) = token else { return super::account_saved(gui, cfg) };
-        let stored = token.store(&acct, &gui.paths);
-        super::account_saved(gui, config(gui).unwrap_or(cfg));
-        match stored {
+        if added.oauth && frame(gui).is_none() { super::super::show(gui, &added.name); }
+        fill_list(gui, Some(&added.name));
+        super::account_saved(gui, added.config);
+        match added.credentials {
             Ok(Some(warning)) => {
-                fill_list(gui, Some(&acct.name));
+                fill_list(gui, Some(&added.name));
                 gui.alert_in(frame(gui).as_ref(), warning, "");
             }
             Err(e) => say(gui, &format!("Account added. Sign in again to save credentials: {e:#}"), true),
@@ -389,96 +377,45 @@ impl Setup {
     }
 
     /// The account to add, or the blamed field and what is wrong.
-    fn spec(&self, rows: &area::SetupRows) -> Result<Spec, (Option<String>, String)> {
+    fn spec(&self) -> Result<Spec, accounts::InputError> {
+        use accounts::AccountKind;
         let form = self.form.borrow();
         let on = |key| form.on(key);
-        let blame = |key: &str, text: &str| Err((Some(key.to_owned()), text.to_owned()));
-        let (kind, preset) = (self.kind.get(), self.preset());
-        let (fast, jmap) = (preset == Some(Preset::Fastmail), kind == Type::Jmap);
-        let mail = on("use.mail");
-        let apple_only = preset == Some(Preset::ICloud) && !mail;
-        let login = filled(&form, "apple");
-        let email = login.clone().filter(|_| apple_only).unwrap_or_else(|| text(&form, "email"));
-        let password = form.text("password");
-        if kind == Type::Imap && text(&form, "imap").is_empty() { return blame("imap", "Enter the IMAP server."); }
-        if !accounts::valid_mailbox(&email) {
-            return if apple_only { blame("apple", "Enter your Apple Account email address.") }
-                else { blame("email", "Enter one email address, such as me@example.com.") };
-        }
-        if jmap && text(&form, "jmap_url").is_empty() { return blame("jmap_url", "Enter the JMAP base URL."); }
-        if jmap && form.index("outgoing") != 0 && text(&form, "smtp").is_empty() {
-            return blame("smtp", "Enter the SMTP server or choose JMAP submission.");
-        }
-        if rows.password && password.is_empty() {
-            return blame("password", match preset {
-                Some(Preset::Google) => "Enter your Google app password.",
-                Some(Preset::ICloud) => "Enter your Apple app-specific password.",
-                Some(_) => "Enter your Fastmail credential.",
-                None if jmap && form.index("generic_auth") == 1 => "Enter your API token.",
-                None => "Enter your password.",
-            });
-        }
-        let mut spec = Spec {
-            name: filled(&form, "display").unwrap_or_else(|| email.clone()),
-            email,
-            enable_clamd: on("clamd") && mail,
-            mail_disabled: !mail,
-            tasks_enabled: Some(rows.tasks && on("use.tasks")),
-            display_name: filled(&form, "name").filter(|_| !apple_only),
-            password: rows.password.then(|| password.to_owned()),
-            jmap_calendars: (fast || jmap) && on("calendars.native"),
-            ..Default::default()
+        let kind = match self.kind.get() {
+            Type::Imap => AccountKind::Imap,
+            Type::Jmap => AccountKind::Jmap,
+            Type::Preset(p) => AccountKind::Preset(p),
+            _ => return Err((None, "Choose a mail account type.".into())),
         };
-        if preset.is_none() {
-            spec.imap_host = text(&form, "imap");
-            spec.smtp_host = text(&form, "smtp");
-            spec.carddav_url = filled(&form, "carddav");
-            spec.caldav_url = filled(&form, "caldav");
-        }
-        if jmap || fast && form.index("transport") == 0 {
-            spec.jmap_url = Some(if fast { "https://api.fastmail.com".into() } else { text(&form, "jmap_url") });
-            spec.imap_host.clear();
-            spec.api_token = form.index(if fast { "fast_auth" } else { "generic_auth" }) == 1;
-            if form.index("outgoing") == 0 { spec.smtp_host.clear(); } else if fast { spec.smtp_host = "smtp.fastmail.com".into(); }
-        }
-        let services = |name: &str| PresetServices { contacts: form.on(&format!("{name}.contacts")), calendars: form.on(&format!("{name}.calendars")) };
-        match preset {
-            Some(Preset::Microsoft) => {
-                spec.preset_services = Some(services("microsoft"));
-                spec.graph_send = form.index("ms_send") == 0;
-                spec.graph_receive = form.index("ms_receive") == 0;
-            }
-            Some(Preset::Google) if rows.google_sign_in => spec.preset_services = Some(services("google")),
-            Some(Preset::ICloud) => {
-                spec.preset_services = Some(services("icloud"));
-                if !apple_only && rows.apple { spec.dav_user = login; }
-            }
-            _ => {}
-        }
-        if rows.sources && spec.preset_services.is_none_or(|s| s.calendars) { spec.calendar_mail_accounts = form.chosen("sources").to_vec(); }
-        let registration = match preset {
-            Some(Preset::Microsoft) => Some(&self.microsoft),
-            Some(Preset::Google) if rows.google_sign_in => Some(&self.google),
-            Some(Preset::Fastmail) if rows.fast_oauth => Some(&self.fastmail),
-            _ => None,
+        let service = |name| {
+            let prefix = match self.preset() {
+                Some(Preset::Microsoft) => "microsoft",
+                Some(Preset::Google) => "google",
+                Some(Preset::ICloud) => "icloud",
+                _ => return form.on(&format!("{name}.on")),
+            };
+            form.on(&format!("{prefix}.{name}"))
         };
-        let [id, extra] = match registration {
-            Some(r) => r.values(&form).map_err(|e| (r.blank(&form), e.to_string()))?,
-            None => [None, None],
-        };
-        if preset == Some(Preset::Microsoft) { spec.microsoft_tenant = extra; } else { spec.client_secret = extra; }
-        let contacts = (on("contacts.native"), on("contacts.on"));
-        let services = match preset {
-            Some(p) => spec.apply_preset(p, id).and_then(|()| if fast { spec.set_fastmail_services(contacts.0, contacts.1, on("calendars.on")) } else { Ok(()) }),
-            None if jmap => {
-                if !contacts.1 { spec.carddav_url = None; }
-                if !on("calendars.on") { spec.caldav_url = None; }
-                spec.set_jmap_services(contacts.0, contacts.1, on("calendars.on"))
-            }
-            None => Ok(()),
-        };
-        services.map_err(|e| (None, format!("{e:#}")))?;
-        Ok(spec)
+        accounts::AccountInput {
+            kind, email: text(&form, "email"), label: text(&form, "display"), name: text(&form, "name"),
+            apple: text(&form, "apple"), password: form.text("password").to_owned(),
+            mail: on("use.mail"), tasks: on("use.tasks"), scan: on("clamd"),
+            imap: text(&form, "imap"), smtp: text(&form, "smtp"), jmap_url: text(&form, "jmap_url"),
+            carddav: text(&form, "carddav"), caldav: text(&form, "caldav"),
+            fast_jmap: form.index("transport") == 0, fast_oauth: form.index("fast_auth") == 0,
+            google_oauth: form.index("google_mode") == 0, api_token: form.index("generic_auth") == 1,
+            smtp_submission: form.index("outgoing") != 0, graph_send: form.index("ms_send") == 0,
+            graph_receive: form.index("ms_receive") == 0, contacts: service("contacts"), calendars: service("calendars"),
+            native_contacts: on("contacts.native"), native_calendars: on("calendars.native"),
+            sources: form.chosen("sources").to_vec(),
+        }.build(|provider| {
+            let r = match provider {
+                Provider::Microsoft => &self.microsoft,
+                Provider::Google => &self.google,
+                Provider::Fastmail => &self.fastmail,
+            };
+            r.values(&form).map_err(|e| (r.blank(&form), e.to_string()))
+        })
     }
 
     fn browse(self: &Rc<Self>) {

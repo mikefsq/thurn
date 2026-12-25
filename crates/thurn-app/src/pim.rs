@@ -6,23 +6,66 @@ use crate::{
 use std::{sync::Arc, time::Duration};
 use thurn_pim::invite;
 
+/// Services available to the front end. Calendar sync also carries task lists.
+#[derive(Clone, Copy)]
+pub struct Services {
+    pub mail: bool,
+    pub calendar: bool,
+    pub contacts: bool,
+}
+
+impl Services {
+    pub const ALL: Self = Self { mail: true, calendar: true, contacts: true };
+
+    pub fn start(self, app: &App) {
+        if !app.coordinate() { return; }
+        app.start_private_sync();
+        if self.calendar { app.start_calendar_sync(); }
+        if self.contacts { app.start_contacts_sync(); }
+    }
+
+    pub fn sync_now(self, app: &App) {
+        if self.mail { app.engine.sync_now(); }
+        if self.calendar { app.calendar_sync.request_manual(); }
+        if self.contacts { app.contact_sync.request(); }
+    }
+}
+
 impl App {
+    /// Platform adapters debounce connectivity. This transition owns all service requests.
+    pub fn set_online(&self, online: bool) -> bool {
+        if !self.network.set_online(online) { return false; }
+        self.record_activity(if online { "Network connected" } else { "Network disconnected" }, false);
+        if online {
+            if self.services.contacts { self.contact_sync.request(); }
+            if self.services.calendar {
+                self.invite_check_due.set(true);
+                self.calendar_sync.request();
+            }
+        }
+        runtime::wake();
+        true
+    }
+
     /// Sync calendars and subscribed feeds at the interval in Settings. A new call replaces the timer.
     pub fn start_calendar_sync(&self) {
+        if !self.services.calendar { return; }
         let every = Duration::from_secs(self.cfg().calendar.sync_minutes.unwrap_or(15).max(1) * 60);
         let weak = self.weak.clone();
         self.calendar_timer.replace(Some(runtime::after(every, move || {
             let Some(app) = weak.upgrade() else { return };
+            app.start_calendar_sync();
+            if !app.coordination.calendar.primary() { return; }
             log::debug!("Calendar sync requested: reason=timer interval_s={}", every.as_secs());
             app.invite_check_due.set(true);
             app.calendar_sync.request();
-            app.start_calendar_sync();
         })));
     }
 
     /// One calendar sync. Then, if enabled, apply invitations and find answers given on another device.
     pub fn refresh_calendar_if_due(&self) {
-        if !self.calendar_sync.start() { return; }
+        if !self.services.calendar { return; }
+        if !self.begin_refresh(true) { return; }
         let (cfg, paths) = (self.cfg(), self.paths.clone());
         let accounts = self.calendar_sync.take_accounts();
         let manual = self.calendar_sync.take_manual();
@@ -31,7 +74,7 @@ impl App {
         } else { "account update" };
         log::info!("Calendar sync: reason={reason} targeted_accounts={}", accounts.len());
         if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
-            self.calendar_sync.finish(false);
+            self.end_refresh(true, false, false);
             return;
         }
         let network = self.network.clone();
@@ -83,7 +126,7 @@ impl App {
             if !retry && !lines.iter().any(|(_, err)| *err) && batch.successful() {
                 app.calendar_sync.succeeded();
             }
-            app.calendar_sync.finish(retry);
+            app.end_refresh(true, retry, !batch.successful() || lines.iter().any(|(_, err)| *err));
             if retry {
                 let delay = app.calendar_sync.retry_in().unwrap_or_default();
                 log::info!("Calendar sync pending: reason=interrupted or pages remaining retry_ms={}", delay.as_millis());
@@ -93,7 +136,11 @@ impl App {
                 app.record_activity(l, *err);
             }
             batch.finish(&app, Service::Calendar, &mut lines);
+            // A refresh may start this check itself. A check already in flight
+            // predates the sync and must be followed by another pass.
+            let checking = app.checking_linked_deadlines();
             app.ui(|ui| ui.calendar_synced(refresh_status(&lines, retry, app.network.online()), app.unasked(elsewhere)));
+            if checking || !app.checking_linked_deadlines() { app.check_linked_deadlines(); }
         });
     }
 
@@ -124,13 +171,14 @@ impl App {
 
     /// Refresh address books on startup and every 15 minutes. Report errors in Activity.
     pub fn start_contacts_sync(&self) {
+        if !self.services.contacts { return; }
         for (delay, repeat) in [(Duration::from_secs(5), false), (Duration::from_secs(15 * 60), true)] {
             let weak = self.weak.clone();
             runtime::spawn(async move {
                 loop {
                     runtime::sleep(delay).await;
                     let Some(app) = weak.upgrade() else { return };
-                    app.contact_sync.request();
+                    if app.coordination.contacts.primary() { app.contact_sync.request(); }
                     if !repeat { return; }
                 }
             });
@@ -138,9 +186,10 @@ impl App {
     }
 
     pub fn refresh_contacts_if_due(&self) {
-        if !self.contact_sync.start() { return; }
+        if !self.services.contacts { return; }
+        if !self.begin_refresh(false) { return; }
         let accounts = ab::accounts(&self.cfg());
-        if accounts.is_empty() { self.contact_sync.finish(false); return; }
+        if accounts.is_empty() { self.end_refresh(false, false, false); return; }
         let network = self.network.clone();
         let paths = self.paths.clone();
         let weak = self.weak.clone();
@@ -163,7 +212,7 @@ impl App {
                 lines.push((e, true));
                 (Default::default(), false)
             });
-            app.contact_sync.finish(retry);
+            app.end_refresh(false, retry, !batch.successful() || lines.iter().any(|(_, err)| *err));
             batch.finish(&app, Service::Contacts, &mut lines);
             app.ui(|ui| ui.contacts_synced(refresh_status(&lines, retry, app.network.online())));
             if lines.iter().any(|(_, error)| !error) { app.reload_contact_index(false); }

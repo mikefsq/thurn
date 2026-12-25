@@ -9,7 +9,7 @@ mod forms;
 pub(crate) use forms::{Form, RuleForm};
 mod manage;
 pub(crate) use manage::{manage, open_stored_files, pick};
-use thurn_mail::sharing::{Accounts, Mode, Object, Rule, State, Storage};
+use thurn_mail::sharing::{Accounts, Mode, Object, Rule, State};
 async fn work<T: Send + 'static>(
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
@@ -98,7 +98,7 @@ pub(super) fn show_links(gui: &Rc<Gui>, container: &gtk::Box, links: Vec<Link>) 
                 }
                 g.set_status("Downloading and checking SHA-256…", false);
                 let result = gio::spawn_blocking(move || {
-                    thurn_mail::send::block_on(link.save(&paths, &cfg, &path))
+                    thurn_app::stored_files::Source::Mail(link).download(&paths, &cfg, &path)
                 })
                 .await;
                 if let Some(b) = button.upgrade() {
@@ -130,7 +130,7 @@ pub(super) fn forward(
     gui.set_status("Checking shared files…", false);
     glib::spawn_future_local(async move {
         let result = work(move || {
-            thurn_mail::send::block_on(thurn_mail::sharing::prepare_forward(&paths, &mail, links))
+            thurn_app::outgoing::attachments::forward(&paths, &mail, links)
         })
         .await;
         g.set_status("", false);
@@ -138,7 +138,7 @@ pub(super) fn forward(
             Ok((_, summary)) => (
                 "Include shared files?",
                 format!(
-                    "{summary}\n\nActive links keep their expiration. Sending creates new links for expired or revoked files."
+                    "{summary}\n\nActive links keep their expiration. Include creates new links for expired or revoked files."
                 ),
                 vec!["Cancel", "Forward Without Files", "Include Files"],
             ),
@@ -158,7 +158,13 @@ pub(super) fn forward(
         match dialog.choose_future(Some(&g.window)).await {
             Ok(2) => {
                 if let Ok((files, _)) = result {
-                    d.shared = files;
+                    let (paths, mail) = (g.paths.clone(), d.account.clone());
+                    g.set_status("Preparing shared links…", false);
+                    let result = work(move || thurn_app::outgoing::attachments::include_forward(&paths, &mail, files)).await;
+                    match result {
+                        Ok(files) => { d.shared = files; g.set_status("", false); }
+                        Err(e) => return g.set_status(&format!("{e:#}"), true),
+                    }
                 }
             }
             Ok(1) => {}

@@ -350,20 +350,90 @@ fn run() -> Result<()> {
         }
         Some("account") if args == ["account", "vault"] => profile.open().map(|_| ()),
         Some("account") => accounts_ui::cli(profile, &args[1..]),
+        Some("private-sync") => {
+            use thurn_app::{private_sync, pim::Services};
+            match args.get(1).map(String::as_str) {
+                Some("enable") => {
+                    let opts = accounts_ui::parse_args(&args[2..], &[], &["tasks", "mail", "annotations", "preferences", "calendar", "visibility", "subscriptions", "links", "local-tasks", "contacts", "automatic", "account-backup"], 1)?;
+                    let name = opts.arg(0, "storage")?;
+                    let paths = profile.open()?;
+                    let prompt = |label| rpassword::prompt_password(label).map(thurn_auth::secrets::MasterPassword::new);
+                    let password = prompt("Private sync passphrase (at least 12 characters): ")?;
+                    anyhow::ensure!(password == prompt("Repeat passphrase: ")?, "Passphrases differ");
+                    let extra=private_sync::Options {
+                        task_details: opts.has("tasks").then_some(true),
+                        annotations: opts.has("annotations"),
+                        preferences: opts.has("preferences"),
+                        calendar: opts.has("calendar"),
+                        visibility: opts.has("visibility"),
+                        subscriptions: opts.has("subscriptions"),
+                        links: opts.has("links"),
+                        local_tasks: opts.has("local-tasks"),
+                        contacts: opts.has("contacts"),
+                        automatic: opts.has("automatic"),
+                        account_backup: opts.has("account-backup"),
+                    };
+                    let review = private_sync::review_enable(&paths, name, opts.has("mail"), extra, &password, &|_| {})?;
+                    let Some(choices) = accounts_ui::review_sync(&review)? else { return Ok(()); };
+                    review.confirm(&paths, &choices)?;
+                    println!("{}", private_sync::status(&paths)?);
+                }
+                Some("disable") if args.len() == 2 => {
+                    private_sync::disable(&profile.open()?)?;
+                    println!("Private sync disabled on this device. Stored objects are unchanged.");
+                }
+                Some("status") if args.len() == 2 => println!("{}", private_sync::status(&profile.open()?)?),
+                Some("now") if args.len() == 2 => {
+                    private_sync::now(&profile.open()?)?;
+                    println!("Private sync complete.");
+                }
+                Some("usage") if args.len()==2 => println!("{}", private_sync::usage(&profile.open()?, Services::ALL, None)?),
+                Some("compact") if args.len()==2 => {
+                    private_sync::compact(&profile.open()?, Services::ALL, None)?;
+                    println!("History checked and compacted where possible.");
+                }
+                Some("backup") if args.len()==2 => {
+                    let n=private_sync::backup(&profile.open()?, Services::ALL, None)?;
+                    println!("Saved and verified {n} recovery snapshots.");
+                }
+                Some("snapshots") if args.len()==2 => {
+                    for name in private_sync::snapshots(&profile.open()?, Services::ALL, None)? { println!("{name}"); }
+                }
+                Some("restore") if args.len()==3 || (args.len()==4 && args[3]=="--confirm") => {
+                    let paths=profile.open()?;
+                    let review=private_sync::preview(&paths, Services::ALL, None, &args[2])?;
+                    println!("{}",review.detail);
+                    if args.len()==4 {
+                        private_sync::restore(&paths, Services::ALL, None,review)?;
+                        println!("Restored. Changes will be sent at the next sync.");
+                    } else {
+                        println!("Preview only. Add --confirm to apply.");
+                    }
+                }
+                Some("delete-snapshot") if args.len()==4 && args[3]=="--confirm" => {
+                    private_sync::delete_snapshot(&profile.open()?,Services::ALL,None,&args[2])?;
+                    println!("Recovery snapshot deleted.");
+                }
+                _ => return Err(usage("private-sync")),
+            }
+            Ok(())
+        }
         Some("export") => {
             let opts = accounts_ui::parse_args(&args[1..], &[], &["include-storage-keys"], 1)?;
             let file = opts.arg(0, "file")?;
             let paths = profile.open()?;
             let n = thurn_app::accounts::export_with_storage(&paths, std::path::Path::new(file), &accounts_ui::passphrase(true)?, opts.has("include-storage-keys"))?;
-            println!("Exported the settings and {n} credential(s) to {file} (encrypted).");
+            println!("Exported encrypted settings and {n} storage key(s) to {file}. Account sign-ins stay on this device.");
             Ok(())
         }
         Some("import") => {
-            let opts = accounts_ui::parse_args(&args[1..], &[], &["force"], 1)?;
+            let opts = accounts_ui::parse_args(&args[1..], &[], &["force", "recover-device"], 1)?;
             let file = opts.arg(0, "file")?;
             let force = opts.has("force");
             let paths = profile.open()?;
-            let backup = thurn_app::accounts::prepare_import(std::path::Path::new(file), &accounts_ui::passphrase(false)?)?;
+            let mode = thurn_app::accounts::RestoreMode::from_recovery(opts.has("recover-device"));
+            let backup = thurn_app::accounts::review_backup(&paths, std::path::Path::new(file), &accounts_ui::passphrase(false)?, mode, false)?;
+            eprintln!("{}", backup.summary());
             let count = backup.account_count();
             let (_, warnings) = backup.install(&paths, force)?;
             for w in warnings {

@@ -1,4 +1,5 @@
 use super::*;
+mod definitions;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -303,4 +304,31 @@ fn removed_tag_returns_with_its_children_unless_the_name_was_reused() {
     p.finish_tag(&home, "Home", None);
     p.organize.insert("Home", "");
     assert!(matches!(p.organize.restore_tag(&undo), Restored::Unchanged));
+}
+
+/// All lists affected by a tag rename, including completed and read-only tasks.
+/// Across several lists the user must choose where to apply the change.
+pub struct TagScope {
+    pub list: usize,
+    pub count: usize,
+    pub writable: bool,
+    pub selected: bool,
+}
+impl Model {
+    pub fn tag_scopes(&self, tag: &str) -> Vec<TagScope> {
+        let mut by_list = BTreeMap::new();
+        for row in self.items.iter().filter(|row| has(row, tag)) {
+            let list = self.index(row.task.calendar);
+            let c = &self.lists[list];
+            let scope = by_list.entry(list).or_insert_with(|| TagScope {
+                list, count: 0, writable: c.task_capabilities().is_some_and(|a| a.categories), selected: false,
+            });
+            scope.count += 1;
+            scope.writable &= row.task.check_edit(c).is_ok();
+        }
+        if by_list.len() == 1 && let Some(scope) = by_list.values_mut().next() {
+            scope.selected = scope.writable;
+        }
+        by_list.into_values().collect()
+    }
 }

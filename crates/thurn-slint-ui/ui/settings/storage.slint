@@ -1,4 +1,4 @@
-import { Button } from "std-widgets.slint";
+import { Button, CheckBox } from "std-widgets.slint";
 import { DimLabel, Label, Theme } from "../common/widgets.slint";
 import { ChoiceRow, Form, HelpRow, NumberRow, Page, PickRow, Row, SecretRow, Section, TextRow, TextField, CheckRow } from "form.slint";
 import { Account } from "account-data.slint";
@@ -47,25 +47,108 @@ export component StoragePage inherits Page {
     }
 }
 
+// The check mark reflects saved state. Setup, confirmation or a failed
+// background job can leave a proposed change unapplied.
+component SyncOption inherits CheckBox {
+    in property <bool> saved;
+    in property <string> on-action;
+    in property <string> off-action;
+    init => { self.checked = root.saved; }
+    changed saved => { self.checked = root.saved; }
+    toggled => {
+        self.checked = root.saved;
+        Account.private-sync(root.saved ? root.off-action : root.on-action);
+    }
+}
+
 export component ApplicationStoragePage inherits Page {
+    private property <bool> advanced;
+    private property <bool> writable: !Form.on(Form.rev, "storage.read_only");
+    private property <bool> active: Account.sync-here && root.writable;
     Section {
-        title: "Application Storage";
-        CheckRow {
-            key: "storage.tasks_database";
-            text: "Tasks Database";
-            tip: "Task configuration and data that do not fit in CalDAV.";
+        title: "Private Sync";
+        SyncOption {
+            text: "Enable Private Sync";
+            saved: Account.sync-here;
+            enabled: Account.sync-here || (root.writable && !Account.sync-elsewhere);
+            on-action: "setup";
+            off-action: "disable";
         }
-        Row {
-            HorizontalLayout {
-                spacing: 8px;
-                Button { text: "Send Backup…"; enabled: !Form.on(Form.rev, "storage.read_only"); clicked => { Account.settings-backup("send"); } }
-                Button { text: "Fetch / Delete Backups…"; clicked => { Account.settings-backup("fetch"); } }
-                Button { text: "Load Backup…"; clicked => { Account.settings-backup("load"); } }
+        DimLabel {
+            text: Account.sync-working ? "Working with private storage. You can keep using other Thurn windows." : Account.sync-description;
+            wrap: word-wrap;
+        }
+        if root.active: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Sync Now"; clicked => { Account.private-sync("now"); } }
+            Button { text: "Configure…"; clicked => { Account.private-sync("setup"); } }
+        }
+    }
+    Section {
+        title: "Backup & Recovery";
+        if root.active: SyncOption {
+            text: "Back up changed sync data daily";
+            saved: Account.sync-automatic;
+            on-action: "daily-on";
+            off-action: "daily-off";
+        }
+        if root.active: SyncOption {
+            text: "Back up account settings daily";
+            saved: Account.sync-account-backup;
+            on-action: "accounts-on";
+            off-action: "accounts-off";
+        }
+        if root.active && Account.backup-status != "": DimLabel { text: Account.backup-status; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            if root.writable: Button {
+                text: "Back Up Now…";
+                clicked => {
+                    if root.active { Account.private-sync("backup"); }
+                    else { Account.settings-backup("send"); }
+                }
+            }
+            Button {
+                text: "Restore or Manage…";
+                clicked => {
+                    if root.active { Account.private-sync("recover"); }
+                    else { Account.settings-backup("fetch"); }
+                }
             }
         }
-        HelpRow { text: "Send creates an encrypted local backup, then uploads it with a name and timestamp. Fetch / Delete lists stored backups. Fetch saves the selected backup locally without changing settings. Load replaces settings and restarts Thurn, keeping this device’s file-storage connections and keys."; }
-        HelpRow { text: "Tasks Database is a saved preference; task database sync is not available yet."; }
-        HelpRow { text: "Set up this storage account manually on each device before restoring mail settings."; }
+        DimLabel {
+            text: "Backups are encrypted. Passwords and sign-ins stay on this device. Sign in again when setting up a new device.";
+            wrap: word-wrap;
+        }
+    }
+    Section {
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: root.advanced ? "Hide Advanced" : "Advanced…";
+                clicked => { root.advanced = !root.advanced; }
+            }
+        }
+        if root.advanced: VerticalLayout {
+            spacing: 8px;
+            if root.active: HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Button { text: "Storage Usage…"; clicked => { Account.private-sync("usage"); } }
+                Button { text: "Compact History…"; clicked => { Account.private-sync("compact"); } }
+            }
+            FlexboxLayout {
+                spacing: 8px;
+                Button { text: "Export Backup to File…"; clicked => { Account.settings-backup("export"); } }
+                Button { text: "Import Backup from File…"; clicked => { Account.settings-backup("load"); } }
+            }
+            DimLabel {
+                text: "Local files contain settings for all accounts, including mail download limits and polling intervals. Sync data is backed up separately.";
+                wrap: word-wrap;
+            }
+        }
     }
 }
 

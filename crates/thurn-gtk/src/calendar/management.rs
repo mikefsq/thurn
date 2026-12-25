@@ -1,4 +1,5 @@
 //! The same management surface is available from the calendar and task panel.
+use thurn_app::events::collections;
 use super::*;
 use cal::CollectionKind::{Events, Tasks};
 use sharing::{details, label, panel};
@@ -85,8 +86,7 @@ impl CalendarWin {
                             let Ok(a)=g.cfg().pim_account(&key) else{return};
                             let paths=g.paths.clone();
                             if let Some(d)=dlg.upgrade(){d.close();}
-                            me.run("Undoing task change",move||thurn_mail::send::block_on(cal::undo_task_change(&a,&paths,&id))
-                                .map(|_|"Task change undone".to_string()).map_err(|e|format!("{e:#}")));
+                            me.run("Undoing task change",move||thurn_app::events::tasks::undo(&a, &paths, &id));
                         });
                 });
                 row.append(&undo);
@@ -160,14 +160,22 @@ impl CalendarWin {
             });
             row.append(&b);
         };
-        action(&head, "Info…", Self::calendar_info);
-        if !c.is_local() && !c.is_subscription() && !c.details.service.native_tasks() {
-            action(&head, "Sharing…", Self::sharing);
-        }
-        if c.can_delete() || c.is_subscription() {
-            action(&head, if c.is_subscription() { "Unsubscribe…" }
-                else if c.has_tasks() && !c.has_events() { "Delete List…" } else { "Delete Calendar…" }, Self::calendar_delete);
-        }
+        use collections::Action;
+        let (primary, more) = collections::actions(&cfg, c);
+        let render = |row: &gtk::Box, item: Action| match item {
+            Action::Info => action(row, "Info…", Self::calendar_info),
+            Action::Sharing => action(row, "Sharing…", Self::sharing),
+            Action::RemoveSubscription => action(row, "Unsubscribe…", Self::calendar_delete),
+            Action::DeleteList => action(row, "Delete List…", Self::calendar_delete),
+            Action::DeleteCalendar => action(row, "Delete Calendar…", Self::calendar_delete),
+            Action::Pause => action(row, "Pause Sync…", Self::toggle_sync),
+            Action::Resume => action(row, "Resume Sync", Self::toggle_sync),
+            Action::Join => action(row, "Subscribe…", Self::toggle_membership),
+            Action::Leave => action(row, "Unsubscribe…", Self::toggle_membership),
+            Action::LeaveGoogle => action(row, "Remove from Google Calendar…", Self::toggle_membership),
+            Action::ProviderDefault => action(row, "Set Provider Default…", Self::provider_default),
+        };
+        for item in primary { render(&head, item); }
         body.append(&head);
         if c.has_events() && c.has_tasks() {
             body.append(&label("Sharing or deleting this calendar affects both events and tasks."));
@@ -208,17 +216,7 @@ impl CalendarWin {
         }
         body.append(&buttons);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        if !c.is_local() && !c.is_subscription() {
-            action(&buttons, if c.sync_enabled { "Pause Sync…" } else { "Resume Sync" }, Self::toggle_sync);
-            if c.details.service == cal::Service::Jmap && c.details.subscribed.is_some() {
-                action(&buttons, if c.details.subscribed == Some(true) { "Unsubscribe…" } else { "Subscribe…" }, Self::toggle_membership);
-            } else if (c.delegated || c.details.owned == Some(false)) && cfg.pim_account(&c.account).is_ok_and(|a| cal::google_dav(&a)) {
-                action(&buttons, "Remove from Google Calendar…", Self::toggle_membership);
-            }
-        }
-        if c.details.service == cal::Service::Jmap && c.can_add() && c.details.default_calendar != Some(true) {
-            action(&buttons, "Set Provider Default…", Self::provider_default);
-        }
+        for item in more { render(&buttons, item); }
         if buttons.first_child().is_some() { body.append(&buttons); }
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     }
@@ -233,8 +231,7 @@ impl CalendarWin {
                 let Some(g) = me.gui() else { return };
                 let Ok(a) = g.cfg().pim_account(&c.account) else { return };
                 let paths = g.paths.clone();
-                me.run("Changing provider default", move || thurn_mail::send::block_on(cal::set_provider_default(&a, &paths, &c))
-                    .map(|_| format!("Provider default · {}", c.name)).map_err(|e| format!("{e:#}")));
+                me.run("Changing provider default", move || collections::provider_default(&a, &paths, &c).map_err(|e| format!("{e:#}")));
             });
     }
 }
@@ -250,13 +247,7 @@ impl CalendarWin {
             let weak = Rc::downgrade(me);
             let change = move || {
                 let Some(me) = weak.upgrade() else { return };
-                me.run("Updating sync", move || {
-                    let store = thurn_store::store::Store::open(&paths).map_err(|e| e.to_string())?;
-                    store.set_calendar_sync(&c, !c.sync_enabled).map_err(|e| e.to_string())?;
-                    if c.sync_enabled { return Ok(format!("Sync paused · {}", c.name)); }
-                    thurn_mail::send::block_on(cal::sync(&a, &paths)).map_err(|e| format!("Sync enabled. Refresh failed. {e:#}"))?;
-                    Ok(format!("Sync resumed · {}", c.name))
-                });
+                me.run("Updating sync", move || collections::set_sync(&a, &paths, &c, !pause).map_err(|e| format!("{e:#}")));
             };
             if !pause { return change(); }
             gtk::AlertDialog::builder().message("Pause sync on this device?")
@@ -272,7 +263,7 @@ impl CalendarWin {
         let (paths, c) = (g.paths.clone(), c.clone());
         let join = c.details.subscribed == Some(false);
         self.confirm_membership(self.calendar_label(&c), join, move ||
-            thurn_mail::send::block_on(cal::change_membership(&a, &paths, &c, join)));
+            collections::membership(&a, &paths, collections::Membership::Calendar(&c), join));
     }
 
     pub(super) fn confirm_membership(self: &Rc<Self>, name: String, join: bool, change: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {

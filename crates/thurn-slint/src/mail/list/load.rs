@@ -1,30 +1,29 @@
 //! Load, refresh and cache the rows of a mailbox view or search.
 use super::{area::Feedback, bridge, columns, rows::Rows, state, view};
 use crate::{Gui, mail::{folders, shell}};
-use std::{cell::{Cell, RefCell}, collections::{HashSet, VecDeque}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
-use thurn_app::{jobs, mailbox::{View, list::{Mailbox, PreparedRows}, loading::{Key, LoadMode, Loaded, Stamp, Warmup, date_order}}, runtime, search};
-use thurn_store::store::{Store, browse::{self, Opening, OpeningCache, SortKey}};
+use std::{cell::{Cell, RefCell}, collections::HashSet, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Instant};
+use thurn_app::{jobs, mailbox::{View, list::{Mailbox, PreparedRows}, loading::{self, Key, LoadMode, Loaded, Stamp, Warmup, date_order}}, runtime, search};
+use thurn_store::store::{Store, browse::{Opening, OpeningCache}};
 
-const MAX_VIEWS: usize = 8;
-const REFRESH: Duration = Duration::from_millis(700);
-const CHECKS: Duration = Duration::from_secs(5);
+impl loading::Parked for Rows {
+    fn available(&self) -> bool { self.available() }
+    fn discard(self) { self.discard(); }
+}
 
 #[derive(Default)]
 pub struct State {
     dirty: Cell<bool>,
-    /// Retries on a busy thread cache, and when the next one runs.
-    retry: Cell<Option<(usize, Instant)>>,
+    timing: loading::Refresh,
     load: RefCell<Option<Loading>>,
     context: RefCell<Option<(View, String)>>,
     select_after: Cell<Option<i64>>,
     /// Last store change in the shown rows.
     seq: Cell<i64>,
-    last: Cell<Option<Instant>>,
     /// Rows hidden before the server or Maildir confirms a move.
     pending: RefCell<Vec<i64>>,
     /// Newest headers are up while the full list still loads.
     opening: Cell<bool>,
-    cache: RefCell<VecDeque<(Key, Rows, Stamp)>>,
+    cache: RefCell<loading::Views<Rows>>,
     active: RefCell<Option<(Key, Stamp)>>,
     warm_queue: RefCell<Warmup>,
     warming: Cell<bool>,
@@ -50,26 +49,19 @@ impl State {
     }
 
     fn cached(&self, key: &Key) -> Option<(Rows, Stamp)> {
-        let mut views = self.cache.borrow_mut();
-        let i = views.iter().position(|(k, ..)| k == key)?;
-        let (_, rows, stamp) = views.remove(i)?;
-        if rows.available() { return Some((rows, stamp)); }
-        rows.discard();
-        None
+        self.cache.borrow_mut().take(key)
     }
 
-    fn forget(&self, which: impl Fn(&Key) -> bool) { self.cache.borrow_mut().retain(|(key, ..)| !which(key)); }
+    fn forget(&self, which: impl Fn(&Key) -> bool) { self.cache.borrow_mut().remove_if(which); }
 
-    fn due(&self) -> Instant {
-        self.retry.get().map_or_else(|| self.last.get().map_or_else(Instant::now, |at| at + REFRESH), |(_, due)| due)
-    }
+
 }
 
 fn own(gui: &Gui) -> &State { &state(gui).load }
 
 pub fn mark_dirty(gui: &Gui) {
     own(gui).dirty.set(true);
-    if !own(gui).loading() { gui.wake_at(own(gui).due()); }
+    if !own(gui).loading() { gui.wake_at(own(gui).timing.due()); }
 }
 
 fn key(gui: &Gui) -> Key {
@@ -127,7 +119,7 @@ pub fn reload(gui: &Gui) { load(gui, &[], None); }
 /// Load the current view and query. Leaves out `hide` and ends at `target`.
 pub fn load(gui: &Gui, hide: &[i64], target: Option<i64>) {
     let s = own(gui);
-    s.retry.set(None);
+    s.timing.reset();
     s.load.take();
     // Never cache a list with rows hidden on trust.
     if !s.pending.take().is_empty() { s.active.take(); }
@@ -157,26 +149,18 @@ pub fn load(gui: &Gui, hide: &[i64], target: Option<i64>) {
         let old = view::swap(gui, next, top);
         if let Some((previous, mut stamp)) = s.active.take() {
             stamp.seq = s.seq.get();
-            s.forget(|k| *k == previous);
-            let mut cache = s.cache.borrow_mut();
-            cache.push_front((previous, old, stamp));
-            if cache.len() > MAX_VIEWS && let Some((_, rows, _)) = cache.pop_back() { rows.discard(); }
+            s.cache.borrow_mut().put(previous, old, stamp);
         } else { old.discard(); }
         if let Some(mut stamp) = stamp {
             s.seq.set(stamp.seq);
-            let latest = gui.store.change_seq().ok();
-            let revision = gui.store.folder_revision(&spec.folders).ok();
-            let unchanged = revision == Some(stamp.revision);
-            if unchanged && let Some(seq) = latest { s.seq.set(seq); }
-            // Folder labels can change without a message log entry.
-            let by_date = matches!(spec.sort, None | Some((SortKey::Date, _)));
-            if unchanged || by_date && try_refresh(gui, false) {
-                stamp.seq = s.seq.get();
+            if let Some((seq, revision)) = stamp.reusable(&gui.store, &spec, || try_refresh(gui, false).then(|| s.seq.get())) {
+                s.seq.set(seq);
+                stamp.seq = seq;
                 stamp.count = view::rows(gui).borrow().total();
-                if s.retry.get().is_none() { stamp.revision = revision.unwrap_or(stamp.revision); }
+                if !s.timing.pending() { stamp.revision = revision; }
                 show_count(gui, stamp.count);
                 shell::set_loading(gui, false);
-                s.last.set(Some(Instant::now()));
+                s.timing.loaded();
                 s.active.replace(Some((spec, stamp)));
                 if let Some(id) = s.select_after.take() { super::reveal(gui, id); }
                 super::show(gui, false);
@@ -199,69 +183,39 @@ pub fn load(gui: &Gui, hide: &[i64], target: Option<i64>) {
 /// Apply changes since the last refresh, or load again when they do not fit in place.
 pub fn refresh(gui: &Gui) {
     let s = own(gui);
-    if s.loading() { return s.dirty.set(true); }
-    if s.retry.get().is_some_and(|(_, due)| Instant::now() < due) { return; }
-    if !(folders::query(gui).is_empty() && try_refresh(gui, true)) { reload(gui); }
-    else if s.retry.get().is_none() { super::show(gui, false); }
+    let update = s.timing.update(&s.dirty, s.loading(), !folders::query(gui).is_empty(), || try_refresh(gui, true));
+    match update {
+        loading::Update::Wait => {}
+        loading::Update::Reload => reload(gui),
+        loading::Update::Show => super::show(gui, false),
+    }
 }
 
 fn try_refresh(gui: &Gui, arrivals: bool) -> bool {
     let s = own(gui);
-    let retries = s.retry.take().map_or(0, |(n, _)| n);
     let pending = s.pending.take();
     if !pending.is_empty() {
         // An offline or rejected move need not write a change-log entry.
         let folders = gui.view_folders();
-        let back = pending.iter().any(|id| match gui.store.folder_of(*id) {
-            Ok(Some(folder)) => folders.contains(&folder),
-            Ok(None) => false,
-            Err(_) => true,
-        });
+        let back = loading::reconcile_moves(&gui.store, &pending, &folders);
         if back && !view::edit(gui, false, |r| r.unhide(&pending)) { return false; }
     }
     let paged = view::rows(gui).borrow().is_paged();
     if paged {
         let result = view::edit(gui, arrivals, |r| r.refresh_paged(s.seq.get()));
-        match result {
-            Ok(Some(seq)) => {
-                show_count(gui, view::rows(gui).borrow().total());
-                s.seq.set(seq);
-                s.dirty.set(false);
-                s.last.set(Some(Instant::now()));
-                return true;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if view::rows(gui).borrow().uses_shared_order() && let Some(delay) = browse::thread_patch_retry(&error, retries) {
-                    // The failed transaction rolled back. Old rows and sequence stay until the next try.
-                    let due = Instant::now() + delay;
-                    s.retry.set(Some((retries + 1, due)));
-                    s.dirty.set(true);
-                    gui.wake_at(due);
-                    return true;
-                }
-                log::warn!("Refreshing message pages: {error:#}");
-            }
-        }
-        return false;
+        let update = s.timing.paged(result, view::rows(gui).borrow().uses_shared_order(),
+            &s.dirty, &s.seq, |due| gui.wake_at(due));
+        if update == loading::Update::Show { show_count(gui, view::rows(gui).borrow().total()); }
+        return update != loading::Update::Reload;
     }
-    let Ok(Some((seq, ids))) = gui.store.changes_since(s.seq.get(), 500) else { return false };
+    s.timing.reset();
+    let Some(loading::Patch {seq, rows, gone}) = loading::Patch::read(&gui.store, s.seq.get(),
+        view::rows(gui).borrow().len(), || gui.view_folders()) else { return false; };
     s.dirty.set(false);
-    s.last.set(Some(Instant::now()));
-    if ids.is_empty() {
+    s.timing.loaded();
+    if rows.is_empty() && gone.is_empty() {
         s.seq.set(seq);
         return true;
-    }
-    // A big burst is cheaper to load again than to find id by id.
-    if ids.len().saturating_mul(view::rows(gui).borrow().len()) > 2_000_000 { return false; }
-    let folders: HashSet<i64> = gui.view_folders().into_iter().collect();
-    let (mut rows, mut gone) = (vec![], vec![]);
-    for id in ids {
-        match gui.store.row(id) {
-            Ok(Some(r)) if folders.contains(&r.folder_id) => rows.push(r),
-            Ok(_) => gone.push(id),
-            Err(_) => return false,
-        }
     }
     let (threaded, sort) = (gui.threaded.get(), columns::sort(gui));
     let ok = view::edit(gui, arrivals, |r| {
@@ -335,7 +289,7 @@ fn start(gui: &Gui, spec: Key, plain: bool, query: String, hide: Vec<i64>, openi
 fn installed(gui: &Gui, data: Loaded, key: Option<Key>) {
     let s = own(gui);
     let Loaded { rows, stamp } = data;
-    s.last.set(Some(Instant::now()));
+    s.timing.loaded();
     view::edit(gui, true, |r| {
         let keep = r.selection_ids(false).unwrap_or_default();
         r.install(rows, &keep)
@@ -379,10 +333,8 @@ pub fn folders_changed(gui: &Gui) {
 }
 
 pub fn stale(gui: &Gui, folder: Option<i64>) {
-    let stale = match folder {
-        Some(id) => gui.view_folders().contains(&id) || view::look(gui).borrow().sent.contains(&id) || !folders::query(gui).is_empty(),
-        None => gui.store.change_seq().is_ok_and(|seq| seq != own(gui).seq.get()),
-    };
+    let stale = loading::stale(&gui.store, folder, own(gui).seq.get(),
+        |id| gui.view_folders().contains(&id) || view::look(gui).borrow().sent.contains(&id), !folders::query(gui).is_empty());
     if !stale { return; }
     mark_dirty(gui);
     if folder.is_none() { gui.checks.notify(); }
@@ -424,12 +376,8 @@ pub fn forget(gui: &Gui, folders: Option<&HashSet<i64>>) {
 
 pub fn tick(gui: &Gui) -> Option<Instant> {
     let s = own(gui);
-    let checked = s.last.get().map_or_else(Instant::now, |at| at + CHECKS);
-    if Instant::now() >= checked && gui.checks_dirty.swap(false, Ordering::AcqRel) { s.dirty.set(true); }
-    if s.dirty.get() && !s.loading() && Instant::now() >= s.due() { refresh(gui); }
-    let refresh = (s.dirty.get() && !s.loading()).then(|| s.due());
-    let checks = gui.checks_dirty.load(Ordering::Acquire).then_some(checked);
-    refresh.into_iter().chain(checks).min()
+    if s.timing.ready(&s.dirty, s.loading(), &gui.checks_dirty) { refresh(gui); }
+    s.timing.deadline(s.dirty.get(), s.loading(), &gui.checks_dirty)
 }
 
 /// Read the first headers of all inboxes ahead of a click.
@@ -437,21 +385,14 @@ fn plan_warmup(gui: &Gui) {
     let (s, sort) = (own(gui), columns::sort(gui));
     s.forget(|k| k.sort != sort || k.threaded != gui.threaded.get());
     let Some(ascending) = date_order(sort) else { s.warm_queue.take(); return };
-    let cfg = gui.cfg();
-    let enabled: HashSet<_> = cfg.mailbox_names().collect();
-    let inboxes = gui.folder_state.list.borrow().iter()
-        .filter(|f| f.special.as_deref() == Some("inbox") && f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))
-        .map(|f| f.id).collect();
-    s.warm_queue.borrow_mut().plan(ascending, inboxes);
+    s.warm_queue.borrow_mut().plan_inboxes(ascending, &gui.cfg(), &gui.folder_state.list.borrow());
     // The first load comes before any other read.
     if s.context.borrow().is_some() { warm_next(gui); }
 }
 
 pub fn prefetch(gui: &Gui, id: i64) {
     if date_order(columns::sort(gui)).is_none() || gui.view_folders().contains(&id) { return; }
-    let cfg = gui.cfg();
-    if gui.folder_state.list.borrow().iter().any(|f| f.id == id && f.selectable && f.total > 0 && cfg.mailbox_names().any(|name| name == f.account)) {
-        own(gui).warm_queue.borrow_mut().hovered = Some(id);
+    if own(gui).warm_queue.borrow_mut().hover(id, &gui.cfg(), &gui.folder_state.list.borrow()) {
         warm_next(gui);
     }
 }
@@ -462,20 +403,11 @@ fn warm_next(gui: &Gui) {
     let Some(ascending) = date_order(columns::sort(gui)) else { return };
     // A shown list already read these folders into the same cache.
     let active = gui.view_folders();
-    let folders = loop {
-        let mut queued = s.warm_queue.borrow_mut().next_folders();
-        if queued.is_empty() { return; }
-        queued.retain(|id| !active.contains(id));
-        if !queued.is_empty() { break queued; }
-    };
+    let Some(folders) = s.warm_queue.borrow_mut().next_inactive(&active) else { return };
     let (cache, paths, weak) = (s.opening_cache.clone(), gui.paths.clone(), gui.weak());
     s.warming.set(true);
     runtime::spawn(async move {
-        let result = jobs::work("prefetch", move || -> anyhow::Result<()> {
-            let store = Store::open_reader(&paths)?;
-            for id in folders { cache.warm(&store, id, ascending)?; }
-            Ok(())
-        }).await;
+        let result = jobs::work("prefetch", move || loading::warm(&paths, &cache, folders, ascending)).await;
         let Some(g) = weak.upgrade() else { return };
         own(&g).warming.set(false);
         if let Ok(Err(e)) = result { log::debug!("Folder header prefetch: {e:#}"); }

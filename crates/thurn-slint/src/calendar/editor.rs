@@ -1,11 +1,12 @@
 //! Event editing shared by the calendar overlay and the standalone window.
+use thurn_app::events::lifecycle::{Change, Deletion, Reply, ANSWERS};
 use super::{dialogs, exchange, feed::{self, tz_name}, jobs, ui, window};
 use crate::{Gui, addresses::strings, windows::Frame};
 use jiff::{Timestamp, civil::{Date, DateTime, Time}};
 use slint::{Color, ComponentHandle, Global, Model, ModelRc, VecModel};
 use std::{cell::{Cell, RefCell}, collections::HashSet, rc::{Rc, Weak}};
 use thurn_app::{events::{layout::last_day, save::{self, Guests, Scope}, text::{ALERTS, hm, identities, meeting_notice, pattern_description, response_address, selected_repeat}}, jobs::Serial, runtime};
-use thurn_mail::{compose::{Addr, content_type_for, parse_addrs}, send::block_on};
+use thurn_mail::compose::{Addr, content_type_for, parse_addrs};
 use thurn_pim::{calendar::{self as cal, Alert, Calendar, Edit, Object, Occurrence, Repeat, TaskListId, Tz, input::typed_time}, graph_calendar::{self, EventAttachment}, invite::{self, Person}};
 use thurn_render::links::inspect;
 
@@ -681,85 +682,44 @@ impl Form {
         let (Some(source), Some(chosen)) = (source, chosen) else {
             return self.say("Calendar unavailable. Choose an available calendar before saving.");
         };
-        let cfg = g.cfg();
-        let target = |calendar: &Calendar| cfg.pim_account(&calendar.account).ok()
-            .map(|account| save::Target { cfg: cfg.as_ref().clone(), paths: g.paths.clone(), account, calendar: calendar.clone() });
-        let Some(from) = target(&source) else { return self.say("Calendar account unavailable.") };
-        let Some((mut o, occ)) = self.existing.clone() else {
-            return self.run("Saving", after, move || from.create(&edit, &guests, send));
+        let mut existing = self.existing.clone();
+        if let Some((obj, _)) = &mut existing { obj.graph.overwrite = w.get_overwrite(); }
+        let change = Change { existing, edit, scope, guests, send };
+        let job = match change.prepare(&g.cfg(), &g.paths, source, chosen) {
+            Ok(job) => job,
+            Err(err) => return self.say(err),
         };
-        o.graph.overwrite = w.get_overwrite();
-        if chosen.id == source.id {
-            return self.run("Saving", after, move || from.update(&o, &occ, edit, scope, &guests, send));
-        }
-        // A move takes the whole series.
-        let Some(to) = target(&chosen) else { return self.say("Calendar account unavailable.") };
-        if occ.recurring { cal::anchor_series_edit(&o, &occ, &mut edit); }
-        let exchange = graph_calendar::is_graph(&source);
-        o.graph.overwrite = exchange;
-        if exchange || occ.meeting && graph_calendar::is_graph(&chosen) {
-            let detail = if exchange {
-                "Exchange may delete newer changes to the original. The copy will no longer receive updates from the organizer."
-            } else {
-                "The meeting will be copied and the original deleted. The copy will no longer receive updates from the organizer."
-            };
-            if g.choose(frame, "Move this event?", detail, &["Cancel", "Move Anyway"], None).await != 1 { return; }
-        }
-        self.run("Moving", after, move || from.move_to(&to, &o, &occ.uid, &edit, &guests, send));
+        if let Some(detail) = job.warning()
+            && g.choose(frame, "Move this event?", detail, &["Cancel", "Move Anyway"], None).await != 1 { return; }
+        self.run(job.action(), after, move || job.run());
     }
 
     async fn delete(self: Rc<Self>) {
-        let (Some(g), Some((mut o, occ))) = (self.gui(), self.existing.clone()) else { return };
+        let (Some(g), Some((o, occ))) = (self.gui(), self.existing.clone()) else { return };
         let Some(calendar) = feed::calendar(&g, o.calendar) else { return };
-        let cfg = g.cfg();
-        let Ok(account) = cfg.pim_account(&calendar.account) else { return };
-        let exchange = graph_calendar::is_graph(&calendar);
-        let notify = !self.invited_me && self.had_people && !occ.recurring;
-        let buttons: &[&str] = if occ.recurring { &["Cancel", "This Occurrence", "This and Following", "Entire Series"] }
-            else if notify { &["Cancel", "Delete Only", "Delete and Notify"] }
-            else { &["Cancel", "Delete"] };
-        let mut detail = meeting_notice(&o, &occ, &calendar);
-        detail.push_str(if calendar.is_local() { "\nRemoved on this computer." } else { "\nRemoved from this calendar on all synced devices." });
-        if self.invited_me { detail.push_str("\nThis removes your copy. Use Decline to answer the organizer."); }
-        else if notify { detail.push_str("\nDelete and Notify sends a cancellation to the guests."); }
-        if exchange { detail.push_str("\nExchange may also delete newer changes."); }
-        let title = format!("{} {}?", if self.invited_me { "Remove your copy of" } else { "Delete" }, occ.summary);
-        let answer = g.choose(Some(&self.frame), &title, &detail, buttons, None).await;
-        if answer == 0 { return; }
-        o.graph.overwrite = exchange;
-        let paths = g.paths.clone();
-        self.run("Deleting", None, move || {
-            let name = &occ.summary;
-            if answer == 2 && occ.recurring {
-                return block_on(cal::end_series(&account, &paths, &calendar, &o, &occ)).map(|_| format!("Deleted {name} from this time on")).map_err(|e| format!("{e:#}"));
-            }
-            if answer == 2 {
-                block_on(invite::send_invitations(&cfg, &paths, &calendar, &o, &o.ical, &occ.uid, "CANCEL")).map_err(|e| format!("Not deleted: {e:#}"))?;
-                if exchange { return Ok(format!("Canceled {name}")); }
-            }
-            if answer == 1 && occ.recurring { block_on(cal::delete_one(&account, &paths, &calendar, &o, &occ)) }
-            else { block_on(cal::delete(&account, &paths, &calendar, &o)) }
-                .map(|_| format!("Deleted {name}")).map_err(|e| format!("{e:#}"))
-        });
+        let job = Deletion::new(o, occ, calendar, self.invited_me, self.had_people);
+        let answer = g.choose(Some(&self.frame), &job.title, &job.detail, &job.buttons, None).await;
+        let Some(choice) = job.choice(answer as usize) else { return };
+        let (cfg, paths) = (g.cfg(), g.paths.clone());
+        self.run("Deleting", None, move || job.run(&cfg, &paths, choice));
     }
 
     /// Reply to the organizer: accept, maybe or decline.
     async fn answer(self: Rc<Self>, i: usize) {
-        let (label, status) = [("Accept", "ACCEPTED"), ("Maybe", "TENTATIVE"), ("Decline", "DECLINED")][i];
+        let (label, status) = ANSWERS[i];
         let (Some(g), Some((o, occ))) = (self.gui(), self.existing.clone()) else { return };
         let Some(c) = feed::calendar(&g, o.calendar) else { return };
         if has_edits(&g) { return self.say("Save or discard your event changes before answering."); }
         let text: Option<String> = self.data().get_reply_notify().then(|| self.data().get_reply_comment().into());
         let (cfg, paths) = (g.cfg(), g.paths.clone());
-        if let (Some(instance), true) = (occ.instance, occ.recurring) {
-            let detail = format!("{}\n{label} · {} · {}", self.data().get_reply().context, occ.start.strftime("%a %-d %b %Y"),
-                if text.is_some() { "Email the organizer" } else { "No response email" });
-            match g.choose(Some(&self.frame), &format!("{} repeats.", occ.summary), &detail, &["Cancel", "This Occurrence", "Entire Series"], None).await {
-                0 => return,
-                1 => return self.run("Answering", None, move || block_on(invite::respond_one(&cfg, &paths, &o, &c, &occ.uid, instance, occ.end - occ.start, status, text.as_deref())).map_err(|e| format!("{e:#}"))),
-                _ => {}
+        let job = Reply { object:o, occurrence:occ, calendar:c, status, comment:text };
+        let one = if job.can_answer_one() {
+            let detail = format!("{}\n{label} · {} · {}", self.data().get_reply().context, job.occurrence.start.strftime("%a %-d %b %Y"),
+                if job.comment.is_some() { "Email the organizer" } else { "No response email" });
+            match g.choose(Some(&self.frame), &format!("{} repeats.", job.occurrence.summary), &detail, &["Cancel", "This Occurrence", "Entire Series"], None).await {
+                1 => true, 2 => false, _ => return,
             }
-        }
-        self.run("Answering", None, move || block_on(invite::respond(&cfg, &paths, &o, &c, status, text.as_deref())).map_err(|e| format!("{e:#}")));
+        } else { false };
+        self.run("Answering", None, move || job.run(&cfg, &paths, one));
     }
 }

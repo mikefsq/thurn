@@ -27,30 +27,14 @@ impl Gui {
 
     pub(crate) fn save_attachments_for(self: &Rc<Self>, parent: &gtk::Window, id: i64) {
         let parent = parent.clone();
-        let Some(raw) = self.message_bytes(id, false) else { return };
-        let items = thurn_store::attachments::list(&raw);
-        if items.is_empty() {
-            return self.set_status("this message has no attachments", false);
-        }
-        if items.iter().any(|a| a.on_server) {
-            self.message_bytes(id, true);
-            return;
-        }
+        let Some(batch) = self.attachment_batch(id) else { return };
         let g = self.clone();
         glib::spawn_future_local(async move {
             let dialog = gtk::FileDialog::builder().title("Save Attachments Into").modal(true).build();
             let Ok(dir) = dialog.select_folder_future(Some(&parent)).await else { return };
             let Some(dir) = dir.path() else { return };
-            let selection = format!("all {} attachments from this message", items.len());
-            let Some(raw) = g.confirm_attachment_access(raw, &parent, &selection, "Save").await else { return };
-            let mut saved = 0;
-            for a in &items {
-                match thurn_store::attachments::save(&raw, a.index, &dir) {
-                    Ok(_) => saved += 1,
-                    Err(e) => return g.set_status(&format!("{}: {e}", a.name), true),
-                }
-            }
-            g.set_status(&format!("saved {saved} attachment{} in {}", if saved == 1 { "" } else { "s" }, dir.display()), false);
+            let selection = batch.description();
+            g.export_attachments(batch, dir, async || crate::dialogs::confirm_unscanned(&parent, &selection, "Save").await).await;
         });
     }
 

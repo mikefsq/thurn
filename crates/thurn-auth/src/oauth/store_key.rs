@@ -1,5 +1,5 @@
 //! OAuth storage. Lock order: profile/config (when needed), refresh, credentials,
-//! vault. Check ownership before reading legacy entries for migration, backup or revocation.
+//! vault. Check ownership before reading legacy entries for migration or revocation.
 pub use crate::config::endpoints::storage_key as safe;
 use super::{REFRESH, Token, decode_token};
 use crate::{
@@ -306,33 +306,6 @@ impl Locked<'_> {
             secrets::delete("oauth", name)?;
         }
         Ok(None)
-    }
-
-    pub fn backup(&self, cfg: &Config) -> Result<BTreeMap<String, String>> {
-        let inv = Inventory::profile(self.paths, owners(cfg))?;
-        let mut out = BTreeMap::new();
-        for owner in owners(cfg) {
-            for key in Key::all(owner) {
-                let token = if let Some(current) = read(self.paths, &key)? {
-                    current.token
-                } else {
-                    let stem = key.legacy(owner);
-                    let name = format!("{stem}.json");
-                    let mut src = None;
-                    if inv.files.get(&Inventory::fold(&stem)).and_then(Option::as_ref) == Some(&key) {
-                        src = self.source(&name, true)?;
-                    }
-                    #[cfg(unix)]
-                    if src.is_none() && inv.ring.get(&stem).and_then(Option::as_ref) == Some(&key) {
-                        src = self.source(&name, false)?;
-                    }
-                    let Some(src) = src else { continue };
-                    src.token
-                };
-                out.insert(key.name(), serde_json::to_string(&Entry::fresh(&key, token))?);
-            }
-        }
-        Ok(out)
     }
 
     pub fn load(&self, owner: &str, key: &Key) -> Result<Token> {

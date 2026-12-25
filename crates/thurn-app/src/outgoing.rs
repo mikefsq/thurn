@@ -1,4 +1,7 @@
 //! Messages on their way out: the Undo Send queue, new drafts and templates.
+pub mod delivery;
+pub mod attachments;
+pub mod recovery;
 use crate::{App, compose::{self, Draft}, config::{ComposePrefs, Format, ReplyFormat}, runtime, sharing::{Mode, Settings}, sync::Cmd};
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc, time::{Duration, Instant}};
 
@@ -94,6 +97,17 @@ impl App {
             .or_else(|| self.cfg().mail_accounts().next().map(|a| a.name.clone()));
         if account.is_none() { self.set_status("Add a sending account in Account Settings to send mail.", false); }
         account
+    }
+
+    /// Always return an editable draft for review before an unsubscribe request.
+    pub fn unsubscribe_draft(&self, folder: i64, address: &str, subject: &str, body: &str) -> Option<anyhow::Result<Draft>> {
+        let account = self.mail_account_for(Some(folder))?;
+        Some(Draft::new(&self.cfg(), &account).map(|mut d| {
+            d.to = compose::parse_addrs(address);
+            d.subject = if subject.is_empty() { "unsubscribe" } else { subject }.to_owned();
+            if !body.is_empty() { d.body = body.to_owned(); }
+            d
+        }))
     }
 
     /// A new message from a mailto: link.

@@ -394,7 +394,7 @@ export component AccountPage inherits VerticalLayout {
     Tabs { }
     if Account.page == AccountPageKind.storage && Form.tab == "Account": StoragePage { }
     if Account.page == AccountPageKind.storage && Form.tab == "Shared Files": SharedFilesPage { }
-    if Account.page == AccountPageKind.storage && Form.tab == "Application Storage": ApplicationStoragePage { }
+    if Account.page == AccountPageKind.storage && Form.tab == "Sync & Backup": ApplicationStoragePage { }
     if Account.page == AccountPageKind.local: LocalPage { }
     if Account.page == AccountPageKind.dav: DavPage { }
     if root.mail && Form.tab == "Account": GeneralPage { }

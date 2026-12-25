@@ -3,7 +3,7 @@ use super::pane::{Pane, model, on};
 use crate::{clipboard::copy_text, ui::mail::{Link, Unsubscribe}};
 use slint::{Image, SharedString, StyledText};
 use std::{cell::RefCell, rc::Rc};
-use thurn_mail::compose::{Draft, ListInfo, parse_addrs, parse_mailto};
+use thurn_mail::compose::{ListInfo, parse_mailto};
 use thurn_render::{Kind, Rendered, links::inspect};
 
 #[derive(Default)]
@@ -18,11 +18,6 @@ pub fn connect(pane: &Rc<Pane>) {
     on!(pane, on_draft_unsubscribe, |p, i| p.draft_unsubscribe(i as usize));
 }
 
-fn openable(link: &thurn_render::Link) -> bool {
-    let scheme = link.target.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-    !link.host.is_empty() && matches!(scheme.as_deref(), Some("http" | "https"))
-}
-
 /// Leads with the parsed host, never with a part of the sender's text.
 fn card(link: &thurn_render::Link) -> Link {
     let host = if link.host.is_empty() { "No web host" } else { &link.host };
@@ -33,7 +28,7 @@ fn card(link: &thurn_render::Link) -> Link {
             else { format!("Link text: {}", thurn_base::terminal_text(&link.text, false)).into() },
         target: link.target.as_str().into(),
         unwrapped: if link.wrappers.is_empty() { SharedString::new() } else { format!("Unwrapped from {}", link.wrappers.join(", ")).into() },
-        can_open: openable(link),
+        can_open: link.is_web_target(),
     }
 }
 
@@ -64,7 +59,7 @@ impl Pane {
     fn open_link(&self, link: &Link) {
         let Some(g) = self.gui.upgrade() else { return };
         let link = inspect(0, "", &link.target);
-        if !openable(&link) { return; }
+        if !link.is_web_target() { return; }
         let target = link.target.clone();
         if link.warnings.is_empty() { return g.open_link_in(self.frame.upgrade().as_ref(), &target); }
         let (gui, frame) = (g.weak(), self.frame.clone());
@@ -91,14 +86,9 @@ impl Pane {
         let Some(g) = self.gui.upgrade() else { return };
         let (folder, way) = { let ways = self.links.ways.borrow(); (ways.0, ways.1.get(index).cloned()) };
         let Some((address, subject, body)) = way.as_deref().and_then(parse_mailto) else { return };
-        let Some(account) = g.mail_account_for(Some(folder)) else { return };
-        match Draft::new(&g.cfg(), &account) {
-            Ok(mut d) => {
-                d.to = parse_addrs(&address);
-                d.subject = if subject.is_empty() { "unsubscribe".into() } else { subject };
-                if !body.is_empty() { d.body = body; }
-                g.compose_draft(d);
-            }
+        let Some(draft) = g.unsubscribe_draft(folder, &address, &subject, &body) else { return };
+        match draft {
+            Ok(d) => g.compose_draft(d),
             Err(e) => g.status(&format!("{e:#}"), true),
         }
     }

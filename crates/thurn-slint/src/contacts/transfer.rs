@@ -105,7 +105,7 @@ impl AddressBook {
         let (me, cfg, paths) = (self.clone(), g.cfg(), g.paths.clone());
         spawn(async move {
             me.job("Importing contacts", move || {
-                thurn_mail::send::block_on(plan.apply(&paths, &cfg)).map(|n| format!("Imported {n} into {target}")).map_err(|e| format!("{e:#}"))
+                thurn_app::people::changes::import(&paths, &cfg, plan, &target)
             }, |_, _| {}).await;
         });
     }

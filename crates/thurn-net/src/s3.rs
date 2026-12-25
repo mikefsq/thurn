@@ -218,9 +218,21 @@ impl S3 {
     }
 }
 
-impl ObjectStore for S3 {
-    async fn list(&self, prefix: &str, size: Option<u64>, probe: bool) -> Result<BTreeSet<String>> {
-        let mut keys = BTreeSet::new();
+impl S3 {
+    /// Conditional HEAD on the shared change hint. ETags are opaque validators.
+    pub async fn validator(&self,key:&str,previous:Option<&str>)->Result<Option<String>>{
+        let mut fields=BTreeMap::new();
+        if let Some(tag)=previous {fields.insert("if-none-match",tag.to_owned());}
+        let r=self.request(Method::HEAD,key,"",&sha_hex(b""),fields).send().await.map_err(|e|e.without_url())?;
+        match r.status(){
+            reqwest::StatusCode::NOT_MODIFIED if previous.is_some()=>Ok(previous.map(str::to_owned)),
+            reqwest::StatusCode::NOT_FOUND=>Ok(None),
+            _=>Ok(checked(r)?.headers().get("etag").and_then(|e|e.to_str().ok()).map(str::to_owned)),
+        }
+    }
+
+    pub async fn inventory(&self, prefix:&str, size:Option<u64>,probe:bool)->Result<BTreeMap<String,Option<u64>>>{
+        let mut keys = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut token = String::new();
         loop {
@@ -257,7 +269,7 @@ impl ObjectStore for S3 {
                     continue;
                 }
                 let key = field(entry, "Key").context("Missing storage key")?;
-                keys.insert(key.to_owned());
+                keys.insert(key.to_owned(),field(entry,"Size").and_then(|v|v.parse().ok()));
             }
             if field(root, "IsTruncated") != Some("true") {
                 break;
@@ -271,6 +283,11 @@ impl ObjectStore for S3 {
             token = format!("continuation-token={}&", encode(next));
         }
         Ok(keys)
+    }
+}
+impl ObjectStore for S3 {
+    async fn list(&self,prefix:&str,size:Option<u64>,probe:bool)->Result<BTreeSet<String>>{
+        Ok(self.inventory(prefix,size,probe).await?.into_keys().collect())
     }
     async fn head(&self, key: &str) -> Result<BTreeMap<String, String>> {
         let r = checked(self.fetch(Method::HEAD, key, "").await?)?;

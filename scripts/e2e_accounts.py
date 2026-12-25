@@ -2,7 +2,7 @@
 
 Usage: python3 -I -u scripts/e2e_accounts.py
 """
-import os, shutil, sqlite3, sys, tempfile, tomllib
+import json, os, shutil, sqlite3, sys, tempfile, tomllib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -88,8 +88,13 @@ try:
     check(code != 0 and "wrong passphrase" in out, "wrong passphrase refused")
     code, out = run(other, "import", bundle, THURN_PASSPHRASE="correct horse battery")
     check(code == 0 and "Imported 1 account" in out, f"imported elsewhere → {out!r}")
+    restored = Path(other) / "config.toml"
+    text = restored.read_text()
+    auth = tomllib.loads(text)["account"][0]["auth"]
+    check(auth == {"method": "password"}, "password and credential command stay on the original device")
+    restored.write_text(text.replace("[account.auth]", f"[account.auth]\npassword_cmd = {json.dumps(PASSWORD_COMMAND)}", 1))
     code, out = run(other, "account", "test", "t")
-    check(code == 0, "imported account logs in")
+    check(code == 0, "imported account logs in after local credential setup")
     code, out = run(other, "import", bundle, THURN_PASSPHRASE="correct horse battery")
     check(code != 0 and "--force" in out, "import won't silently overwrite")
 
