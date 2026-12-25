@@ -145,7 +145,7 @@ async fn sync_tasks(acct:&Account,paths:&Paths,mode:SyncMode,mut outcome:crate::
         outcome.pending_pages += more.pending_pages;
     } else if let Some(s) = service.filter(|s| s.native_tasks()) {
         let mut refreshed = std::collections::HashSet::new();
-        let result = tasks::native::sync(acct,paths,s,&[],&mut refreshed).await;
+        let result = tasks::native::sync(acct,paths,s,&[],&mut refreshed,mode == SyncMode::Background).await;
         if !archiving && outcome.pending_pages == 0 && !refreshed.is_empty() {
             tasks::queue::flush(acct,paths,Some(&refreshed)).await?;
         }

@@ -535,6 +535,7 @@ async fn sync_folder(
     let mut reset_attempted = false;
     let mut visited = HashSet::new();
     let mut changes_checked = 0;
+    let mut last_hits = 0;
     let mut sparse_reads = 0;
     let mut headers_added = 0;
     // At most one page ahead. Dropping the set cancels outstanding work on error.
@@ -571,6 +572,7 @@ async fn sync_folder(
         let missing = properties.restore(store, fid, entries)?;
         if !missing.is_empty() {
             ctx.network.read(properties.fetch(&remote.graph, &folder.id, entries, missing, fresh)).await?;
+            properties.persist(store, fid)?;
         }
         // A normal baseline page only needs local indexing now. Sparse updates
         // and draft refreshes can still need Graph, so finish those pages first.
@@ -668,6 +670,9 @@ async fn sync_folder(
             changes_checked += entries.len();
         }
         store.cache_graph_properties(fid, &cache_rows)?;
+        let reused = properties.hits + properties.bulk_hits;
+        thurn_net::sync_stats::record(&ctx.acct.name, "Graph", 0, (reused - last_hits) as u64, entries.iter().filter(|m| m.get("@removed").is_none()).count() as u64, false);
+        last_hits = reused;
         if fresh {
             store.checkpoint_graph_baseline(fid, &seen, more.then_some(link.as_str()))?;
         }
@@ -715,6 +720,7 @@ async fn sync_folder(
         } else {
             tracked.idle_cursor = cursor.map(|saved| (saved, final_cursor));
         }
+        thurn_net::sync_stats::record(&ctx.acct.name, "Graph", 0, 0, 0, true);
         log::debug!(account = ctx.acct.name.as_str(), folder = folder.name.as_str(); "Graph mail: no changes; cursor current");
         return Ok(false);
     }
@@ -732,6 +738,7 @@ async fn sync_folder(
         s.set_state(&ctx.acct.name, &policy_key, Some(&policy))?;
         s.set_state(&ctx.acct.name, &key, Some(&final_cursor))
     })?;
+    thurn_net::sync_stats::record(&ctx.acct.name, "Graph", 0, 0, 0, !fresh);
     Ok(true)
 }
 

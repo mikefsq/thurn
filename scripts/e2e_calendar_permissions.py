@@ -18,7 +18,25 @@ class Graph(QuietHandler):
         assert self.headers["Authorization"] == "Bearer fixture"
         path = urlsplit(self.path).path
         self.server.calls.append(path)
-        if path == "/v1.0/me/todo/lists":
+        if path == "/v1.0/me/contactFolders":
+            rows = [dict(id="extra", displayName="Other")]
+        elif path == "/v1.0/me/contacts/delta":
+            return self.send(405)
+        elif path == "/v1.0/me/contacts":
+            rows = [dict(id="home", displayName="Home")]
+        elif path.lower() == "/v1.0/me/contactfolders/extra/contacts/delta":
+            base = f"http://127.0.0.1:{self.server.server_port}{path.replace('Folders','folders')}"
+            if "cursor" not in self.path:
+                self.server.baselines += 1
+                return self.reply({"value": [dict(id="a", displayName="A")], "@odata.deltaLink": base+"?cursor=1"})
+            if self.server.contact_mode == "expired":
+                return self.send(410)
+            if "page=2" in self.path:
+                if self.server.contact_mode == "bad":
+                    return self.reply({"value": []})
+                return self.reply({"value": [dict(id="b", displayName="B")], "@odata.deltaLink": base+"?cursor=2"})
+            return self.reply({"value": [{"id":"a", "@removed": {}}], "@odata.nextLink": base+"?cursor=1&page=2"})
+        elif path == "/v1.0/me/todo/lists":
             rows = [dict(id="work", displayName="Errands", isOwner=True, wellknownListName="none")]
             rows.extend(self.server.extra_lists)
         elif path == "/v1.0/me/todo/lists/extra/tasks":
@@ -162,6 +180,7 @@ receive = true
 [account.auth]
 method = "oauth2"
 provider = "microsoft"
+[account.dav]
 [account.cal]
 ''')
     cfg.chmod(0o600)
@@ -179,6 +198,22 @@ provider = "microsoft"
     server.refused = False
     server.extra_lists, server.extra_tasks = [], []
     server.calls = []
+    server.contact_mode, server.baselines = "initial", 0
+
+    def contacts(mode, ok=True):
+        server.contact_mode = mode
+        code, out = run(home, "contacts", "sync", cli=binary, env=env)
+        assert (code == 0) == ok, out
+        with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+            return {url.rsplit("/", 1)[-1] for url, in db.execute("SELECT url FROM cards")}
+
+    assert contacts("initial") == {"a", "home"}
+    assert contacts("bad", ok=False) == {"a", "home"}
+    assert contacts("update") == {"b", "home"}
+    assert contacts("expired") == {"a", "home"}
+    assert server.baselines == 2 and server.calls.count("/v1.0/me/contacts/delta") == 1
+    print("PASS Graph contacts delta, incomplete pages, removal, reset and unsupported fallback")
+    server.calls.clear()
     server.forbidden = False
     server.calendars = [
         dict(id="owner", name="Mine", isDefaultCalendar=True, owner={"address": "me@o365.example"}, canEdit=True, canShare=True),

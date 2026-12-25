@@ -28,6 +28,7 @@ pub(crate) trait ContactBackend: Sync {
 
 /// Complete folder and contact listings. CardDAV syncs through `dav_sync` instead.
 pub(crate) trait ContactFolders: Sync {
+    async fn delta(&self, _folder: &str, _token: &str) -> Result<Option<crate::graph_contacts::ContactChanges>> { Ok(None) }
     fn folders(&self) -> impl Future<Output = Result<Vec<(String, Option<String>)>>> + Send;
     fn list(&self, folder: &str) -> impl Future<Output = Result<Vec<Stored>>> + Send;
 }
@@ -60,6 +61,9 @@ impl ContactBackend for Graph {
 }
 
 impl ContactFolders for Graph {
+    async fn delta(&self, folder: &str, token: &str) -> Result<Option<crate::graph_contacts::ContactChanges>> {
+        self.contact_delta(folder,token).await
+    }
     async fn folders(&self) -> Result<Vec<(String, Option<String>)>> { Graph::folders(self).await }
     async fn list(&self, folder: &str) -> Result<Vec<Stored>> { Graph::list(self, folder).await }
 }

@@ -75,7 +75,7 @@ impl TaskWindow {
         me.layout();
         me.watch();
         meetings::check(gui);
-        gui.calendar_sync.request();
+        gui.calendar_sync.request_view();
         Ok(me)
     }
 

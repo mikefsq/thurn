@@ -56,7 +56,9 @@ pub fn show(g: &Gui) {
     reload(g);
     frame.present();
     let cfg = g.cfg();
-    if !cal::accounts(&cfg).is_empty() || !cfg.subscriptions.is_empty() { jobs::sync(g); }
+    if (!cal::accounts(&cfg).is_empty() || !cfg.subscriptions.is_empty()) && g.calendar_sync.request_view() {
+        status(g, if g.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
+    }
 }
 
 /// Read calendars again and draw everything.

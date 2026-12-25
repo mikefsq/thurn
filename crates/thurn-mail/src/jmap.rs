@@ -54,7 +54,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
+#[cfg(test)] use tokio::time::sleep;
 
 const GET_CHUNK: usize = 400;
 const QUERY_PAGE: usize = 1000;

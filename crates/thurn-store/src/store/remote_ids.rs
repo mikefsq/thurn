@@ -26,6 +26,24 @@ impl Store {
         })
     }
 
+    /// Save the bulk projection against existing immutable IDs before the
+    /// first delta page is committed. A restart can then reuse future pages.
+    pub fn prime_graph_properties<'a>(&self, folder: i64, rows: impl Iterator<Item=(&'a str, &'a str, &'a str)>) -> Result<usize> {
+        self.transaction(|s| {
+            let mut insert = s.db.prepare_cached(
+                "INSERT INTO graph_message_properties(folder_id,uid,version,properties)
+                 SELECT folder_id,uid,?3,?4 FROM remote_ids WHERE folder_id=?1 AND rid=?2
+                 ON CONFLICT(folder_id,uid) DO UPDATE SET version=excluded.version, properties=excluded.properties
+                 WHERE version<>excluded.version OR properties<>excluded.properties"
+            )?;
+            let mut changed = 0;
+            for (rid, version, properties) in rows {
+                changed += insert.execute(params![folder, rid, version, properties])?;
+            }
+            Ok(changed)
+        })
+    }
+
     pub fn uid_for_existing(&self, folder: i64, rid: &str) -> Result<Option<u32>> {
         Ok(self.db.query_row(
             "SELECT uid FROM remote_ids WHERE folder_id=?1 AND rid=?2",

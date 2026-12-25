@@ -276,6 +276,7 @@ impl Graph {
         let resource = resource(url);
         for attempt in 0..6 {
             let permit = self.budget.acquire(cost, scan).await;
+            crate::sync_stats::record(account, "Graph", cost as u64, 0, 0, false);
             log::debug!(account; "Graph {method} resource={resource} attempt={}", attempt + 1);
             let token = self.token.read().unwrap().clone();
             let mut req = self.http.request(method.clone(), url).bearer_auth(&token);

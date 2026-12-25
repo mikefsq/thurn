@@ -60,8 +60,11 @@ async fn sync_with(acct: &Account, paths: &Paths, c: &CollectionApi) -> Result<u
     let state = field(&initial, "state")?;
     let stamp = json!([c.account, field(&books, "state")?, state]).to_string();
     if previous.as_ref() == Some(&stamp) {
+        log::debug!(account = acct.name.as_str(); "JMAP contacts: skip; reason=address book and card states unchanged");
         return Ok(0);
     }
+    let reason = if previous.is_none() { "initial discovery" } else { "address book or card state changed" };
+    log::debug!(account = acct.name.as_str(); "JMAP contacts: snapshot; reason={reason}");
     let cards = c.snapshot("ContactCard", state).await?;
     store.transaction(|s| {
         ensure!(

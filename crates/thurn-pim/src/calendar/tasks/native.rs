@@ -24,7 +24,7 @@ impl Api {
     async fn connect(a: &Account, p: &Paths, s: Service) -> Result<Self> {
         ensure!(task_service(a) == Some(s), "Task provider changed");
         Ok(match s {
-            GoogleTasks => Self::Google(google::Api::connect(GOOGLE, crate::oauth::access_token(a, p).await?)?),
+            GoogleTasks => Self::Google(google::Api::connect(GOOGLE, crate::oauth::access_token(a, p).await?)?.for_account(&a.name)),
             GraphTasks => Self::Graph(Graph::for_account(a, crate::oauth::graph_tasks_token(a, p).await?)?),
             JmapTasks => {
                 let j = CollectionApi::connect(a, p, TASKS).await?;
@@ -139,7 +139,16 @@ impl Api {
 /// A partial sync can still deliver changes for fully refreshed lists.
 /// Targeted refreshes after a write must not depend on an unrelated list.
 async fn refresh(a: &Account, p: &Paths, s: Service, targets: &[&Calendar]) -> Result<()> {
-    sync(a, p, s, targets, &mut HashSet::new()).await.map(drop)
+    sync(a, p, s, targets, &mut HashSet::new(), false).await.map(drop)
+}
+
+fn recent_check(stamp: Option<&str>, now: i64) -> bool {
+    stamp.and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|t| (0..600).contains(&now.saturating_sub(t)))
+}
+
+fn quiet_delta(passive: bool, batch: &changes::Batch) -> bool {
+    passive && !batch.full && batch.rows.is_empty() && batch.removed.is_empty()
 }
 
 pub(in crate::calendar) async fn sync(
@@ -148,6 +157,7 @@ pub(in crate::calendar) async fn sync(
     s: Service,
     targets: &[&Calendar],
     refreshed: &mut HashSet<i64>,
+    background: bool,
 ) -> Result<usize> {
     let api = match Api::connect(a, p, s).await? {
         Api::Graph(g) if targets.is_empty() => Api::Graph(g.background()),
@@ -155,53 +165,82 @@ pub(in crate::calendar) async fn sync(
     };
     let store = Store::open(p)?;
     let mut lists = Vec::new();
-    let mut keep = vec![];
-    let mut seen = HashSet::new();
+    let account = a.name.as_str();
+    let now = Timestamp::now().as_second();
+    let prefix = api.prefix();
+    let stamp = format!("tasks.listed.{prefix}");
+    let recent = |key: &str| -> Result<bool> {
+        Ok(recent_check(store.state(account, key)?.as_deref(), now))
+    };
+    // Manual checks, queued writes and post-write refreshes must revalidate permissions.
+    let passive = background && targets.is_empty() && !store.has_task_operations(account)?;
     let mut failure = None;
-    let mut complete = true;
-    let items = api.lists().await?;
-    let duplicates: HashSet<_> = items
-        .iter()
-        .filter_map(|v| v["id"].as_str())
-        .filter(|id| !seen.insert(*id))
-        .collect();
-    for item in &items {
-        let description = if item["id"].as_str().is_some_and(|id| duplicates.contains(id)) {
-            Err(anyhow::anyhow!("Repeated task list"))
-        } else {
-            api.describe(s, item)
-        };
-        let mut list = match description {
-            Ok(l) => l,
-            Err(e) => {
-                complete = false;
-                if targets.is_empty() || targets.iter().any(|c| api.list(c).ok() == item["id"].as_str()) {
-                    failure.get_or_insert(e);
-                }
-                continue;
+    if passive && recent(&stamp)? {
+        for row in store.calendars()? {
+            if row.account == account && row.details.service == s && row.sync_enabled
+                && row.details.subscribed != Some(false) && row.details.rights.read == Some(true)
+                && let Some(id) = row.url.strip_prefix(&prefix).map(str::to_owned)
+            {
+                segment(&id)?;
+                lists.push((row, id));
             }
-        };
-        if s == GraphTasks {
-            list.details.task_extensions = store.state(&a.name, &graph_tree::setting(&list.url))?.is_some();
-        }
-        let (id, enabled) = store.discover_calendar(&a.name, &list, "")?;
-        keep.push(id);
-        if enabled
-            && list.subscribed
-            && list.details.rights.read == Some(true)
-            && (targets.is_empty() || targets.iter().any(|c| c.id == id))
-        {
-            let row = store
-                .calendars()?
-                .into_iter()
-                .find(|c| c.id == id)
-                .context("Task list disappeared")?;
-            lists.push((row, field(item, "id")?.to_owned()));
         }
     }
-    // A malformed discovery response is never authority to prune a list.
-    if complete {
-        store.prune_service(&a.name, s, keep)?;
+    if lists.is_empty() {
+        let reason = if passive { "empty or expired cache" } else { "explicit refresh or writes" };
+        log::info!(account; "Tasks {s:?}: discover lists; reason={reason}");
+        let mut keep = vec![];
+        let mut seen = HashSet::new();
+        let mut complete = true;
+        let items = api.lists().await?;
+        let duplicates: HashSet<_> = items
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .filter(|id| !seen.insert(*id))
+            .collect();
+        for item in &items {
+            let description = if item["id"].as_str().is_some_and(|id| duplicates.contains(id)) {
+                Err(anyhow::anyhow!("Repeated task list"))
+            } else {
+                api.describe(s, item)
+            };
+            let mut list = match description {
+                Ok(l) => l,
+                Err(e) => {
+                    complete = false;
+                    if targets.is_empty() || targets.iter().any(|c| api.list(c).ok() == item["id"].as_str()) {
+                        failure.get_or_insert(e);
+                    }
+                    continue;
+                }
+            };
+            if s == GraphTasks {
+                list.details.task_extensions = store.state(&a.name, &graph_tree::setting(&list.url))?.is_some();
+            }
+            let (id, enabled) = store.discover_calendar(&a.name, &list, "")?;
+            keep.push(id);
+            if enabled
+                && list.subscribed
+                && list.details.rights.read == Some(true)
+                && (targets.is_empty() || targets.iter().any(|c| c.id == id))
+            {
+                let row = store
+                    .calendars()?
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .context("Task list disappeared")?;
+                lists.push((row, field(item, "id")?.to_owned()));
+            }
+        }
+        // A malformed discovery response is never authority to prune a list.
+        if complete {
+            store.prune_service(&a.name, s, keep)?;
+            store.set_state(account, &stamp, Some(&now.to_string()))?;
+        } else {
+            store.set_state(account, &stamp, None)?;
+        }
+    } else {
+        log::debug!(account; "Tasks {s:?}: reuse lists; reason=recent discovery lists={}", lists.len());
     }
     let mut n = 0;
     let shared = if let Api::Jmap(j) = &api
@@ -220,6 +259,7 @@ pub(in crate::calendar) async fn sync(
     for (r, key) in lists {
         let result: Result<usize> = async {
             let fetched;
+            let mut checked_tree = None;
             let (batch, next) = if let Some(page) = &shared {
                 page
             } else {
@@ -233,7 +273,15 @@ pub(in crate::calendar) async fn sync(
                         log::info!(account = a.name.as_str(); "Graph tasks list {}: full={} reason={reason} updates={} removals={}",
                             r.id, batch.full, batch.rows.len(), batch.removed.len());
                         if r.details.task_extensions {
-                            graph_tree::expand(g, &store, &r, &key, &mut batch).await?;
+                            let tree = format!("tasks.tree.{}", r.id);
+                            // Extension-only edits may not be in delta. Bound reuse and
+                            // recheck immediately after a change, write or manual sync.
+                            if quiet_delta(passive, &batch) && recent(&tree)? {
+                                log::debug!(account; "Graph tasks list {}: reuse hierarchy; reason=empty delta and recent extension check", r.id);
+                            } else {
+                                graph_tree::expand(g, &store, &r, &key, &mut batch).await?;
+                                checked_tree = Some(tree);
+                            }
                         }
                         (batch, next)
                     }
@@ -243,7 +291,11 @@ pub(in crate::calendar) async fn sync(
             };
             // Each list and its cursor commit together. Divergent JMAP cursors
             // force a fresh account snapshot on the next pass.
-            changes::apply(&store, &r, &key, batch, next)
+            let count = changes::apply(&store, &r, &key, batch, next)?;
+            if let Some(tree) = checked_tree { store.set_state(account, &tree, Some(&now.to_string()))?; }
+            log::debug!(account; "Tasks {s:?} list {}: reason={} updates={} removed={} changed={count}",
+                r.id, if batch.full { "initial or expired cursor" } else { "saved cursor" }, batch.rows.len(), batch.removed.len());
+            Ok(count)
         }
         .await;
         match result {
@@ -257,6 +309,7 @@ pub(in crate::calendar) async fn sync(
         }
     }
     if let Some(err) = failure {
+        store.set_state(account, &stamp, None)?;
         return Err(err);
     }
     ensure!(
@@ -588,6 +641,25 @@ pub(super) async fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recent_quiet_background_checks_can_skip_tree_discovery() {
+        assert!(recent_check(Some("401"), 1000));
+        for stamp in [None, Some("invalid"), Some("1001"), Some("400")] {
+            assert!(!recent_check(stamp, 1000));
+        }
+        let mut batch = changes::Batch::default();
+        assert!(quiet_delta(true, &batch));
+        assert!(!quiet_delta(false, &batch));
+        batch.full = true;
+        assert!(!quiet_delta(true, &batch));
+        batch.full = false;
+        batch.rows.insert("a".into(), json!({}));
+        assert!(!quiet_delta(true, &batch));
+        batch.rows.clear();
+        batch.removed.insert("b".into());
+        assert!(!quiet_delta(true, &batch));
+    }
 
     #[test]
     fn missing_graph_parent_is_preserved_until_explicit_repair() -> Result<()> {

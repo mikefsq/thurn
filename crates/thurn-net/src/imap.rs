@@ -25,6 +25,7 @@ pub type Conn = Session<Box<dyn Io>>;
 pub struct Connected {
     pub session: Conn,
     pub condstore: bool,
+    pub qresync: bool,
     pub objectid: bool,
     pub idle: bool,
     /// Fall back to COPY and expunge when the server lacks RFC 6851 MOVE.
@@ -133,6 +134,7 @@ async fn authenticate_guarded(acct: &Account, login: String, client: Client<Box<
     }
     Ok(Connected {
         condstore: caps.has_str("CONDSTORE") || caps.has_str("QRESYNC"),
+        qresync: caps.has_str("QRESYNC") && caps.has_str("ENABLE"),
         objectid: caps.has_str("OBJECTID"),
         idle: caps.has_str("IDLE"),
         move_cmd: caps.has_str("MOVE"),

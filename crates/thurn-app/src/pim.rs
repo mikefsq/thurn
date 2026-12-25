@@ -80,6 +80,9 @@ impl App {
             // Its worker has dropped response bodies on both success and failure.
             app.engine.pim_sync_finished();
             let (mut lines, elsewhere, retry, batch) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false, Default::default()));
+            if !retry && !lines.iter().any(|(_, err)| *err) && batch.successful() {
+                app.calendar_sync.succeeded();
+            }
             app.calendar_sync.finish(retry);
             if retry {
                 let delay = app.calendar_sync.retry_in().unwrap_or_default();

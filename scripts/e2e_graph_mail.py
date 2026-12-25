@@ -88,7 +88,7 @@ class Mailbox(QuietHandler):
             if path == "saved-cursor" and self.server.expire:
                 self.server.expire = False
                 return self.reply(410, {})
-            if path in ("mailFolders/F/messages/delta", "saved-cursor", "second-page"):
+            if path in ("mailFolders/F/messages/delta", "saved-cursor", "second-page", "recovered"):
                 rows = []
                 for k in BULK_IDS:
                     key = "2" if k == self.server.changed else "1"
@@ -98,6 +98,13 @@ class Mailbox(QuietHandler):
                     else:
                         row["changeKey"] = key
                     rows.append(row)
+                if path == "second-page":
+                    return self.reply(200, {"value": rows[:50], "@odata.nextLink": link+"recovered"})
+                if path == "recovered":
+                    if self.server.interrupt:
+                        self.server.interrupt = False
+                        return self.reply(400, {"error": {"message": "interrupted"}})
+                    rows = rows[50:]
                 return self.reply(200, {"value": rows, "@odata.deltaLink": link+"saved-cursor"})
             if path == "mailFolders/F/messages":
                 assert "$expand" in query and query["$select"] == ["id,changeKey"]
@@ -274,12 +281,12 @@ def property_cache(cli_path):
         server.changed, server.expire, server.legacy = None, False, False
         env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2", THURN_LOG="info")
 
-        def cli(*args):
+        def cli(*args, ok=True):
             Mailbox.requests.clear()
             Mailbox.batches.clear()
             result = subprocess.run([cli_path, *args], env=env, capture_output=True, text=True,
                                     stdin=subprocess.DEVNULL, timeout=scaled(30))
-            assert result.returncode == 0, (result.stdout, result.stderr)
+            assert (result.returncode == 0) == ok, (result.stdout, result.stderr)
             return [p for p, _ in Mailbox.requests]
 
         cli("account", "add", "me@example.test", "--name", "exchange", "--provider", "microsoft",
@@ -302,12 +309,15 @@ def property_cache(cli_path):
             db.execute("DELETE FROM graph_message_properties WHERE folder_id=?", (folder,))
             db.execute("INSERT INTO graph_baselines VALUES(?,?,?,?)",
                        (folder, "F", "All", f"http://127.0.0.1:{server.server_port}/v1.0/me/second-page"))
-        requests = cli("sync", "--once")
+        server.interrupt = True
+        requests = cli("sync", "--once", ok=False)
         assert "second-page" in requests and requests.count(projection) == 1, requests
         with sqlite3.connect(Path(home) / "data/thurn.db") as db:
             cached = db.execute("SELECT count(*) FROM graph_message_properties WHERE folder_id=?", (folder,)).fetchone()[0]
         reads = sum(len(batch["requests"]) for batch in Mailbox.batches)
         assert (reads, cached) == (0, len(BULK_IDS)), (reads, cached)
+        requests = cli("sync", "--once")
+        assert "recovered" in requests and projection not in requests and not Mailbox.batches, requests
         server.changed = BULK_IDS[0]
         assert projection not in cli("sync", "--once")
         assert sum(len(batch["requests"]) for batch in Mailbox.batches) == 1
@@ -315,7 +325,7 @@ def property_cache(cli_path):
         print("PASS upgraded Graph checkpoint, matching ETags and persistent cache after edit")
         log = (Path(home) / "data/thurn.log").read_text(encoding="utf-8")
         for entry in ("reason=cold baseline", "reason=HTTP 410", "metadata_hits=97", "individual_reads=1",
-                      "reason=resume saved page", "etag_only=97", "bulk_hits=97", "bulk_version_misses=0"):
+                      "reason=resume saved page", "etag_only=50", "bulk_hits=50", "metadata_hits=47", "bulk_version_misses=0"):
             assert entry in log, entry
         assert "saved-cursor" not in log and "Boîte de réception" not in log
         print("PASS Graph metadata projection, version reuse after 410, one changed item and private sync log")

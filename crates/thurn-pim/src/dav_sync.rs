@@ -83,6 +83,7 @@ async fn run(source: &impl SyncSource, store: &Store, kind: Kind, id: i64, col: 
     let mut state = store.dav_state(kind, id)?;
     if !state.listing && state.cont.is_empty() && !col.ctag.is_empty() && col.ctag == state.ctag
         && (col.sync_token.is_empty() || col.sync_token == state.token) {
+        log::debug!("DAV {kind:?} collection {id}: skip; reason=unchanged collection state");
         return Ok(());
     }
     let start = std::time::Instant::now();
@@ -105,6 +106,9 @@ async fn run(source: &impl SyncSource, store: &Store, kind: Kind, id: i64, col: 
         let want: Vec<_> = delta.changed.iter()
             .filter(|(url, etag)| previous.etags.get(url) != Some(etag))
             .map(|(url, _)| url.clone()).collect();
+        let reason = if token.is_empty() { "no sync token" } else if delta.complete { "listing fallback" } else { "saved sync token" };
+        log::debug!("DAV {kind:?} collection {id}: reason={reason} page={} entries={} etag_hits={} requested={} removed={}",
+            pages + 1, delta.changed.len(), delta.changed.len()-want.len(), want.len(), delta.gone.len());
         let (items, vanished) = source.fetch(&want).await?;
         let more = delta.truncated;
         let Some(changed) = apply(store, kind, id, &col.ctag, previous, Changes { delta, items, vanished, cont })? else {

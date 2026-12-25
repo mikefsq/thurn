@@ -49,6 +49,8 @@ pub struct PimResult {
 }
 
 impl PimBatch {
+    pub(crate) fn successful(&self) -> bool { self.0.iter().all(|r| !r.pending && r.result.is_ok()) }
+
     pub fn add(&mut self, key: String, result: anyhow::Result<crate::SyncOutcome>) -> bool {
         let pending = match &result {
             Err(e) => crate::sync::network::interrupted(e),

@@ -79,10 +79,11 @@ pub struct Client {
     pub base: Url,
     pub account: String,
     cache: Arc<Cache>,
+    pub gate: crate::request_gate::Gate,
 }
 
 impl Client {
-    pub(super) async fn discover(base: Url, creds: Credentials) -> Result<Self> {
+    pub(super) async fn discover(base: Url, creds: Credentials, account_name: &str) -> Result<Self> {
         let auth = match creds {
             Credentials::Basic(value) => format!("Basic {value}"),
             Credentials::Bearer(value) => format!("Bearer {value}"),
@@ -112,7 +113,8 @@ impl Client {
                 }
             }))
             .build()?;
-        let (session, calendars) = load_session(&http, &base)
+        let gate = crate::request_gate::Gate::shared("JMAP", account_name, &base.origin().ascii_serialization());
+        let (session, calendars) = load_session(&http, &base, &gate)
             .await
             .with_context(|| format!("connecting to JMAP server {base}"))?;
         let account = primary(&session, MAIL).unwrap_or_default().to_owned();
@@ -121,6 +123,7 @@ impl Client {
             headers,
             base,
             account,
+            gate,
             cache: Arc::new(Cache {
                 snapshot: RwLock::new(Snapshot {
                     calendars,
@@ -185,7 +188,7 @@ impl Client {
             return Ok(session);
         }
         let old = self.session();
-        let (new, calendars) = load_session(&self.http, &self.base).await?;
+        let (new, calendars) = load_session(&self.http, &self.base, &self.gate).await?;
         if old.username() != new.username()
             || old
                 .primary_accounts()
@@ -241,7 +244,9 @@ impl Client {
         let url = session.upload_url().replace("{accountId}", &self.account);
         use crate::transfer::{self, UPLOAD_STALL, RESPONSE_WAIT};
         let req = self.http.post(url).header(header::CONTENT_TYPE, "application/octet-stream");
+        let _slot = self.gate.acquire().await;
         let response = transfer::send_upload(req, raw.into(), UPLOAD_STALL, RESPONSE_WAIT).await?;
+        self.gate.observe(&response, 0);
         // Error responses can also stall while jmap-client reads their details.
         let response = tokio::time::timeout(TIMEOUT, Jmap::handle_error(response)).await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Upload error response timed out"))??;
@@ -256,8 +261,14 @@ impl Client {
         let url = session.event_source_url()
             .replace("{closeafter}", "no")
             .replace("{ping}", &PING.to_string());
-        let subscribe = |types| self.http.get(url.replace("{types}", types))
-            .header(header::ACCEPT, "text/event-stream").send();
+        // A long-lived event stream only holds a slot during setup.
+        let subscribe = async |types: &str| {
+            let _slot = self.gate.acquire().await;
+            let response = self.http.get(url.replace("{types}", types))
+                .header(header::ACCEPT, "text/event-stream").send().await?;
+            self.gate.observe(&response, 0);
+            Ok::<_, reqwest::Error>(response)
+        };
         let cap = CALENDARS;
         if calendars && url.contains("{types}") && session.capability(cap).is_some()
             && session.accounts().any(|id| session.account(id).is_some_and(|a| a.capability(cap).is_some()))
@@ -279,10 +290,10 @@ fn primary<'a>(session: &'a Session, capability: &str) -> Option<&'a str> {
         .map(|(_, id)| id.as_str())
 }
 
-async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result<(Session, std::collections::HashMap<String, CalendarAccount>)> {
+async fn load_session(http: &reqwest::Client, base: &Url, gate: &crate::request_gate::Gate) -> jmap_client::Result<(Session, std::collections::HashMap<String, CalendarAccount>)> {
     let mut url = base.clone();
     url.set_path("/.well-known/jmap");
-    let raw: Value = fetch(http.get(url)).await?;
+    let raw: Value = fetch(http.get(url),gate).await?;
     let calendars = calendar_accounts(&raw);
     let session: Session = serde_json::from_value(raw)?;
     for (name, endpoint) in [
@@ -300,8 +311,11 @@ async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result
     Ok((session, calendars))
 }
 
-async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> jmap_client::Result<T> {
-    let response = Jmap::handle_error(request.timeout(TIMEOUT).send().await?).await?;
+async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder, gate: &crate::request_gate::Gate) -> jmap_client::Result<T> {
+    let _slot = gate.acquire().await;
+    let response = request.timeout(TIMEOUT).send().await?;
+    gate.observe(&response, 0);
+    let response = Jmap::handle_error(response).await?;
     Ok(serde_json::from_slice(&limited(response).await?)?)
 }
 
@@ -365,16 +379,12 @@ impl Client {
         if calls.len() > core.max_calls_in_request() || payload.len() > core.max_size_request() {
             return Ok(None);
         }
-        let response = Jmap::handle_error(
-            self.http
-                .post(session.api_url())
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(payload)
-                .timeout(timeout)
-                .send()
-                .await?,
-        )
-        .await?;
+        let _slot = self.gate.acquire().await;
+        let response = self.http.post(session.api_url())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload).timeout(timeout).send().await?;
+        self.gate.observe(&response, 0);
+        let response = Jmap::handle_error(response).await?;
         let reply: Response<SingleMethodResponse<R>> =
             serde_json::from_slice(&limited(response).await?)?;
         self.observe(session, reply.session_state());

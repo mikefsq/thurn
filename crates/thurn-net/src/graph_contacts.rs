@@ -16,6 +16,20 @@ pub struct Stored {
     pub data: String,
 }
 
+pub struct ContactChanges {
+    pub full: bool,
+    pub token: String,
+    // Graph may report the same item on multiple pages. Last entry wins.
+    pub rows: std::collections::HashMap<String, Option<Stored>>,
+}
+
+impl ContactChanges {
+    pub fn listing(items: Vec<Stored>) -> Self {
+        Self { full: true, token: String::new(),
+            rows: items.into_iter().map(|item| (item.url.clone(), Some(item))).collect() }
+    }
+}
+
 /// Retain folders with IDs even when their names are missing, so sync preserves cached cards.
 fn folder_entries(items: &[Value]) -> Vec<(String, Option<String>)> {
     items
@@ -41,12 +55,62 @@ impl Graph {
         Ok(out)
     }
 
+    /// Accept a snapshot only after receiving a final valid delta link.
+    pub async fn contact_delta(&self, folder: &str, cursor: &str) -> Result<Option<ContactChanges>> {
+        let endpoint = format!("{folder}/delta");
+        let valid = |url: &str| crate::graph::on_graph(url, &base())
+            && url.split('?').next().is_some_and(|path| {
+                // Graph can change contactFolders to contactfolders in a nextLink.
+                let path = path.replace("/me/contactfolders/", "/me/contactFolders/");
+                path == endpoint || path == format!("{folder}/microsoft.graph.delta")
+            });
+        let mut full = cursor.is_empty() || !valid(cursor);
+        let first = format!("{endpoint}?$select={SELECT}");
+        let mut url = if full { first.clone() } else { cursor.to_owned() };
+        let mut visited = std::collections::HashSet::new();
+        let mut rows = std::collections::HashMap::new();
+        loop {
+            anyhow::ensure!(visited.insert(url.clone()), "Repeated Graph contact page");
+            let page = match self.call(Operation::Get, &url, None, None).await {
+                Ok((_, page)) => page,
+                Err(e) => match e.downcast_ref::<reqwest::StatusCode>().map(|s| s.as_u16()) {
+                    Some(400 | 410) if !full => {
+                        log::warn!("Graph contacts: reset; reason=cursor rejected");
+                        full = true;
+                        url = first.clone();
+                        visited.clear();
+                        rows.clear();
+                        continue;
+                    }
+                    Some(400 | 404 | 405 | 501) if url == first => return Ok(None),
+                    _ => return Err(e),
+                }
+            };
+            for item in page["value"].as_array().context("Missing contact delta entries")? {
+                let id = item["id"].as_str().filter(|s| !s.is_empty()).context("Missing Graph contact ID")?;
+                let key = object_url("contacts", id)?;
+                let value = if item.get("@removed").is_some() { None } else {
+                    Some(stored(item).context("Invalid Graph contact")?)
+                };
+                rows.insert(key, value);
+            }
+            match (page.get("@odata.nextLink"), page.get("@odata.deltaLink")) {
+                (Some(Value::String(next)), None) if valid(next) => url = next.clone(),
+                (None, Some(Value::String(token))) if valid(token) => {
+                    log::debug!("Graph contacts: delta pages={}", visited.len());
+                    return Ok(Some(ContactChanges { full, token: token.clone(), rows }));
+                }
+                _ => bail!("Invalid contact delta continuation"),
+            }
+        }
+    }
+
     pub async fn list(&self, folder: &str) -> Result<Vec<Stored>> {
         let mut contacts = Vec::new();
         // Keep only the vCard projection between pages. Return it only after
         // the whole listing succeeds, so a partial fetch cannot prune contacts.
         self.visit_pages(format!("{folder}?$top=500&$select={SELECT}"), |items| {
-            contacts.extend(items.into_iter().filter_map(|item| stored(&item)));
+            for item in &items { contacts.push(stored(item).context("Invalid Graph contact")?); }
             Ok(false)
         }).await?;
         Ok(contacts)

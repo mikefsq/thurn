@@ -463,6 +463,7 @@ async fn sync_scope_once(acct: &Account, store: &Store, scope: &Scope) -> Result
     .to_string();
     let current = store.state(&acct.name, &state_key)?;
     if current.as_ref() == Some(&stamp) {
+        log::debug!(account = acct.name.as_str(); "JMAP calendar: skip; reason=calendar, access and event states unchanged");
         return Ok(Some(0));
     }
     if current != previous {
@@ -492,6 +493,10 @@ async fn sync_scope_once(acct: &Account, store: &Store, scope: &Scope) -> Result
             }
         }
     }
+    let reason = if changes.is_some() { "compatible checkpoint" }
+        else if previous.is_none() { "initial discovery" }
+        else { "calendar or access changed, or event delta unavailable" };
+    log::debug!(account = acct.name.as_str(); "JMAP calendar: full={} reason={reason}", changes.is_none());
     let mut updates = match changes {
         Some(d) => d,
         None => Updates {

@@ -15,6 +15,7 @@ struct Metadata {
 #[derive(Default)]
 pub(super) struct Cache {
     bulk: Option<HashMap<String, Metadata>>,
+    persisted: bool,
     pub etag_only: usize,
     pub bulk_version_misses: usize,
     pub bulk_id_misses: usize,
@@ -83,6 +84,19 @@ impl Cache {
             }
         }
         Ok(missing)
+    }
+
+    pub(super) fn persist(&mut self, store: &Store, fid: i64) -> Result<()> {
+        if self.persisted { return Ok(()); }
+        let Some(rows) = &self.bulk else { return Ok(()); };
+        let changed = store.prime_graph_properties(fid, rows.iter().filter_map(|(id, m)| {
+            let marker = if self.etag_only > 0 { m.etag.as_ref().or(m.key.as_ref()) }
+                else { m.key.as_ref().or(m.etag.as_ref()) }?;
+            Some((id.as_str(),marker.as_str(),m.properties.as_str()))
+        }))?;
+        log::info!("Graph mail: saved bulk metadata for resume rows={changed}");
+        self.persisted = true;
+        Ok(())
     }
 
     // On cold baselines a paged, narrow projection is much cheaper than one

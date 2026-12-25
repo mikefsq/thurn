@@ -53,7 +53,7 @@ impl Doctor {
             state: CheckState::Pending,
             account: step.storage().map_or_else(|| cfg.account_label(&step.account), |s| &s.name).into(),
             what: step.what.as_str().into(),
-            detail: "Pending".into(),
+            detail: step.sync_summary().unwrap_or_else(|| "Pending".into()).into(),
             sign_in: Default::default(),
         }).collect::<Vec<_>>());
         self.say(&if plan.is_empty() { "no accounts to check".to_string() } else { format!("{} checks ready", plan.len()) });

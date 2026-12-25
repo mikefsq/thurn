@@ -59,6 +59,7 @@ pub struct Delta {
 }
 
 pub struct Client {
+    pub(crate) gate: Option<crate::request_gate::Gate>,
     http: reqwest::Client,
     auth: Auth,
     pub base: Url,
@@ -116,6 +117,7 @@ impl Client {
         let mut scopes = vec![AllowedOrigins::new(&base, extra)?];
         scopes.extend(shared_scope);
         Ok(Client {
+            gate: None,
             scopes,
             http: service_http(&base)?
                 // Follow redirects explicitly to preserve DAV request methods and bodies.
@@ -161,7 +163,9 @@ impl Client {
             for (k, v) in extra {
                 req = req.header(*k, v.as_str());
             }
+            let _slot = match &self.gate { Some(g) => Some(g.acquire().await), None => None };
             let resp = req.send().await.with_context(|| format!("{method} {url}"))?;
+            if let Some(g) = &self.gate { g.observe(&resp, 0); }
             let status = resp.status();
             if method != Method::DELETE && method != Method::POST && method.as_str() != "MOVE" && status.is_redirection()
                 && let Some(loc) = resp.headers().get("location").and_then(|l| l.to_str().ok())

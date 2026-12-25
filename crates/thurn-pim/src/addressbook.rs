@@ -49,19 +49,42 @@ async fn sync_graph_with(g: &impl ContactFolders, account: &str, paths: &Paths) 
     for (url, name) in folders {
         let id = graph_book(&store, account, &url, name.as_deref())?;
         keep.push(id);
-        let have = store.cards(Some(id))?;
-        let now = g.list(&url).await?;
-        for c in &now {
-            if have.iter().find(|h| h.url == c.url).map(|h| h.etag.as_str()) != Some(c.etag.as_str()) {
-                store.put_card(id, &c.url, &c.etag, &c.data)?;
-                changed += 1;
+        let previous = store.dav_state(Kind::Contacts, id)?;
+        let now = jiff::Timestamp::now().as_second();
+        let skip_probe = previous.token.is_empty() && previous.ctag.strip_prefix("graph-probe:")
+            .and_then(|s| s.parse::<i64>().ok()).is_some_and(|t| (0..86400).contains(&now.saturating_sub(t)));
+        let delta = if skip_probe { None } else { g.delta(&url, &previous.token).await? };
+        let (batch, marker, reason) = match delta {
+            Some(batch) => {
+                let reason = if !batch.full { "saved cursor" } else if previous.token.is_empty() { "initial delta" } else { "cursor reset" };
+                (batch, String::new(), reason)
             }
-        }
-        for h in &have {
-            if !now.iter().any(|c| c.url == h.url) {
-                changed += store.delete_card(id, &h.url)? as usize;
+            None => {
+                let marker = if skip_probe { previous.ctag.clone() } else { format!("graph-probe:{now}") };
+                (crate::graph_contacts::ContactChanges::listing(g.list(&url).await?), marker, "delta unsupported")
             }
-        }
+        };
+        log::info!(account; "Graph contacts book {id}: full={} reason={reason} entries={}",batch.full,batch.rows.len());
+        changed += store.transaction(|s| {
+            let state = s.dav_state(Kind::Contacts, id)?;
+            anyhow::ensure!(state.token == previous.token && state.ctag == previous.ctag, "Contacts changed during sync");
+            let mut count = 0;
+            let mut existing = if batch.full {
+                s.cards(Some(id))?.into_iter().map(|r| (r.url, r.etag)).collect::<std::collections::HashMap<_,_>>()
+            } else { Default::default() };
+            for (key, item) in batch.rows {
+                let old = existing.remove(&key);
+                if let Some(c) = item {
+                    if c.etag.is_empty() || old.as_ref() != Some(&c.etag) {
+                        s.put_card(id, &key, &c.etag, &c.data)?;
+                        count += 1;
+                    }
+                } else { count += s.delete_card(id, &key)? as usize; }
+            }
+            for key in existing.keys() { count += s.delete_card(id, key)? as usize; }
+            if marker != state.ctag || batch.token != state.token { s.set_book_state(id, &marker, &batch.token)?; }
+            Ok(count)
+        })?;
     }
     store.drop_books(account, &keep)?;
     Ok(changed)

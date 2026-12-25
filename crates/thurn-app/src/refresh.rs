@@ -6,6 +6,8 @@ use std::{cell::Cell, time::Duration};
 pub struct Refresh {
     running: Cell<bool>,
     manual: Cell<bool>,
+    running_all: Cell<bool>,
+    last_success: Cell<Option<std::time::Instant>>,
     due: Cell<Option<std::time::Instant>>,
     accounts: std::cell::RefCell<std::collections::HashSet<String>>,
 }
@@ -27,6 +29,19 @@ impl Refresh {
         self.request();
     }
     pub(crate) fn take_manual(&self) -> bool { self.manual.take() }
+    // Opening another view doesn't imply a change on the server. Keep explicit
+    // refreshes, reconnects, timers, edits and push notifications independent.
+    pub fn request_view(&self) -> bool {
+        if self.running_all.get() || self.last_success.get().is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+            log::debug!("Calendar view refresh skipped: reason=full refresh in progress or recently completed");
+            return false;
+        }
+        self.request();
+        true
+    }
+    pub(crate) fn succeeded(&self) {
+        if self.running_all.get() { self.last_success.set(Some(std::time::Instant::now())); }
+    }
     pub fn request(&self) {
         self.accounts.borrow_mut().clear();
         self.wake();
@@ -46,6 +61,8 @@ impl Refresh {
         }
         self.due.set(None);
         self.running.set(true);
+        self.running_all.set(self.accounts.borrow().is_empty());
+        self.last_success.set(None);
         true
     }
     pub(crate) fn retry_in(&self) -> Option<Duration> {
@@ -53,6 +70,7 @@ impl Refresh {
     }
     pub fn finish(&self, retry: bool) {
         self.running.set(false);
+        self.running_all.set(false);
         if retry { self.accounts.borrow_mut().clear(); }
         if self.due.get().is_some() {
             runtime::wake();
@@ -98,4 +116,22 @@ fn calendar_push_never_narrows_a_full_refresh() {
     assert!(refresh.take_accounts().is_empty());
     assert!(refresh.take_manual());
     assert!(!refresh.take_manual());
+}
+
+#[test]
+fn opening_views_coalesces_only_successful_full_checks() {
+    let r = Refresh::default();
+    assert!(r.request_view() && r.start());
+    assert!(!r.request_view());
+    r.succeeded();
+    r.finish(false);
+    assert!(!r.request_view());
+    r.request_manual();
+    assert!(r.start() && r.take_manual());
+    r.finish(false);
+    assert!(r.request_view() && r.start());
+    r.request_for("changed".into());
+    r.finish(false);
+    assert!(r.start());
+    assert!(r.request_view());
 }

@@ -251,8 +251,77 @@ async fn script(ctx: &Ctx, uidplus: bool, move_cmd: bool, mut reply: impl FnMut(
     });
     let client = async_imap::Client::new(Box::new(imap::activity::Watched::new(client)) as Box<dyn imap::Io>);
     let session = client.login("u", "p").await.map_err(|(e, _)| e)?;
-    let c = Connected { session, condstore: false, objectid: false, idle: false, move_cmd, uidplus };
+    let c = Connected { session, condstore: false, qresync: false, objectid: false, idle: false, move_cmd, uidplus };
     Ok((Link { c, selected: None, epoch: None, object_mailbox: None, acct: ctx.acct.clone(), paths: ctx.paths.clone() }, transcript))
+}
+
+#[tokio::test]
+async fn verified_poll_skips_search_then_qresync_applies_vanished_and_flags() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, _events) = fixture();
+    target(&mut db, fid, 5)?;
+    target(&mut db, fid, 7)?;
+    let state = FolderState { uidvalidity: 11, server_exists: 2, highestmodseq: 8 };
+    db.set_folder_state(fid, state)?;
+    db.set_state(&ctx.acct.name, &format!("imap.verified.{fid}"), Some("11:8:2:8"))?;
+    let mut pass = 0;
+    let (mut link, transcript) = script(&ctx, true, true, move |cmd| {
+        if cmd.starts_with("SELECT") {
+            pass += 1;
+            let (n, seq) = if pass == 1 { (2,8) } else { (1,9) };
+            return Some(format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 11] epoch\r\n* OK [UIDNEXT 8] next\r\n* OK [HIGHESTMODSEQ {seq}] seq\r\nOK selected"));
+        }
+        Some(match cmd {
+            "ENABLE QRESYNC" => "* ENABLED QRESYNC\r\nOK enabled",
+            "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 8 VANISHED)" => "* VANISHED (EARLIER) 1:5\r\n* 1 FETCH (UID 7 FLAGS (\\Seen) MODSEQ (9))\r\nOK fetched",
+            _ => "BAD unexpected",
+        }.into())
+    }).await?;
+    link.c.condstore = true;
+    link.c.qresync = imap::object_ids::enable_qresync(&mut link.c.session).await?;
+    for _ in 0..2 {
+        imap_sync::sync_folder(&ctx, &mut link, &mut db, fid, "INBOX", true).await?;
+    }
+    drop(link);
+    let commands = transcript.await?;
+    assert_eq!(commands.len(), 4, "{commands:?}");
+    assert_eq!(db.uids(fid)?, vec![7]);
+    assert_ne!(db.row(db.ids_for_uids(fid, &[7])?[0])?.unwrap().flags & store::SEEN, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn verified_flags_only_then_refused_qresync_reconciles_even_on_targeted_poll() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, _events) = fixture();
+    target(&mut db, fid, 5)?;
+    target(&mut db, fid, 7)?;
+    db.set_folder_state(fid, FolderState { uidvalidity: 11, server_exists: 2, highestmodseq: 8 })?;
+    db.set_state(&ctx.acct.name, &format!("imap.verified.{fid}"), Some("11:8:2:8"))?;
+    let mut pass = 0;
+    let (mut link, transcript) = script(&ctx, true, true, move |cmd| {
+        if cmd.starts_with("SELECT") {
+            pass += 1;
+            let (n, seq) = if pass == 1 { (2,9) } else { (1,10) };
+            return Some(format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 11] epoch\r\n* OK [UIDNEXT 8] next\r\n* OK [HIGHESTMODSEQ {seq}] seq\r\nOK selected"));
+        }
+        Some(match cmd {
+            "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 8)" => "* 1 FETCH (UID 7 FLAGS (\\Seen) MODSEQ (9))\r\nOK fetched",
+            "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 9 VANISHED)" => "BAD unsupported",
+            "UID SEARCH ALL" => "* SEARCH 7\r\nOK search",
+            "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 9)" => "OK fetched",
+            _ => "BAD unexpected",
+        }.into())
+    }).await?;
+    link.c.condstore = true;
+    link.c.qresync = true;
+    imap_sync::sync_folder(&ctx, &mut link, &mut db, fid, "INBOX", true).await?;
+    assert_ne!(db.row(db.ids_for_uids(fid, &[7])?[0])?.unwrap().flags & store::SEEN, 0);
+    imap_sync::sync_folder(&ctx, &mut link, &mut db, fid, "INBOX", false).await?;
+    assert!(!link.c.qresync);
+    drop(link);
+    let commands = transcript.await?;
+    assert_eq!(commands.len(), 6, "{commands:?}");
+    assert_eq!(db.uids(fid)?, vec![7]);
+    Ok(())
 }
 
 fn selected(epoch: u32) -> String {

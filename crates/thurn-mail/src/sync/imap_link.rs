@@ -12,7 +12,17 @@ pub(crate) struct Link {
 
 impl Link {
     pub(super) async fn open(ctx: &Ctx) -> Result<Self> {
-        Self::connect(&ctx.acct, &ctx.paths).await
+        let mut link = Self::connect(&ctx.acct, &ctx.paths).await?;
+        link.enable_changes().await?;
+        Ok(link)
+    }
+
+    async fn enable_changes(&mut self) -> Result<()> {
+        if self.c.qresync {
+            self.c.qresync = imap::object_ids::enable_qresync(&mut self.c.session).await?;
+            log::info!(account = self.acct.name.as_str(); "IMAP QRESYNC enabled={}", self.c.qresync);
+        }
+        Ok(())
     }
 
     /// The IMAP session itself (subscriptions).
@@ -35,6 +45,7 @@ impl Link {
         let epoch = self.epoch.take();
         log::info!(account = self.acct.name.as_str(); "reconnecting");
         self.c = imap::connect(&self.acct, &self.paths).await.context("reconnecting")?;
+        self.enable_changes().await?;
         if let Some(f) = folder {
             self.select(&f).await?;
             anyhow::ensure!(self.epoch == epoch && epoch.is_some(), "Mailbox changed during reconnect");
@@ -132,7 +143,7 @@ impl Link {
                 self.c.session.select(name).await
             }.with_context(|| format!("selecting {name}"))?;
             imap::object_ids::Selection {
-                exists: m.exists, uid_validity: m.uid_validity, highest_modseq: m.highest_modseq, mailbox_id: None,
+                exists: m.exists, uid_next: m.uid_next, uid_validity: m.uid_validity, highest_modseq: m.highest_modseq, mailbox_id: None,
             }
         };
         self.object_mailbox = mb.uid_validity.zip(mb.mailbox_id.clone());

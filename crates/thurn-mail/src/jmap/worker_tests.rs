@@ -3,6 +3,30 @@ use super::test_support::*;
 use jmap_client::Error as E;
 
 #[tokio::test]
+async fn mailbox_discovery_reuses_only_the_same_server_state() -> Result<()> {
+    let (_dir, mut ctx, mut store, _, _, _) = crate::sync::testing::fixture();
+    let mut call = 0;
+    let port = fake_jmap(move |method, args| {
+        assert_eq!(method, "Mailbox/get");
+        call += 1;
+        assert_eq!(args.get("ids") == Some(&json!([])), matches!(call, 2 | 3));
+        let state = if call < 3 { "a" } else { "b" };
+        let list = if matches!(call, 2 | 3) { json!([]) } else {
+            json!([{"id":"box","name":state,"totalEmails":0,"isSubscribed":true}])
+        };
+        Ok(json!({"accountId":"a","state":state,"list":list,"notFound":[]}))
+    }).await;
+    ctx.acct = account(port);
+    let client = connect(&ctx.acct, &ctx.paths).await?;
+    let mut cache = MailboxCache::default();
+    for expected in ["a","a","b"] {
+        let folders = sync_mailboxes(&ctx,&client,&mut store,&mut cache).await?;
+        assert_eq!(folders[0].1, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn scheduled_check_renews_once_and_surfaces_persistent_unauthorized() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     for persistent in [false, true] {

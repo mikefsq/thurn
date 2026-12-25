@@ -11,6 +11,7 @@ pub(super) struct Api {
     base: &'static str,
     http: reqwest::Client,
     token: String,
+    gate: Option<thurn_net::request_gate::Gate>,
 }
 
 pub(super) fn id(href: &str) -> Result<String> {
@@ -90,7 +91,7 @@ impl Api {
         ensure!(dav.password.is_none() && dav.password_cmd.is_none(), "Use Google sign-in to manage calendars");
         crate::config::endpoints::check_bearer(source, dav.url.as_deref().unwrap_or(API), dav, Kind::Calendars)?;
         let token = crate::oauth::access_token(source, paths).await?;
-        Self::connect(API,token)
+        Self::connect(API,token).map(|g| g.for_account(&source.name))
     }
 
     pub(super) fn connect(base:&'static str,token:String)->Result<Self> {
@@ -98,7 +99,12 @@ impl Api {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(40))
             .build()?;
-        Ok(Self { base,http, token })
+        Ok(Self { base,http, token, gate: None })
+    }
+
+    pub(super) fn for_account(mut self, account: &str) -> Self {
+        self.gate = Some(thurn_net::request_gate::Gate::shared("Google",account,""));
+        self
     }
 
     pub(super) async fn request(&self, method: &str, path: &str, body: Option<Value>, tag: Option<&str>) -> Result<Value> {
@@ -109,7 +115,9 @@ impl Api {
         if let Some(tag) = tag {
             req = req.header("If-Match", tag);
         }
+        let _slot = match &self.gate { Some(g) => Some(g.acquire().await), None => None };
         let res = req.send().await.map_err(|e| e.without_url())?;
+        if let Some(g) = &self.gate { g.observe(&res, 0); }
         if !res.status().is_success() {
             if res.status().as_u16()==429 && self.base!=API {
                 let min=res.headers().get("retry-after").and_then(|h|h.to_str().ok()).and_then(|s|s.parse::<u32>().ok())

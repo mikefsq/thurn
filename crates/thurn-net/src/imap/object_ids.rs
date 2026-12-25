@@ -7,6 +7,7 @@ use async_imap::imap_proto::{AttributeValue, MailboxDatum, Response, ResponseCod
 #[derive(Default)]
 pub struct Selection {
     pub exists: u32,
+    pub uid_next: Option<u32>,
     pub uid_validity: Option<u32>,
     pub highest_modseq: Option<u64>,
     pub mailbox_id: Option<String>,
@@ -34,6 +35,9 @@ async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>
                 if *status == Status::No {
                     anyhow::bail!(async_imap::error::Error::No(format!("{outcome:?}")));
                 }
+                if *status == Status::Bad {
+                    anyhow::bail!(async_imap::error::Error::Bad(format!("{outcome:?}")));
+                }
                 ensure!(*status == Status::Ok, "IMAP command failed: {status:?} {outcome:?}");
                 use async_imap::imap_proto::rfc4315::UidSetMember::*;
                 let one = |items: &[_]| match items {
@@ -52,6 +56,63 @@ async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>
             } => anyhow::bail!("IMAP server closed the session"),
             resp => visit(resp),
         }
+    }
+}
+
+// Only a tagged refusal permits falling back on this connection.
+fn refused(e: &anyhow::Error) -> bool {
+    use async_imap::error::Error;
+    matches!(e.downcast_ref::<Error>(), Some(Error::No(_) | Error::Bad(_)))
+}
+
+pub async fn enable_qresync(conn: &mut Conn) -> Result<bool> {
+    let mut enabled = false;
+    let result = command(conn, "ENABLE QRESYNC", |r| {
+        if let Response::Capabilities(caps) = r {
+            enabled |= caps.iter().any(|c| matches!(c, async_imap::imap_proto::Capability::Atom(s) if s.eq_ignore_ascii_case("QRESYNC")));
+        }
+    }).await;
+    match result {
+        Err(e) if refused(&e) => Ok(false),
+        result => result.map(|_| enabled),
+    }
+}
+
+#[derive(Default)]
+pub struct Changes {
+    pub flags: Vec<(u32, Vec<String>)>,
+    pub vanished: Vec<std::ops::RangeInclusive<u32>>,
+}
+
+/// RFC 7162. Keep UID ranges compressed, including when the server no
+/// longer remembers individual expunges and sends a very large range.
+pub async fn changes(conn: &mut Conn, since: u64) -> Result<Option<Changes>> {
+    let mut changes = Changes::default();
+    let mut valid = true;
+    let cmd = format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {since} VANISHED)");
+    let result = command(conn, &cmd, |r| match r {
+        Response::Vanished { uids, .. } => changes.vanished.extend(uids.iter().cloned()),
+        Response::Expunge(_) => valid = false,
+        Response::Fetch(_, attrs) => {
+            let mut uid = None;
+            let mut flags = None;
+            for a in attrs {
+                match a {
+                    AttributeValue::Uid(n) => uid = Some(*n),
+                    AttributeValue::Flags(f) => flags = Some(f.iter().map(ToString::to_string).collect()),
+                    _ => {}
+                }
+            }
+            match uid.zip(flags) {
+                Some(row) => changes.flags.push(row),
+                None => valid = false,
+            }
+        }
+        _ => {}
+    }).await;
+    match result {
+        Err(e) if refused(&e) => Ok(None),
+        result => result.map(|_| valid.then_some(changes)),
     }
 }
 
@@ -86,6 +147,7 @@ pub async fn select(conn: &mut Conn, name: &str, condstore: bool) -> Result<Sele
             status: Status::Ok,
             outcome,
         } => match &outcome.code {
+            Some(ResponseCode::UidNext(n)) => selected.uid_next = Some(*n),
             Some(ResponseCode::UidValidity(n)) => selected.uid_validity = Some(*n),
             Some(ResponseCode::HighestModSeq(n)) => selected.highest_modseq = Some(*n),
             None => {

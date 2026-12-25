@@ -276,12 +276,53 @@ pub(crate) async fn set_subscribed(acct: &Account, paths: &Paths, changes: &[(St
 }
 
 /// Mirror the mailbox list into folders. Returns (folder id, name, mailbox id), INBOX first.
-pub(super) async fn sync_mailboxes(ctx: &Ctx, client: &Client, store: &mut Store) -> Result<Vec<(i64, String, String)>> {
+type Folders = Vec<(i64, String, String)>;
+
+#[derive(Default)]
+pub(super) struct MailboxCache {
+    state: String,
+    subscribed_only: bool,
+    folders: Folders,
+}
+
+impl MailboxCache {
+    fn matches_store(&self, store: &Store, account: &str) -> Result<bool> {
+        let local: HashSet<_> = store.remote_folders(account)?.into_iter().collect();
+        Ok(self.folders.iter().all(|folder| local.contains(folder)))
+    }
+}
+
+pub(super) async fn sync_mailboxes(ctx: &Ctx, client: &Client, store: &mut Store, cache: &mut MailboxCache) -> Result<Folders> {
+    let account = ctx.acct.name.as_str();
+    let subscribed_only = crate::actions::subscribed_only(store, account);
+    let reason = if cache.state.is_empty() { "initial discovery" }
+        else if subscribed_only != cache.subscribed_only { "subscription filter changed" }
+        else {
+            // A state-only read validates the mapping even after a missed push.
+            let current = metadata::read("Mailbox/get", || {
+                let mut r = client.request(Method::GetMailbox, GetRequest::<Mailbox<Set>>::new);
+                r.args.ids(Vec::<String>::new());
+                r.send_single::<MailboxGetResponse>()
+            }).await?;
+            if current.state() != cache.state { "mailbox state changed" }
+            else if !cache.matches_store(store, account)? {
+                "local folder mapping changed"
+            } else {
+                log::debug!(account; "JMAP: reuse mailboxes; reason=unchanged mailbox state folders={}", cache.folders.len());
+                thurn_net::sync_stats::record(account, "JMAP", 0, 1, 1, false);
+                return Ok(cache.folders.clone());
+            }
+        };
+    log::info!(account; "JMAP: list mailboxes; reason={reason}");
     let mut boxes = metadata::read("Mailbox/get", || {
         let r = client.request(Method::GetMailbox, GetRequest::<Mailbox<Set>>::new);
         r.send_single::<MailboxGetResponse>()
     }).await?;
-    mirror_mailboxes(ctx, store, boxes.take_list())
+    let state = boxes.state().to_owned();
+    let folders = mirror_mailboxes(ctx, store, boxes.take_list())?;
+    *cache = MailboxCache { state, subscribed_only, folders: folders.clone() };
+    thurn_net::sync_stats::record(account, "JMAP", 0, 0, 1, false);
+    Ok(folders)
 }
 
 pub(super) fn mirror_mailboxes(ctx: &Ctx, store: &Store, boxes: Vec<jmap_client::mailbox::Mailbox<Get>>) -> Result<Vec<(i64, String, String)>> {
@@ -362,7 +403,10 @@ pub(super) async fn sync_emails<R: Remote>(
     }
     let state = match store.state(acct, STATE_KEY)? {
         Some(s) if store.state(acct, VERIFIED_KEY)?.is_some() => s,
-        _ => return full_sync(ctx, client, remote, store, folders).await,
+        _ => {
+            log::info!(account = acct; "JMAP: full sync; reason=missing or unverified email state");
+            return full_sync(ctx, client, remote, store, folders).await;
+        }
     };
     let fid_of: HashMap<&str, i64> = folders.iter().map(|(f, _, m)| (m.as_str(), *f)).collect();
     let mut state = state;
@@ -377,11 +421,14 @@ pub(super) async fn sync_emails<R: Remote>(
             Ok(ch) => ch,
             Err(e) if matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Method(m))
                 if *m.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges) => {
+                log::warn!(account = acct; "JMAP: full sync; reason=cannotCalculateChanges");
                 ctx.status("server can't list changes since last sync; full resync");
                 return full_sync(ctx, client, remote, store, folders).await;
             }
             Err(e) => return Err(e),
         };
+        log::debug!(account = acct; "JMAP: incremental; reason=saved email state created={} updated={} destroyed={}",
+            ch.created().len(), ch.updated().len(), ch.destroyed().len());
         let mut updates = EmailUpdates::default();
         for rid in ch.destroyed() {
             remove_email(ctx, store, rid)?;
@@ -415,6 +462,7 @@ pub(super) async fn sync_emails<R: Remote>(
         push(remote, store, flags, tags).await?;
     }
     store.flush()?;
+    thurn_net::sync_stats::record(acct, "JMAP", 0, 0, 0, true);
     Ok(())
 }
 

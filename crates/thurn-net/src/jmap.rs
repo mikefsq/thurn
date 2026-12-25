@@ -59,7 +59,7 @@ pub async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
 pub async fn session_with_credentials(acct: &Account, creds: Credentials) -> Result<Client> {
     crate::ensure_crypto();
     let base = server_url(acct.jmap_base().context("No JMAP server configured")?)?;
-    Client::discover(base, creds).await
+    Client::discover(base, creds, &acct.name).await
 }
 
 pub fn require_capability(client: &Client, capability: &str) -> Result<()> {

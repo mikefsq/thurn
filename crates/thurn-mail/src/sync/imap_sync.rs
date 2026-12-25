@@ -211,15 +211,22 @@ async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Res
 
 /// The keywords (tags) of a fetched message, space separated, sorted.
 fn keywords_of(f: &Fetch) -> String {
-    use async_imap::types::Flag;
-    let mut v: Vec<String> = f.flags().filter_map(|fl| if let Flag::Custom(c) = fl { (!c.eq_ignore_ascii_case("$forwarded")).then(|| c.to_string()) } else { None }).collect();
+    keywords(f.flags())
+}
+
+fn keywords<'a>(flags: impl Iterator<Item=Flag<'a>>) -> String {
+    let mut v: Vec<String> = flags.filter_map(|fl| if let Flag::Custom(c) = fl { (!c.eq_ignore_ascii_case("$forwarded")).then(|| c.to_string()) } else { None }).collect();
     v.sort();
     v.dedup();
     v.join(" ")
 }
 
 fn flags_of(f: &Fetch) -> u8 {
-    f.flags().fold(0, |acc, fl| {
+    flag_bits(f.flags())
+}
+
+fn flag_bits<'a>(flags: impl Iterator<Item=Flag<'a>>) -> u8 {
+    flags.fold(0, |acc, fl| {
         acc | match fl {
             Flag::Seen => store::SEEN,
             Flag::Custom(c) if c.eq_ignore_ascii_case("$forwarded") => store::FORWARDED,
@@ -263,7 +270,7 @@ async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid
 
 /// Bring one folder's message list up to date. `full` also rechecks every
 /// flag (without CONDSTORE) instead of only recent ones.
-async fn sync_folder(
+pub(super) async fn sync_folder(
     ctx: &Ctx,
     link: &mut Link,
     store: &mut Store,
@@ -293,8 +300,55 @@ async fn sync_folder(
 
     // A wider header window can introduce older UIDs. Reuse the full
     // expunge check, including when the high-water mark hasn't changed.
+    let account = ctx.acct.name.as_str();
+    let marker = format!("imap.verified.{fid}");
+    let saved = store.state(account, &marker)?;
+    let next = mb.uid_next.unwrap_or(0);
+    let seq = mb.highest_modseq.unwrap_or(0);
+    let all = ctx.acct.sync.headers == Window::All;
+    let prefix = format!("{}:{}:{}:", st.uidvalidity, st.highestmodseq, st.server_exists);
+    let previous = saved.as_deref().and_then(|v| v.strip_prefix(&prefix)).and_then(|v| v.parse::<u32>().ok());
+    let verified = all && !fresh && link.c.condstore && st.highestmodseq > 0 && seq >= st.highestmodseq
+        && previous.is_some_and(|v| v > max_uid && next >= v)
+        && store.indexed_count(fid)? == st.server_exists as usize;
+    // With no UID allocation and no drop in count, only flags can have changed.
+    let stable_membership = verified && Some(next) == previous && mb.exists == st.server_exists;
+    let unchanged = stable_membership && seq == st.highestmodseq;
+    let mut delta = None;
     let mut expunged = None;
-    let new_uids: Vec<u32> = if full && max_uid > 0 && ctx.acct.sync.headers == Window::All {
+    let mut requests = 1; // SELECT
+    let attempted_delta = verified && !stable_membership && link.c.qresync && seq > st.highestmodseq;
+    if attempted_delta {
+        requests += 1;
+        if let Some(mut changes) = imap::object_ids::changes(&mut link.c.session, st.highestmodseq).await? {
+            let mut added = sorted(changes.flags.iter().map(|(uid,_)| *uid).filter(|uid| *uid >= previous.unwrap_or(next)));
+            added.dedup();
+            let gone = vanished(store, fid, &mut changes.vanished)?;
+            if st.server_exists as usize + added.len() == mb.exists as usize + gone.len()
+                && (!added.is_empty() || Some(next) == previous)
+                && added.last().is_none_or(|uid| *uid < next) {
+                log::info!(account, folder = name; "IMAP QRESYNC: reason=modseq advanced added={} removed={} flags={}", added.len(), gone.len(), changes.flags.len());
+                expunged = Some(gone);
+                delta = Some((added, changes.flags));
+            } else {
+                log::warn!(account, folder = name; "IMAP inventory: reason=QRESYNC count mismatch");
+            }
+        } else {
+            link.c.qresync = false;
+            log::warn!(account, folder = name; "IMAP inventory: reason=QRESYNC refused or incomplete");
+        }
+    }
+    let inventory = (full || attempted_delta) && max_uid > 0 && all && !stable_membership && delta.is_none();
+    let new_uids: Vec<u32> = if stable_membership {
+        let action = if unchanged { "skip" } else { "flags only" };
+        log::debug!(account, folder = name; "IMAP {action}: reason=verified UIDNEXT and count unchanged modseq_changed={}", !unchanged);
+        vec![]
+    } else if let Some((added, _)) = &mut delta {
+        std::mem::take(added)
+    } else if inventory {
+        let reason = if fresh { "new or replaced mailbox" } else if !verified { "no verifiable snapshot" } else { "mailbox changed" };
+        log::info!(account, folder = name; "IMAP UID inventory: reason={reason}");
+        requests += 1;
         let mut server = link.c.session.uid_search("ALL").await?;
         let mut cached = store.uids(fid)?;
         cached.retain(|uid| !server.remove(uid));
@@ -307,8 +361,10 @@ async fn sync_folder(
             None => "ALL".to_string(),
             Some(ts) => format!("SINCE {}", imap_date(ts)),
         };
+        requests += 1;
         sorted(link.c.session.uid_search(q).await?)
     } else {
+        requests += 1;
         sorted(link.c.session.uid_search(format!("UID {}:*", max_uid + 1)).await?)
             .into_iter()
             .filter(|u| *u > max_uid)
@@ -316,6 +372,7 @@ async fn sync_folder(
     };
     let total = new_uids.len();
     for (i, chunk) in new_uids.chunks(HEADER_CHUNK).enumerate() {
+        requests += 1;
         let fetches = ctx.network.read(link.fetch_headers(name, chunk)).await?;
         let headers: Vec<Header> = fetches
             .iter()
@@ -358,8 +415,14 @@ async fn sync_folder(
     // Merge local and remote flag edits against their last shared state.
     let mut server_flags = Vec::new();
     let mut server_keywords = Vec::new();
-    if max_uid > 0 {
-        let query = if link.c.condstore && st.highestmodseq > 0 {
+    if let Some((_, flags)) = &delta {
+        for (uid, raw) in flags {
+            let iter = raw.iter().map(|s| Flag::from(s.as_str()));
+            server_flags.push((*uid, flag_bits(iter.clone())));
+            server_keywords.push((*uid, keywords(iter)));
+        }
+    } else if max_uid > 0 && !unchanged {
+        let query = if link.c.condstore && st.highestmodseq > 0 && seq >= st.highestmodseq {
             (mb.highest_modseq != Some(st.highestmodseq))
                 .then(|| ("1:*".to_string(), format!("(UID FLAGS) (CHANGEDSINCE {})", st.highestmodseq)))
         } else if full {
@@ -368,6 +431,7 @@ async fn sync_folder(
             Some((format!("{}:*", max_uid.saturating_sub(RECENT_FLAG_WINDOW).max(1)), "(UID FLAGS)".to_string()))
         };
         if let Some((set, q)) = query {
+            requests += 1;
             let fetches = link.uid_fetch(&set, &q).await?;
             server_flags = fetches.iter().filter_map(|f| Some((f.uid?, flags_of(f)))).collect();
             server_keywords = fetches.iter().filter_map(|f| Some((f.uid?, keywords_of(f)))).collect();
@@ -384,10 +448,11 @@ async fn sync_folder(
 
     // Check for expunges when the server count disagrees with the index.
     let expected = st.server_exists as usize + total;
-    if max_uid > 0 && (mb.exists as usize != expected || full) {
+    if !stable_membership && max_uid > 0 && (expunged.is_some() || mb.exists as usize != expected || full) {
         let gone = if let Some(gone) = expunged {
             gone
         } else {
+            requests += 1;
             let server = link.c.session.uid_search("ALL").await?;
             store.uids(fid)?.into_iter().filter(|u| !server.contains(u)).collect()
         };
@@ -397,9 +462,13 @@ async fn sync_folder(
         }
     }
 
+    let complete = all && (stable_membership || inventory || max_uid == 0 || delta.is_some())
+        && next > 0 && seq > 0 && uidvalidity > 0 && store.indexed_count(fid)? == mb.exists as usize;
+    let snapshot = complete.then(|| format!("{uidvalidity}:{seq}:{}:{next}", mb.exists));
     st.server_exists = mb.exists;
-    st.highestmodseq = mb.highest_modseq.unwrap_or(0);
+    st.highestmodseq = seq;
     store.transaction(|s| {
+        if snapshot != saved { s.set_state(account, &marker, snapshot.as_deref())?; }
         s.set_folder_state(fid, st)?;
         if let Some(id) = &mb.mailbox_id { s.set_imap_mailbox_id(fid, id)?; }
         Ok(())
@@ -407,7 +476,24 @@ async fn sync_folder(
     if changed {
         ctx.send(Event::Changed(fid));
     }
+    thurn_net::sync_stats::record(account, "IMAP", requests, u64::from(stable_membership), 1, stable_membership || delta.is_some());
     Ok(())
+}
+
+fn vanished(store: &Store, fid: i64, ranges: &mut [std::ops::RangeInclusive<u32>]) -> Result<Vec<u32>> {
+    if ranges.is_empty() { return Ok(vec![]); }
+    for r in ranges.iter_mut() {
+        if r.is_empty() { *r = *r.end()..=*r.start(); }
+    }
+    ranges.sort_unstable_by_key(|r| *r.start());
+    let mut i = 0;
+    let mut ids = store.uids(fid)?;
+    ids.sort_unstable();
+    ids.retain(|uid| {
+        while i < ranges.len() && ranges[i].end() < uid { i += 1; }
+        i < ranges.len() && ranges[i].contains(uid)
+    });
+    Ok(ids)
 }
 
 /// Fill one page of missing identifiers, newest first. Advance past UIDs that

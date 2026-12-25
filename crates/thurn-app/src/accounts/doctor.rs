@@ -193,6 +193,22 @@ impl Step {
         if let StepKind::Storage(s) = &self.kind { Some(s) } else { None }
     }
 
+    pub fn sync_summary(&self) -> Option<String> {
+        let service = match &self.kind {
+            StepKind::Receive(a) if a.receives_graph() => "Graph",
+            StepKind::Receive(a) if a.is_jmap() => "JMAP",
+            StepKind::Receive(_) => "IMAP",
+            StepKind::Dav(acct, dav, kind) => {
+                use crate::config::endpoints::{dav_base, google_host};
+                if !google_host(&dav_base(acct, dav, *kind).ok()?) { return None; }
+                let owner = dav.oauth_account.as_deref().unwrap_or(&acct.name);
+                return thurn_net::sync_stats::summary(owner, "Google");
+            }
+            _ => return None,
+        };
+        thurn_net::sync_stats::summary(&self.account, service)
+    }
+
     pub fn skipped(&self) -> bool {
         matches!(self.kind, StepKind::Known(Ok(_)))
     }
@@ -259,6 +275,13 @@ impl Step {
             .await
             .map_err(|e| format!("{e:#}")),
         };
+        let result = result.map(|mut detail| {
+            if let Some(stats) = self.sync_summary() {
+                detail.push_str(" · ");
+                detail.push_str(&stats);
+            }
+            detail
+        });
         Check { account: self.account.clone(), what: self.what.clone(), millis: t.elapsed().as_millis(), result }
     }
 }
@@ -280,6 +303,9 @@ fn sign_in_targets_the_account_that_owns_the_grant() {
         oauth_account = "work"
     "#).unwrap();
     let steps = doctor_plan(&cfg);
+    thurn_net::sync_stats::record("work", "Google", 7, 0, 0, false);
+    assert!(steps[3].sync_summary().unwrap().contains("7 Google requests"));
+    assert!(steps[2].sync_summary().is_none());
     assert_eq!(steps.iter().map(|s| (s.service(), s.sign_in_account())).collect::<Vec<_>>(), [
         ("IMAP", Some("work")), ("SMTP", None), ("CardDAV", None), ("CalDAV", Some("work")),
     ]);

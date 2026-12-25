@@ -43,12 +43,13 @@ impl Downloader {
             .replace("{type}", "message%2Frfc822");
         let mut wait = Duration::from_secs(1);
         for attempt in 0..8 {
+            let slot = self.client.gate.acquire().await;
             let started = Instant::now();
             let resp = self.http.get(&url).send().await.with_context(|| {
                 format!("Waiting for download headers, 0 body bytes received in {:.1}s", started.elapsed().as_secs_f64())
             })?;
+            self.client.gate.observe(&resp, attempt);
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 7 {
-                sleep(crate::sync::retry::retry_after(resp.headers(), attempt)).await;
                 continue;
             }
             if resp.status() == reqwest::StatusCode::BAD_REQUEST && attempt < 7 {
@@ -56,7 +57,8 @@ impl Downloader {
                 let body = thurn_net::dav::read_limited(resp, 1 << 20).await.context("Reading JMAP download error response")?;
                 let body = String::from_utf8_lossy(&body);
                 if body.contains("error:limit") {
-                    sleep(wait).await;
+                    self.client.gate.defer(wait);
+                    drop(slot);
                     wait = (wait * 2).min(Duration::from_secs(60));
                     continue;
                 }

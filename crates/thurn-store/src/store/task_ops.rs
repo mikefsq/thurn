@@ -125,6 +125,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn has_task_operations(&self, account: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_ops WHERE account=?1)", [account], |r| r.get(0),
+        )?)
+    }
+
     pub fn task_operations(&self, list: Option<&Calendar>) -> Result<Vec<TaskOperation>> {
         self.read_operations(list, None)
     }

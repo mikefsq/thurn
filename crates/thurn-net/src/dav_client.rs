@@ -122,6 +122,10 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
             if kind == Kind::Contacts { "contacts" } else { "calendars" }
         );
     }
-    Client::with_origins(&base, auth, &dav.allowed_origins, shared_scope)
+    let mut client = Client::with_origins(&base, auth, &dav.allowed_origins, shared_scope)?;
+    if google_host(&base) {
+        client.gate = Some(crate::request_gate::Gate::shared("Google", dav.oauth_account.as_deref().unwrap_or(&acct.name), ""));
+    }
+    Ok(client)
 }
 

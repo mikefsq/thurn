@@ -27,13 +27,14 @@ pub(crate) async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, o
     let mut remote = JmapRemote::connect(&ctx.acct, &ctx.paths).await?;
     let mut store = Store::open(&ctx.paths)?;
     let mut queue = Backfill::default();
+    let mut mailboxes = MailboxCache::default();
     'sync: loop {
         ctx.network.check()?;
         while kicks.try_recv().is_ok() {}
-        let mut folders = match ctx.network.read(sync_mailboxes(ctx, &remote.client, &mut store)).await {
+        let mut folders = match ctx.network.read(sync_mailboxes(ctx, &remote.client, &mut store, &mut mailboxes)).await {
             Err(e) if e.is::<metadata::RejectedRead>() => {
                 remote.renew(ctx, &mut queue).await?;
-                ctx.network.read(sync_mailboxes(ctx, &remote.client, &mut store)).await.map_err(sign_in_error)?
+                ctx.network.read(sync_mailboxes(ctx, &remote.client, &mut store, &mut mailboxes)).await.map_err(sign_in_error)?
             }
             result => result?,
         };

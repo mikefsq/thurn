@@ -5,7 +5,7 @@ use std::{rc::Rc, sync::Arc};
 use thurn_app::{config::Config, jobs, runtime};
 use thurn_base::Paths;
 use thurn_mail::send::block_on;
-use thurn_pim::{calendar as cal, invite::{self, Elsewhere, Person}};
+use thurn_pim::invite::{self, Elsewhere, Person};
 
 pub struct Plan {
     /// Closes only when the job worked.
@@ -97,16 +97,6 @@ async fn reload_config(g: &Rc<Gui>) {
 }
 
 pub fn busy(g: &Gui) -> bool { g.calendar.events.jobs.busy() }
-
-pub fn sync(g: &Gui) {
-    let cfg = g.cfg();
-    if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
-        window::reload(g);
-        return window::status(g, "Local calendars are saved on this computer.");
-    }
-    g.calendar_sync.request_manual();
-    window::status(g, if g.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
-}
 
 /// Send or store an answer to an invitation. The result shows in the main window.
 pub fn invite_job(g: &Gui, what: &str, job: impl FnOnce(&Config, &Paths) -> anyhow::Result<String> + Send + 'static) {
