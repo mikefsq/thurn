@@ -7,7 +7,7 @@ pub async fn after_accept(op: Operation, first: u16) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}/v1.0", listener.local_addr()?);
-    let graph = Graph { http: client(&origin)?, origin: origin.clone(), token: String::from("test").into(), mail_account: None };
+    let graph = Graph { http: client(&origin)?, origin: origin.clone(), token: String::from("test").into(), budget: Default::default(), background: false, mail_account: None };
     let body = !matches!(op, Operation::Get | Operation::Delete);
     let server = tokio::spawn(async move {
         for status in [first, 200] {

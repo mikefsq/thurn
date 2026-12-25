@@ -212,7 +212,7 @@ fn act(gui: &Rc<Gui>, action: Action) {
         Action::Settings => gui.open_settings(""),
         Action::Sync => {
             gui.engine.sync_now();
-            gui.calendar_sync.request();
+            gui.calendar_sync.request_manual();
             gui.contact_sync.request();
             gui.tick();
         }

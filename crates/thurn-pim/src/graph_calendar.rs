@@ -112,7 +112,7 @@ pub fn is_graph(cal: &Calendar) -> bool {
 }
 
 pub(crate) async fn graph(acct: &Account, paths: &Paths) -> Result<Graph> {
-    Graph::new(crate::oauth::graph_token(acct, paths).await?)
+    Graph::for_account(acct, crate::oauth::graph_token(acct, paths).await?)
 }
 
 /// Reject partial listings so sync never reconciles against missing pages.
@@ -445,7 +445,7 @@ pub(crate) async fn store_reply(acct: &Account, paths: &Paths, o: &Object, root:
     let g = graph(acct, paths).await?;
     let properties = json!({"singleValueExtendedProperties": [{"id": EXT, "value": root.to_string()}]});
     g.call(Operation::Patch, endpoint(&["events", &graph_id(o)?])?.as_str(), Some(&properties), condition(o)?).await?;
-    sync(acct, paths).await?;
+    refresh::after_write(&g, acct, paths, o.calendar).await?;
     Ok(())
 }
 
@@ -494,72 +494,12 @@ pub(crate) async fn current_calendar(g: &Graph, acct: &Account, cal: &Calendar) 
     bail!("Calendar no longer available")
 }
 
+pub(crate) mod refresh;
+
+/// Explicit writes and archives require a fresh inventory, including changes
+/// outside the bounded calendar view.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
-    let g = graph(acct, paths).await?;
-    let b = base();
-    let store = Store::open(paths)?;
-    let cals = all(&g, format!("{b}/me/calendars?$top=100")).await?;
-    let mut keep = vec![];
-    let mut changed = 0;
-    let now = Timestamp::now();
-    let (lo, hi) = (now - SignedDuration::from_hours(24 * 366), now + SignedDuration::from_hours(24 * 3 * 366));
-    for c in cals {
-        let cal = graph_calendar(acct, &c)?;
-        let url = &cal.url;
-        let color = Some(s(&c, "hexColor")).filter(|h| h.len() == 7).unwrap_or("");
-        let (id, enabled) = store.discover_calendar(&acct.name, &cal, color)?;
-        keep.push(id);
-        if !enabled { continue; }
-        let expand = format!("$expand=singleValueExtendedProperties($filter=id eq '{EXT}')");
-        let mut events = all(&g, format!("{url}/events?$top=100&{expand}")).await?;
-        // The calendar view supplies both modified and missing recurrence slots.
-        let mut view = all(
-            &g,
-            format!("{url}/calendarView?startDateTime={}&endDateTime={}&$top=500&$select={VIEW_SELECT}", lo.strftime("%Y-%m-%dT%H:%M:%SZ"), hi.strftime("%Y-%m-%dT%H:%M:%SZ")),
-        )
-        .await?;
-        // Cache attachment metadata for the inspector. Fetch the file itself only on request.
-        for event in events.iter_mut().chain(view.iter_mut().filter(|e| s(e, "type") == "exception")) {
-            if event["hasAttachments"] == true
-                && let Ok(files) = list_attachments(&g, s(event, "id")).await
-            {
-                event["attachments"] = serde_json::to_value(files)?;
-            }
-        }
-        let mut remaining: std::collections::HashMap<_, _> = store.events(Some(id))?
-            .into_iter().map(|h| (h.url, (h.etag, h.data, h.graph_versions))).collect();
-        let mut updates = Vec::new();
-        // Consume each response after projection instead of retaining its JSON
-        // through the database commit alongside the converted event.
-        for e in events.into_iter().filter(|e| s(e, "type") != "occurrence" && s(e, "type") != "exception") {
-            // One unusable ID must not stop the other events from syncing.
-            let Ok(obj_url) = object_url("events", s(&e, "id")) else {
-                log::warn!("{}: skipped a calendar event with an invalid ID", acct.name);
-                continue;
-            };
-            let (root, versions) = project(&e, &view, lo, hi);
-            let versions = serde_json::to_string(&versions)?;
-            let data = root.to_string();
-            let etag = s(&e, "@odata.etag");
-            if !remaining.remove(&obj_url).is_some_and(|(tag, old, v)| tag == etag && old == data && v.as_ref() == Some(&versions)) {
-                updates.push((obj_url, etag.to_owned(), data, versions));
-            }
-        }
-        drop(view);
-        // Publish both sides of an invitation match and their UID index together.
-        store.transaction(|store| {
-            for (url, etag, data, versions) in updates {
-                store.put_versioned_event(id, &url, &etag, &data, Some(&versions))?;
-                changed += 1;
-            }
-            for url in remaining.keys() {
-                changed += store.delete_event(id, url)? as usize;
-            }
-            store.set_calendar_state(id, "", "")
-        })?;
-    }
-    store.prune_service(&acct.name, crate::calendar::Service::Graph, keep)?;
-    Ok(changed)
+    refresh::run(acct, paths, calendar::SyncMode::Archive).await
 }
 
 /// Infer the offset from a regular all-day occurrence. At UTC+13, originalStart is 13 hours before
@@ -715,7 +655,7 @@ fn fields(e: &Edit, series: bool) -> Result<Value> {
 pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> Result<String> {
     let g = graph(acct, paths).await?;
     let (_, v) = g.call(Operation::Post, &format!("{}/events", cal.url), Some(&fields(e, true)?), None).await?;
-    sync(acct, paths).await?;
+    refresh::after_write(&g, acct, paths, cal.id).await?;
     created_url(&v)
 }
 
@@ -853,7 +793,7 @@ fn changed_fields(o: &Object, e: &Edit, series: bool) -> Result<Value> {
 pub async fn update(acct: &Account, paths: &Paths, o: &Object, e: &Edit) -> Result<()> {
     let g = graph(acct, paths).await?;
     g.call(Operation::Patch, endpoint(&["events", &graph_id(o)?])?.as_str(), Some(&changed_fields(o, e, true)?), condition(o)?).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::after_write(&g, acct, paths, o.calendar).await
 }
 
 /// The Graph id of one time of a series (by its original start).
@@ -888,7 +828,7 @@ pub async fn update_one(acct: &Account, paths: &Paths, o: &Object, occ: &Occurre
     let g = graph(acct, paths).await?;
     let (id, tag) = instance_target(&g, o, occ).await?;
     g.call(Operation::Patch, endpoint(&["events", &id])?.as_str(), Some(&changed_fields(o, e, false)?), tag).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::after_write(&g, acct, paths, o.calendar).await
 }
 
 async fn remove(g: &Graph, id: &str, tag: Option<&str>) -> Result<()> {
@@ -914,7 +854,7 @@ pub(crate) async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o:
     let (id, _) = instance_target(&g, o, occ).await?;
     let tag = occ.instance.and_then(|k| o.graph.instances.get(&k)).and_then(|(_, t)| valid_tag(t));
     remove(&g, &id, tag).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::after_write(&g, acct, paths, o.calendar).await
 }
 
 /// Sets a series' repeat rule (e.g. to end it earlier).
@@ -943,7 +883,7 @@ pub(crate) async fn set_rule(acct: &Account, paths: &Paths, o: &Object, rule: &s
         patch["singleValueExtendedProperties"] = json!([{"id": EXT, "value": root.to_string()}]);
     }
     g.call(Operation::Patch, url.as_str(), Some(&patch), condition(o)?).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::after_write(&g, acct, paths, o.calendar).await
 }
 
 /// Your answer to a meeting Exchange manages (sent to your Microsoft 365
@@ -962,7 +902,7 @@ pub async fn respond(acct: &Account, paths: &Paths, o: &Object, instance: Option
         body["proposedNewTime"] = json!({"start": {"dateTime": s.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}, "end": {"dateTime": e.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}});
     }
     g.call(Operation::Post, endpoint(&["events", &id, verb])?.as_str(), Some(&body), None).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::after_write(&g, acct, paths, o.calendar).await
 }
 
 async fn event_id(g: &Graph, o: &Object, instance: Option<i64>) -> Result<String> {
@@ -1082,7 +1022,7 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
             let uid = ev.text("UID");
             anyhow::ensure!(!uid.trim().is_empty(), "Missing event UID");
             if duplicates::on_server(&g, cal, &uid).await? {
-                sync(acct, paths).await?;
+                refresh::after_write(&g, acct, paths, cal.id).await?;
                 let store = Store::open_reader(paths)?;
                 anyhow::ensure!(!store.calendar_matches(cal.id, &calendar::Lookup::Uid(&uid))?.is_empty(),
                     "The event changed during sync. Check the calendar again before importing.");
@@ -1092,7 +1032,7 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
             created_url(&made)?
         }
     };
-    sync(acct, paths).await?;
+    refresh::after_write(&g, acct, paths, cal.id).await?;
     Ok(Some(url))
 }
 
@@ -1108,6 +1048,7 @@ pub(crate) async fn cancel(acct: &Account, paths: &Paths, cal: &Calendar, o: &Ob
 pub(crate) async fn create_calendar(acct: &Account, paths: &Paths, name: &str) -> Result<String> {
     let g = graph(acct, paths).await?;
     let result = g.call(Operation::Post, &format!("{}/me/calendars", base()), Some(&json!({"name": name})), None).await?;
+    Store::open(paths)?.set_state(&acct.name, refresh::LISTED, None)?;
     Ok(graph_calendar(acct, &result.1)?.url)
 }
 
@@ -1145,7 +1086,7 @@ pub async fn rename_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name
     let g = graph(acct, paths).await?;
     anyhow::ensure!(current_calendar(&g, acct, cal).await?.rights.properties == Some(true), "Calendar properties are read only");
     g.call(Operation::Patch, &cal.url, Some(&v), None).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::run(acct, paths, calendar::SyncMode::Manual).await.map(|_| ())
 }
 
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
@@ -1153,7 +1094,7 @@ pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> R
     let current = current_calendar(&g, acct, cal).await?;
     anyhow::ensure!(current.rights.delete == Some(true) && current.owner == cal.details.owner, "Cannot delete a shared, protected or default calendar");
     g.call(Operation::Delete, &cal.url, None, None).await?;
-    sync(acct, paths).await.map(|_| ())
+    refresh::run(acct, paths, calendar::SyncMode::Manual).await.map(|_| ())
 }
 
 pub fn unsupported(what: &str) -> Result<()> {

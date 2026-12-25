@@ -53,7 +53,7 @@ pub async fn send(acct: &Account, paths: &Paths, built: &Built) -> Result<()> {
         }
         let mime = mime_for_graph(built)?;
         let token = crate::oauth::graph_send_token(acct, paths).await?;
-        Ok((mime, Graph::new(token)?))
+        Ok((mime, Graph::for_account(acct, token)?))
     };
     let (mime, g) = prepared.await.map_err(|e| e.context(crate::send::NotSent))?;
     let body = base64::engine::general_purpose::STANDARD.encode(&mime).into_bytes();

@@ -2,6 +2,23 @@ use super::*;
 use super::test_util::*;
 
 #[test]
+fn graph_properties_are_bound_to_folder_identity_and_version() -> Result<()> {
+    let (s, _dir) = temp_store("graph-properties");
+    let a = s.upsert_folder("test", "a", None, None, true)?;
+    let b = s.upsert_folder("test", "b", None, None, true)?;
+    let uid = s.uid_for(a, "msg")?;
+    s.uid_for(b, "msg")?;
+    s.cache_graph_properties(a, &[(uid, "v1".into(), "[]".into())])?;
+    assert_eq!(s.graph_properties(a, "msg", "v1")?.as_deref(), Some("[]"));
+    assert_eq!(s.graph_properties(b, "msg", "v1")?, None);
+    assert_eq!(s.graph_properties(a, "msg", "v2")?, None);
+    s.drop_rid(a, uid)?;
+    s.uid_for(a, "msg")?;
+    assert_eq!(s.graph_properties(a, "msg", "v1")?, None);
+    Ok(())
+}
+
+#[test]
 fn bounded_selection_and_folder_read() -> Result<()> {
     let (store, dir) = temp_store("bulk-read");
     let a = store.upsert_folder("test", "a", None, None, true)?;

@@ -77,6 +77,9 @@ impl PimBatch {
             let error = result.is_err();
             let changed = result.as_ref().is_ok_and(|r| r.changes > 0 || r.pending_pages > 0);
             let detail = result.map(|s| s.to_string()).unwrap_or_else(|e| e);
+            if error {
+                log::warn!(account = key.as_str(); "PIM sync: service={service:?} result={} retry_pending={pending}", failure(&detail));
+            }
             if error || changed { lines.push((format!("{}: {service:?}: {detail}", app.account_label(&key)), error)); }
             // A full success also clears an earlier task failure.
             if service == Service::Calendar && !error && !failed.contains(&key)

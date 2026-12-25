@@ -111,27 +111,36 @@ impl std::fmt::Display for TaskSyncFailed {
 /// Synchronize one account. Large collections can continue on a later pass.
 /// A task failure carries [`TaskSyncFailed`].
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
-    sync_services(acct, paths, false).await
+    sync_services(acct, paths, SyncMode::Manual).await
+}
+
+/// Timer and push refreshes can reuse a recently discovered calendar list.
+pub async fn sync_background(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
+    sync_services(acct, paths, SyncMode::Background).await
 }
 
 pub async fn sync_for_archive(acct: &Account, paths: &Paths) -> Result<usize> {
-    sync_services(acct, paths, true).await?.complete()
+    sync_services(acct, paths, SyncMode::Archive).await?.complete()
 }
 
-async fn sync_services(acct:&Account,paths:&Paths,archiving:bool)->Result<crate::SyncOutcome> {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SyncMode { Manual, Background, Archive }
+
+async fn sync_services(acct:&Account,paths:&Paths,mode:SyncMode)->Result<crate::SyncOutcome> {
     let calendars = if acct.calendars_enabled() {
-        Some(sync_collections(acct,paths,archiving,false).await?)
+        Some(sync_collections(acct,paths,mode,false).await?)
     } else { None };
-    sync_tasks(acct, paths, archiving, calendars.unwrap_or_default()).await.context(TaskSyncFailed { calendars })
+    sync_tasks(acct, paths, mode, calendars.unwrap_or_default()).await.context(TaskSyncFailed { calendars })
 }
 
 /// Add the account's task results to its calendar results.
-async fn sync_tasks(acct:&Account,paths:&Paths,archiving:bool,mut outcome:crate::SyncOutcome)->Result<crate::SyncOutcome> {
+async fn sync_tasks(acct:&Account,paths:&Paths,mode:SyncMode,mut outcome:crate::SyncOutcome)->Result<crate::SyncOutcome> {
+    let archiving = mode == SyncMode::Archive;
     let service = task_service(acct);
     let dav_tasks = service == Some(Service::CalDav);
     if dav_tasks && (!acct.calendars_enabled() || acct.jmap_calendars()) {
         let dav = backend::task_dav(acct)?;
-        let more = sync_collections(&dav,paths,archiving,true).await.context("Check task access or the DAV app password")?;
+        let more = sync_collections(&dav,paths,mode,true).await.context("Check task access or the DAV app password")?;
         outcome.changes += more.changes;
         outcome.pending_pages += more.pending_pages;
     } else if let Some(s) = service.filter(|s| s.native_tasks()) {
@@ -173,10 +182,11 @@ async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_net::dav::Col
     Ok((found, delegated.map(|_| ())))
 }
 
-async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool, only_tasks:bool) -> Result<crate::SyncOutcome> {
+async fn sync_collections(acct: &Account, paths: &Paths, mode: SyncMode, only_tasks:bool) -> Result<crate::SyncOutcome> {
+    let archiving = mode == SyncMode::Archive;
     if Backend::of(acct, None) == Backend::Jmap { return crate::jmap_calendar::sync(acct, paths).await.map(Into::into); }
     if Backend::of(acct, None) == Backend::Graph {
-        return crate::graph_calendar::sync(acct, paths).await.map(Into::into);
+        return crate::graph_calendar::refresh::run(acct, paths, mode).await.map(Into::into);
     }
     let c = client(acct, paths).await?;
     let store = Store::open(paths)?;

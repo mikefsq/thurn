@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedReceiver, watch};
 use tokio::time::{Instant, sleep_until};
 
-const FIELDS: &str = "id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,importance,hasAttachments,internetMessageHeaders";
+const FIELDS: &str = "id,changeKey,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,importance,hasAttachments,internetMessageHeaders";
 // PidTagMessageSize and PidTagLastVerbExecuted are not ordinary Graph message fields.
 const EXTENDED: &str =
     "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08' or id eq 'Integer 0x1081')";
@@ -125,10 +125,15 @@ pub(crate) struct GraphRemote {
 
 impl GraphRemote {
     pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
+        Self::open(acct, paths, false).await
+    }
+
+    async fn open(acct: &Account, paths: &Paths, background: bool) -> Result<Self> {
         let store = Store::open(paths)?;
         store.check_graph_cache(acct)?;
+        let graph = Graph::for_mail(acct, paths).await?;
         Ok(Self {
-            graph: Arc::new(Graph::for_mail(acct, paths).await?),
+            graph: Arc::new(if background { graph.background() } else { graph }),
             index: sync::RemoteIndex::new(store, acct),
         })
     }
@@ -457,73 +462,15 @@ fn header(v: &Value, uid: u32) -> Result<Header> {
     })
 }
 
-/// Exchange rejects a filtered `$expand` on messages/delta, so fetch the extended properties
-/// of a delta page's changed messages through `$batch` and attach them to each entry.
-async fn add_extended(graph: &Graph, entries: &mut [Value]) -> Result<()> {
-    let want: Vec<usize> = (0..entries.len())
-        .filter(|&i| {
-            let m = &entries[i];
-            m.get("@removed").is_none() && !m["receivedDateTime"].is_null() && !m["isRead"].is_null()
-        })
-        .collect();
-    let root = base();
-    for chunk in want.chunks(20) {
-        let mut urls = HashMap::new();
-        let mut requests = Vec::new();
-        for &i in chunk {
-            let mut url = endpoint(&["messages", required(&entries[i], "id")?])?;
-            url.query_pairs_mut()
-                .append_pair("$select", "id")
-                .append_pair("$expand", EXTENDED);
-            let relative = url.as_str().strip_prefix(root.trim_end_matches('/')).context("Invalid Graph endpoint")?;
-            requests.push(json!({
-                "id": i.to_string(),
-                "method": "GET",
-                "url": relative,
-                "headers": {"Prefer": "IdType=\"ImmutableId\""},
-            }));
-            urls.insert(i, url);
-        }
-        let batch = format!("{}/$batch", root.trim_end_matches('/'));
-        let (_, reply) = graph
-            .call(Operation::ReadPost, &batch, Some(&json!({ "requests": requests })), None)
-            .await?;
-        for r in reply["responses"].as_array().into_iter().flatten() {
-            let Some(i) = r["id"].as_str().and_then(|s| s.parse::<usize>().ok()) else { continue };
-            match r["status"].as_u64() {
-                Some(200) if urls.remove(&i).is_some() => {
-                    entries[i]["singleValueExtendedProperties"] = r["body"]["singleValueExtendedProperties"].clone();
-                }
-                // The message left the folder; a later delta page or sync removes it.
-                Some(404) => {
-                    urls.remove(&i);
-                }
-                _ => {}
-            }
-        }
-        // Retry throttled or missing sub-requests individually, which honors Retry-After.
-        for (i, url) in urls {
-            match graph.call(Operation::Get, url.as_str(), None, None).await {
-                Ok((_, v)) => entries[i]["singleValueExtendedProperties"] = v["singleValueExtendedProperties"].clone(),
-                Err(e) if is_not_found(&e) => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(())
-}
+mod properties;
 
-// None means the delta cursor expired. An error fetching extended properties must
-// propagate normally, even when that request happens to return the same status.
+// Only a 410 from the delta endpoint invalidates a cursor. An enrichment
+// failure (even a 410) must not trigger a full baseline.
 async fn fetch_delta_page(graph: &Graph, url: &str, can_reset: bool) -> Result<Option<Value>> {
-    let mut page = match graph.mail_delta_page(url).await {
-        Err(e) if can_reset && e.downcast_ref::<reqwest::StatusCode>() == Some(&reqwest::StatusCode::GONE) => {
-            return Ok(None);
-        }
-        result => result?,
-    };
-    add_extended(graph, page["value"].as_array_mut().context("Graph delta missing message list")?).await?;
-    Ok(Some(page))
+    match graph.mail_delta_page(url).await {
+        Err(e) if can_reset && e.downcast_ref::<reqwest::StatusCode>() == Some(&reqwest::StatusCode::GONE) => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 struct TrackedFolder {
@@ -532,6 +479,7 @@ struct TrackedFolder {
     // (durable cursor, latest empty delta). The durable one remains safe to
     // replay on restart. Discard this shortcut if another sync advanced it.
     idle_cursor: Option<(String, String)>,
+    checkpoint: Instant,
 }
 
 async fn sync_folder(
@@ -547,36 +495,47 @@ async fn sync_folder(
     let policy = format!("{:?}", ctx.acct.sync.headers);
     let policy_key = format!("graph.window.{fid}.{}", folder.id);
     let baseline = store.graph_baseline(fid)?;
-    let cursor = if baseline.is_none() && store.folder_state(fid)?.uidvalidity != 0
-        && store.state(&ctx.acct.name, &policy_key)?.as_deref() == Some(&policy)
-    {
-        store.state(&ctx.acct.name, &key)?
-    } else {
-        None
-    };
+    let valid = store.folder_state(fid)?.uidvalidity != 0;
+    let saved_policy = store.state(&ctx.acct.name, &policy_key)?;
+    let saved = store.state(&ctx.acct.name, &key)?;
+    let valid_origin = saved.as_ref().is_none_or(|url| crate::graph::client::on_graph(url, &base()));
+    let cursor = saved.filter(|_| baseline.is_none() && valid && valid_origin && saved_policy.as_deref() == Some(&policy));
     let mut fresh = cursor.is_none();
     let mut url = endpoint(&["mailFolders", &folder.id, "messages", "delta"])?;
     url.query_pairs_mut().append_pair("$select", FIELDS);
     let first = url.to_string();
     let mut next = if let Some(saved) = &cursor {
-        match tracked.idle_cursor.take() {
-            Some((base, latest)) if base == *saved => latest,
-            _ => saved.clone(),
-        }
-    } else if let Some((remote_id, window, url)) = baseline
-        && remote_id == folder.id && window == policy && crate::graph::client::on_graph(&url, &base())
-    {
-        if url != first {
-            ctx.folder_status(&folder.name, "resuming Graph header sync from saved page");
-        }
-        url
+        let idle = tracked.idle_cursor.take().filter(|(base, _)| base == saved);
+        log::debug!(account = ctx.acct.name.as_str(), folder = folder.name.as_str();
+            "Graph mail: incremental; reason=valid {} delta cursor", if idle.is_some() { "in-memory" } else { "saved" });
+        idle.map_or_else(|| saved.clone(), |(_, latest)| latest)
     } else {
-        store.begin_graph_baseline(fid, &folder.id, &policy, &first)?;
-        first.clone()
+        let reason = match &baseline {
+            Some((remote_id, _, _)) if remote_id != &folder.id => "folder identity changed",
+            Some((_, window, _)) if window != &policy => "header policy changed during baseline",
+            Some((_, _, url)) if !crate::graph::client::on_graph(url, &base()) => "invalid checkpoint origin",
+            Some((_, _, url)) if url == &first => "baseline interrupted before first checkpoint",
+            Some(_) => "resume saved page",
+            None if !valid => "new or reset folder",
+            None if !valid_origin => "invalid delta cursor origin",
+            None if saved_policy.as_deref() != Some(&policy) => "header policy changed or missing",
+            None => "missing delta cursor",
+        };
+        log::info!(account = ctx.acct.name.as_str(), folder = folder.name.as_str(); "Graph mail: baseline; reason={reason}");
+        if let Some((remote_id, window, url)) = baseline
+            && remote_id == folder.id && window == policy && crate::graph::client::on_graph(&url, &base()) {
+            if url != first { ctx.folder_status(&folder.name, "resuming Graph header sync from saved page"); }
+            url
+        } else {
+            store.begin_graph_baseline(fid, &folder.id, &policy, &first)?;
+            first.clone()
+        }
     };
+    let mut properties = properties::Cache::default();
     let mut reset_attempted = false;
     let mut visited = HashSet::new();
     let mut changes_checked = 0;
+    let mut sparse_reads = 0;
     let mut headers_added = 0;
     // At most one page ahead. Dropping the set cancels outstanding work on error.
     let mut prefetched = tokio::task::JoinSet::new();
@@ -588,7 +547,10 @@ async fn sync_folder(
                 None => fetch_delta_page(&remote.graph, &next, next != first && !reset_attempted).await,
             }
         }).await?;
-        let Some(page) = page else {
+        let Some(mut page) = page else {
+            log::warn!(account = ctx.acct.name.as_str(), folder = folder.name.as_str();
+                "Graph mail: restarting baseline; reason=HTTP 410 on {} cursor, discarded_progress={changes_checked}",
+                if fresh { "checkpoint" } else { "delta" });
             fresh = true;
             reset_attempted = true;
             store.begin_graph_baseline(fid, &folder.id, &policy, &first)?;
@@ -598,13 +560,18 @@ async fn sync_folder(
             headers_added = 0;
             continue;
         };
-        let entries = page["value"].as_array().context("Graph delta missing message list")?;
         let (link, more) = match (page.get("@odata.nextLink"), page.get("@odata.deltaLink")) {
             (Some(Value::String(n)), None) if !visited.contains(n) => (n, true),
             (None, Some(Value::String(d))) => (d, false),
             _ => bail!("Invalid Graph delta continuation"),
         };
         ensure!(crate::graph::client::on_graph(link, &base()), "Invalid Graph delta continuation");
+        let link = link.clone();
+        let entries = page["value"].as_array_mut().context("Graph delta missing message list")?;
+        let missing = properties.restore(store, fid, entries)?;
+        if !missing.is_empty() {
+            ctx.network.read(properties.fetch(&remote.graph, &folder.id, entries, missing, fresh)).await?;
+        }
         // A normal baseline page only needs local indexing now. Sparse updates
         // and draft refreshes can still need Graph, so finish those pages first.
         if fresh && more
@@ -621,13 +588,15 @@ async fn sync_folder(
         let mut tags = Vec::new();
         let mut added = Vec::new();
         let mut seen = Vec::new();
+        let mut cache_rows = Vec::new();
         // Apply rows in page order, including a later removal of an earlier upsert.
-        for m in entries {
+        for m in entries.iter() {
             let id = required(m, "id")?;
             let existing = store.uid_for_existing(fid, id)?;
             if m.get("@removed").is_some() {
                 if let Some(uid) = existing {
                     added.retain(|h: &Header| h.uid != uid);
+                    cache_rows.retain(|(u, _, _)| *u != uid);
                     flags.retain(|(u, _)| *u != uid);
                     tags.retain(|(u, _)| *u != uid);
                     store.delete_uids(fid, &[uid])?;
@@ -638,6 +607,7 @@ async fn sync_folder(
             }
             let full;
             let msg = if m["receivedDateTime"].is_null() || m["isRead"].is_null() {
+                sparse_reads += 1;
                 let mut url = endpoint(&["mailFolders", &folder.id, "messages", id])?;
                 url.query_pairs_mut()
                     .append_pair("$select", FIELDS)
@@ -670,6 +640,7 @@ async fn sync_folder(
             }
             let uid = store.uid_for(fid, id)?;
             h.uid = uid;
+            if let Some(row) = properties::record(uid, msg) { cache_rows.push(row); }
             seen.push(uid);
             flags.push((uid, h.flags));
             tags.push((uid, h.keywords.clone()));
@@ -696,19 +667,25 @@ async fn sync_folder(
             store.merge_keywords(fid, &tags, IdentityKind::Graph, |_| true)?;
             changes_checked += entries.len();
         }
+        store.cache_graph_properties(fid, &cache_rows)?;
         if fresh {
             store.checkpoint_graph_baseline(fid, &seen, more.then_some(link.as_str()))?;
         }
         if !entries.is_empty() {
             if fresh {
+                if visited.len() == 1 || visited.len().is_multiple_of(50) || !more {
+                    log::info!(account = ctx.acct.name.as_str(), folder = folder.name.as_str();
+                        "Graph mail: baseline progress entries={changes_checked} etag_only={} metadata_hits={} bulk_hits={} bulk_version_misses={} bulk_id_misses={} individual_reads={}",
+                        properties.etag_only, properties.hits, properties.bulk_hits, properties.bulk_version_misses, properties.bulk_id_misses, properties.reads);
+                }
                 ctx.folder_status(&folder.name, format!("checked {changes_checked} Graph entries, added {headers_added} headers"));
             }
             ctx.send(Event::Changed(fid));
         }
         if !more {
-            break link.clone();
+            break link;
         }
-        next = link.clone();
+        next = link;
     };
     // Wait for the final page. An empty intermediate page can still lead
     // to a change, and even an empty baseline must reconcile deletions.
@@ -729,10 +706,23 @@ async fn sync_folder(
         push_pending(remote, store, fid).await?;
     }
     if !changed {
-        tracked.idle_cursor = cursor.map(|saved| (saved, final_cursor));
+        // Don't write on every idle poll. Checkpoint rotated tokens occasionally
+        // so a restart doesn't have to replay an arbitrarily old delta.
+        if cursor.as_ref() != Some(&final_cursor) && tracked.checkpoint.elapsed() >= Duration::from_secs(1800) {
+            store.set_state(&ctx.acct.name, &key, Some(&final_cursor))?;
+            tracked.checkpoint = Instant::now();
+            tracked.idle_cursor = None;
+        } else {
+            tracked.idle_cursor = cursor.map(|saved| (saved, final_cursor));
+        }
+        log::debug!(account = ctx.acct.name.as_str(), folder = folder.name.as_str(); "Graph mail: no changes; cursor current");
         return Ok(false);
     }
+    log::info!(account = ctx.acct.name.as_str(), folder = folder.name.as_str();
+        "Graph mail: {} entries={changes_checked} added={headers_added} pages={} metadata_hits={} bulk_hits={} individual_reads={} sparse_reads={sparse_reads}",
+        if fresh { "baseline" } else { "incremental reason=valid delta cursor" }, visited.len(), properties.hits, properties.bulk_hits, properties.reads);
     tracked.idle_cursor = None;
+    tracked.checkpoint = Instant::now();
     let mut state = store.folder_state(fid)?;
     state.uidvalidity = 1;
     store.set_folder_state(fid, state)?;
@@ -855,7 +845,7 @@ async fn refresh_folders(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store,
     let ids = sync::mirror_folders(&ctx.acct, store, folders.iter().map(|f|
         (f.id.as_str(), f.name.as_str(), ctx.acct.folders.role(&f.name, f.role))), &HashSet::new())?;
     *active = folders.into_iter().zip(ids).filter_map(|(folder, fid)|
-        Some(TrackedFolder { folder, fid: fid?, idle_cursor: None })).collect();
+        Some(TrackedFolder { folder, fid: fid?, idle_cursor: None, checkpoint: Instant::now() })).collect();
     active.sort_by_key(|f| f.folder.role != Some("inbox"));
     ctx.send(Event::Folders);
     Ok(())
@@ -888,9 +878,10 @@ async fn sync_once(
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
-    if session.is_none() {
+    let opening = session.is_none();
+    if opening {
         *session = Some(Session {
-            remote: GraphRemote::connect(&ctx.acct, &ctx.paths).await?,
+            remote: GraphRemote::open(&ctx.acct, &ctx.paths, true).await?,
             store: Store::open(&ctx.paths)?,
             active: Vec::new(),
             resume: false,
@@ -932,7 +923,12 @@ async fn sync_once(
     let inbox_only = check == inbox_poll;
     if !inbox_only { ctx.status("syncing Microsoft Graph mail"); }
     if check == Check::Discover {
+        let reason = if opening { "session start" } else if !valid { "local folder mappings changed" }
+            else if schedule.folders <= start { "folder discovery due" } else { "refresh requested or folder unavailable" };
+        log::info!(account = account.as_str(); "Graph mail: discover folders; reason={reason}");
         refresh_folders(ctx, remote, store, active).await?;
+    } else {
+        log::debug!(account = account.as_str(); "Graph mail: reuse folder list; reason=known mappings check={check:?} resume_downloads={resume}");
     }
     if !inbox_only { sync::push_local(ctx, remote, store).await?; }
     let mut changed = false;

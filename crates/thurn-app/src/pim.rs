@@ -13,6 +13,7 @@ impl App {
         let weak = self.weak.clone();
         self.calendar_timer.replace(Some(runtime::after(every, move || {
             let Some(app) = weak.upgrade() else { return };
+            log::debug!("Calendar sync requested: reason=timer interval_s={}", every.as_secs());
             app.invite_check_due.set(true);
             app.calendar_sync.request();
             app.start_calendar_sync();
@@ -24,6 +25,11 @@ impl App {
         if !self.calendar_sync.start() { return; }
         let (cfg, paths) = (self.cfg(), self.paths.clone());
         let accounts = self.calendar_sync.take_accounts();
+        let manual = self.calendar_sync.take_manual();
+        let reason = if manual { "manual refresh or settings change" } else if accounts.is_empty() {
+            "background refresh"
+        } else { "account update" };
+        log::info!("Calendar sync: reason={reason} targeted_accounts={}", accounts.len());
         if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
             self.calendar_sync.finish(false);
             return;
@@ -39,7 +45,11 @@ impl App {
                 for a in cal::accounts(&cfg) {
                     if !accounts.is_empty() && !accounts.contains(&a.name) { continue; }
                     if !network.online() { retry = true; break; }
-                    let result = block_on(network.read(cal::sync(&a, &paths)));
+                    let result = if manual {
+                        block_on(network.read(cal::sync(&a, &paths)))
+                    } else {
+                        block_on(network.read(cal::sync_background(&a, &paths)))
+                    };
                     retry |= batch.add(a.name, result);
                 }
                 if accounts.is_empty() && network.online() && let Ok(now) = Config::load(&paths.config_file)
@@ -71,6 +81,10 @@ impl App {
             app.engine.pim_sync_finished();
             let (mut lines, elsewhere, retry, batch) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false, Default::default()));
             app.calendar_sync.finish(retry);
+            if retry {
+                let delay = app.calendar_sync.retry_in().unwrap_or_default();
+                log::info!("Calendar sync pending: reason=interrupted or pages remaining retry_ms={}", delay.as_millis());
+            }
             if retry && check_invites { app.invite_check_due.set(true); }
             for (l, err) in &lines {
                 app.record_activity(l, *err);

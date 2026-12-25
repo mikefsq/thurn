@@ -67,7 +67,22 @@ fn schema_revision_tracks_migrations() {
     let migration = source.split_once("fn update_schema(").unwrap().1;
     let hash = sha_hex([SCHEMA, migration, browse::THREAD_SCHEMA, outbox::SCHEMA, event_index::SCHEMA,
         marks::SCHEMA, sent_actions::SCHEMA, contact_index::SCHEMA, include_str!("../sync_work.sql")].join("\n").replace("\r\n", "\n").as_bytes());
-    assert_eq!((SCHEMA_REVISION, hash.as_str()), (10, "4c6d8a12f57ccdce63685d770d30d009e935c54195d503f1cbab079ba66fcdcc"), "bump SCHEMA_REVISION and record the schema hash");
+    assert_eq!((SCHEMA_REVISION, hash.as_str()), (11, "8718c2eb9e72743e3cff5bc8d7c7fbf4afba2c244509dc664517de10efaa7594"), "bump SCHEMA_REVISION and record the schema hash");
+}
+
+#[test]
+fn graph_cache_upgrade_preserves_remote_ids() -> Result<()> {
+    let (_dir, mut store, folder) = followup_store()?;
+    let uid = store.uid_for(folder, "immutable")?;
+    store.db.execute_batch("DROP TABLE graph_message_properties")?;
+    store.db.execute("UPDATE meta SET value='10:'||?1 WHERE key='schema_revision'",
+        [store.db.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?])?;
+    initialize_schema(&mut store.db)?;
+    assert_eq!(store.uid_for_existing(folder, "immutable")?, Some(uid));
+    assert_eq!(store.graph_properties(folder, "immutable", "version")?, None);
+    store.cache_graph_properties(folder, &[(uid, "version".into(), "[]".into())])?;
+    assert_eq!(store.graph_properties(folder, "immutable", "version")?.as_deref(), Some("[]"));
+    Ok(())
 }
 
 #[test]

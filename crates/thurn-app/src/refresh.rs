@@ -5,6 +5,7 @@ use std::{cell::Cell, time::Duration};
 #[derive(Default)]
 pub struct Refresh {
     running: Cell<bool>,
+    manual: Cell<bool>,
     due: Cell<Option<std::time::Instant>>,
     accounts: std::cell::RefCell<std::collections::HashSet<String>>,
 }
@@ -20,6 +21,12 @@ impl Refresh {
         }
     }
     pub(crate) fn take_accounts(&self) -> std::collections::HashSet<String> { self.accounts.take() }
+    /// A simultaneous timer or push must not downgrade a manual refresh.
+    pub fn request_manual(&self) {
+        self.manual.set(true);
+        self.request();
+    }
+    pub(crate) fn take_manual(&self) -> bool { self.manual.take() }
     pub fn request(&self) {
         self.accounts.borrow_mut().clear();
         self.wake();
@@ -82,10 +89,13 @@ fn calendar_push_never_narrows_a_full_refresh() {
     assert!(refresh.start());
     assert_eq!(refresh.take_accounts().len(), 2);
     refresh.request_for("two".into());
+    refresh.request_manual();
     refresh.request();
     refresh.request_for("one".into());
     assert!(!refresh.start());
     refresh.finish(false);
     assert!(refresh.start());
     assert!(refresh.take_accounts().is_empty());
+    assert!(refresh.take_manual());
+    assert!(!refresh.take_manual());
 }

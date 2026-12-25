@@ -239,7 +239,7 @@ impl Step {
                     crate::oauth::graph_send_token(acct, paths).await?;
                     return Ok("allowed (nothing sent)".to_string());
                 }
-                let g = crate::graph::client::Graph::new(crate::oauth::graph_token(acct, paths).await?)?;
+                let g = crate::graph::client::Graph::for_account(acct, crate::oauth::graph_token(acct, paths).await?)?;
                 let path = if *check == GraphCheck::Calendars { "me/calendars?$select=name" } else { "me/contactFolders?$select=displayName" };
                 let (_, v) = g.call(crate::graph::client::Operation::Get, &format!("{}/{path}", crate::graph::client::base()), None, None).await?;
                 let names: Vec<String> = v["value"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().or(x["displayName"].as_str()).map(String::from)).collect();

@@ -10,13 +10,17 @@ pub fn backoff(attempt: u32) -> Duration { delay(15000, attempt, 480) }
 pub fn push_delay(attempt: u32) -> Duration { delay(2000, attempt, 300) }
 pub(crate) fn connect_delay(attempt: u32) -> Duration { delay(250, attempt, 60) }
 pub fn retry_after(headers: &reqwest::header::HeaderMap, attempt: u32) -> Duration {
-    let seconds = headers.get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| {
+    server_delay(headers.get("retry-after").and_then(|h| h.to_str().ok()), attempt).min(Duration::from_secs(60))
+}
+
+pub(crate) fn server_delay(value: Option<&str>, attempt: u32) -> Duration {
+    let seconds = value.and_then(|s| {
         s.trim().parse::<u64>().ok().or_else(|| {
             let date = jiff::Timestamp::strptime("%a, %d %b %Y %H:%M:%S GMT %z", format!("{s} +0000")).ok()?;
             Some((date.as_second() - jiff::Timestamp::now().as_second()).max(0) as u64)
         })
     });
-    seconds.map(|n| Duration::from_secs(n.min(60))).unwrap_or_else(|| delay(2000, attempt, 60))
+    seconds.map(Duration::from_secs).unwrap_or_else(|| delay(2000, attempt, 60))
 }
 
 use std::io::ErrorKind;

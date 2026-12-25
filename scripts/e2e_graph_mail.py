@@ -58,7 +58,10 @@ class Mailbox(QuietHandler):
             for r in body["requests"]:
                 rid = unquote(urlsplit(r["url"]).path).removeprefix("/me/messages/")
                 assert r["headers"]["Prefer"] == 'IdType="ImmutableId"' and "$expand" in parse_qs(urlsplit(r["url"]).query)
-                responses.append({"id": r["id"], "status": 200, "body": {"id": rid, "singleValueExtendedProperties": props(rid)}})
+                result = {"id": rid, "singleValueExtendedProperties": props(rid)}
+                if self.mode == "versions":
+                    result.update(changeKey="2", **{"@odata.etag": 'W/"2"'})
+                responses.append({"id": r["id"], "status": 200, "body": result})
             return self.reply(200, {"responses": responses})
         self.writes.append((self.command, path, body))
         return self.reply(200, {"id": "fixture-write"})
@@ -81,6 +84,27 @@ class Mailbox(QuietHandler):
         folder = lambda rid, name, count: dict(id=rid, displayName=name, childFolderCount=count)
         if path == "mailFolders/F/messages/one" and query.get("$select") == ["categories"]:
             return self.reply(200, {"categories": ["Outlook category"], "@odata.etag": "etag"})
+        if self.mode == "versions":
+            if path == "saved-cursor" and self.server.expire:
+                self.server.expire = False
+                return self.reply(410, {})
+            if path in ("mailFolders/F/messages/delta", "saved-cursor", "second-page"):
+                rows = []
+                for k in BULK_IDS:
+                    key = "2" if k == self.server.changed else "1"
+                    row = message(k, k)
+                    if self.server.legacy:
+                        row["@odata.etag"] = f'W/"{key}"'
+                    else:
+                        row["changeKey"] = key
+                    rows.append(row)
+                return self.reply(200, {"value": rows, "@odata.deltaLink": link+"saved-cursor"})
+            if path == "mailFolders/F/messages":
+                assert "$expand" in query and query["$select"] == ["id,changeKey"]
+                return self.reply(200, {"value": [
+                    dict(id=k, changeKey="1", **{"@odata.etag": 'W/"1"'},
+                         singleValueExtendedProperties=[{"id": "Integer 0xe08", "value": "100"}])
+                    for k in BULK_IDS]})
         if self.mode == "recovery":
             if path in ("mailFolders/F", "mailFolders/C"):
                 assert query == {"$select": ["id"]}
@@ -244,8 +268,62 @@ def recovery(cli_path):
     Mailbox.clients.clear()
 
 
+def property_cache(cli_path):
+    with serve(Mailbox) as server, fixture.fixture_profile() as home:
+        Mailbox.mode = "versions"
+        server.changed, server.expire, server.legacy = None, False, False
+        env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2", THURN_LOG="info")
+
+        def cli(*args):
+            Mailbox.requests.clear()
+            Mailbox.batches.clear()
+            result = subprocess.run([cli_path, *args], env=env, capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL, timeout=scaled(30))
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            return [p for p, _ in Mailbox.requests]
+
+        cli("account", "add", "me@example.test", "--name", "exchange", "--provider", "microsoft",
+            "--client-id", "test-app", "--no-test")
+        with (Path(home)/"config.toml").open("a") as f:
+            f.write('\n[account.sync]\nbodies = "none"\n')
+        projection = "mailFolders/F/messages"
+        assert cli("sync", "--once").count(projection) == 1 and not Mailbox.batches
+        server.expire = True
+        assert projection not in cli("sync", "--once") and not Mailbox.batches and not server.expire
+        server.changed = BULK_IDS[0]
+        assert projection not in cli("sync", "--once")
+        assert len(Mailbox.batches) == 1 and len(Mailbox.batches[0]["requests"]) == 1
+        assert server.changed in Mailbox.batches[0]["requests"][0]["url"]
+        # A pre-upgrade checkpoint keeps its original Graph $select. The
+        # resumed page only has ETags, whereas the metadata reads have both.
+        server.legacy, server.changed = True, None
+        with sqlite3.connect(Path(home) / "data/thurn.db") as db:
+            folder = db.execute("SELECT id FROM folders WHERE remote_id='F'").fetchone()[0]
+            db.execute("DELETE FROM graph_message_properties WHERE folder_id=?", (folder,))
+            db.execute("INSERT INTO graph_baselines VALUES(?,?,?,?)",
+                       (folder, "F", "All", f"http://127.0.0.1:{server.server_port}/v1.0/me/second-page"))
+        requests = cli("sync", "--once")
+        assert "second-page" in requests and requests.count(projection) == 1, requests
+        with sqlite3.connect(Path(home) / "data/thurn.db") as db:
+            cached = db.execute("SELECT count(*) FROM graph_message_properties WHERE folder_id=?", (folder,)).fetchone()[0]
+        reads = sum(len(batch["requests"]) for batch in Mailbox.batches)
+        assert (reads, cached) == (0, len(BULK_IDS)), (reads, cached)
+        server.changed = BULK_IDS[0]
+        assert projection not in cli("sync", "--once")
+        assert sum(len(batch["requests"]) for batch in Mailbox.batches) == 1
+        assert projection not in cli("sync", "--once") and not Mailbox.batches
+        print("PASS upgraded Graph checkpoint, matching ETags and persistent cache after edit")
+        log = (Path(home) / "data/thurn.log").read_text(encoding="utf-8")
+        for entry in ("reason=cold baseline", "reason=HTTP 410", "metadata_hits=97", "individual_reads=1",
+                      "reason=resume saved page", "etag_only=97", "bulk_hits=97", "bulk_version_misses=0"):
+            assert entry in log, entry
+        assert "saved-cursor" not in log and "Boîte de réception" not in log
+        print("PASS Graph metadata projection, version reuse after 410, one changed item and private sync log")
+
+
 def main():
     CLI = fixture.fixture_cli()
+    property_cache(CLI)
     recovery(CLI)
     with serve(Mailbox) as server, fixture.fixture_profile() as home:
         env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2")

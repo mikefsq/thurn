@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 10;
+pub(super) const SCHEMA_REVISION: i64 = 11;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS remote_ids (
     UNIQUE (folder_id, rid)
 );
 CREATE INDEX IF NOT EXISTS remote_ids_by_rid ON remote_ids (rid);
+CREATE TABLE IF NOT EXISTS graph_message_properties (
+    folder_id INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    properties TEXT NOT NULL,
+    PRIMARY KEY (folder_id, uid),
+    FOREIGN KEY (folder_id, uid) REFERENCES remote_ids(folder_id, uid) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS graph_baselines (
     folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
     remote_id TEXT NOT NULL,

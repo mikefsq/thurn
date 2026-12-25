@@ -25,7 +25,7 @@ impl Api {
         ensure!(task_service(a) == Some(s), "Task provider changed");
         Ok(match s {
             GoogleTasks => Self::Google(google::Api::connect(GOOGLE, crate::oauth::access_token(a, p).await?)?),
-            GraphTasks => Self::Graph(Graph::new(crate::oauth::graph_tasks_token(a, p).await?)?),
+            GraphTasks => Self::Graph(Graph::for_account(a, crate::oauth::graph_tasks_token(a, p).await?)?),
             JmapTasks => {
                 let j = CollectionApi::connect(a, p, TASKS).await?;
                 ensure!(
@@ -149,7 +149,10 @@ pub(in crate::calendar) async fn sync(
     targets: &[&Calendar],
     refreshed: &mut HashSet<i64>,
 ) -> Result<usize> {
-    let api = Api::connect(a, p, s).await?;
+    let api = match Api::connect(a, p, s).await? {
+        Api::Graph(g) if targets.is_empty() => Api::Graph(g.background()),
+        api => api,
+    };
     let store = Store::open(p)?;
     let mut lists = Vec::new();
     let mut keep = vec![];
@@ -224,6 +227,11 @@ pub(in crate::calendar) async fn sync(
                     Api::Google(g) => changes::google_tasks(g, &key, &r.token).await?,
                     Api::Graph(g) => {
                         let (mut batch, next) = changes::graph(g, &key, &r.token).await?;
+                        let reason = if r.token.is_empty() { "no cursor" } else if batch.full {
+                            "cursor rejected (HTTP 410)"
+                        } else { "saved cursor" };
+                        log::info!(account = a.name.as_str(); "Graph tasks list {}: full={} reason={reason} updates={} removals={}",
+                            r.id, batch.full, batch.rows.len(), batch.removed.len());
                         if r.details.task_extensions {
                             graph_tree::expand(g, &store, &r, &key, &mut batch).await?;
                         }

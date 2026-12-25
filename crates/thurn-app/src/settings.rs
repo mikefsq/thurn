@@ -50,7 +50,8 @@ impl App {
         if books || identities { self.reload_contacts(); }
         let apply_invitations = !old.calendar.auto_apply && cfg.calendar.auto_apply;
         if apply_invitations { self.invite_check_due.set(true); }
-        if apply_invitations || calendars || reconnect { self.calendar_sync.request(); }
+        if calendars { self.calendar_sync.request_manual(); }
+        else if apply_invitations || reconnect { self.calendar_sync.request(); }
         if old.calendar.sync_minutes != cfg.calendar.sync_minutes { self.start_calendar_sync(); }
 
         let virus = old.filters.virus != cfg.filters.virus;

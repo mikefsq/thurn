@@ -55,7 +55,9 @@ const READ_IDLE: Duration = Duration::from_secs(60);
 const MAX_RESPONSE: u64 = 128 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Transfer { Api, Delta, Download, Upload }
+enum Transfer { Api, Delta, Download, Upload, Batch(usize) }
+
+mod budget;
 
 #[derive(Debug)]
 pub struct RenewalFailed;
@@ -67,6 +69,8 @@ pub struct Graph {
     origin: String,
     http: reqwest::Client,
     token: std::sync::RwLock<String>,
+    budget: std::sync::Arc<budget::Budget>,
+    background: bool,
     mail_account: Option<(Box<crate::config::Account>, crate::Paths)>,
 }
 
@@ -128,6 +132,41 @@ fn client(base: &str) -> Result<reqwest::Client> {
         .build()?)
 }
 
+// Report the type of request without emitting IDs, filters, or cursor URLs.
+fn resource(url: &str) -> &'static str {
+    let path = url.split('?').next().unwrap_or_default();
+    if path.ends_with("/$batch") { "batch" }
+    else if path.ends_with("/messages/delta") { "message delta" }
+    else if path.ends_with("/calendarView/delta") { "calendar delta" }
+    else if path.ends_with("/calendars") { "calendar list" }
+    else if path.contains("/todo/") { "tasks" }
+    else if path.contains("/contact") { "contacts" }
+    else if path.contains("/attachments") { "attachments" }
+    else if path.contains("/events") || path.contains("/calendar") { "events" }
+    else if path.contains("/messages") { "messages" }
+    else if path.contains("/mailFolders") { "folders" }
+    else { "other" }
+}
+
+fn batch_delay(reply: &Value) -> Option<Duration> {
+    reply["responses"].as_array()?.iter().filter_map(|r| {
+        if !matches!(r["status"].as_u64(), Some(429 | 503)) { return None; }
+        let header = r["headers"].as_object().and_then(|h| h.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after")).map(|(_, v)| v));
+        if let Some(sec) = header.and_then(Value::as_u64) { return Some(Duration::from_secs(sec)); }
+        Some(crate::retry::server_delay(header.and_then(Value::as_str), 0))
+    }).max()
+}
+
+#[test]
+fn batch_honors_longest_throttle_even_on_http_success() {
+    assert_eq!(batch_delay(&json!({"responses":[
+        {"status":200},{"status":429,"headers":{"Retry-After":"91"}},
+        {"status":429,"headers":{"retry-after":125}},{"status":404}
+    ]})), Some(Duration::from_secs(125)));
+    assert_eq!(batch_delay(&json!({"responses":[{"status":429}]})), Some(Duration::from_secs(2)));
+}
+
 static HTTP: std::sync::LazyLock<Result<reqwest::Client, String>> =
     std::sync::LazyLock::new(|| client(&base()).map_err(|e| format!("{e:#}")));
 
@@ -139,18 +178,46 @@ impl Graph {
             http: HTTP.clone().map_err(anyhow::Error::msg)?,
             origin,
             token: token.into(),
-            mail_account: None,
+            budget: Default::default(), background: false, mail_account: None,
         })
     }
 
+    /// Scope scheduling to the mailbox, independent of OAuth scope or token.
+    pub fn for_account(acct: &crate::config::Account, token: String) -> Result<Self> {
+        let mut g = Self::new(token)?;
+        let user = acct.user();
+        g.budget = budget::shared(if user.is_empty() { &acct.name } else { user }, &acct.name);
+        Ok(g)
+    }
+
+    pub fn background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
     pub async fn for_mail(acct: &crate::config::Account, paths: &crate::Paths) -> Result<Self> {
-        let mut client = Self::new(crate::oauth::graph_mail_token(acct, paths).await?)?;
+        let mut client = Self::for_account(acct, crate::oauth::graph_mail_token(acct, paths).await?)?;
         client.mail_account = Some((Box::new(acct.clone()), paths.clone()));
         Ok(client)
     }
 
     /// Retry refused requests. An ambiguous failure must never replay a mutation.
     pub async fn call(&self, op: Operation, url: &str, body: Option<&Value>, if_match: Option<&str>) -> Result<(reqwest::StatusCode, Value)> {
+        if matches!(op, Operation::ReadPost) && url.ends_with("/$batch") {
+            let batch = body.context("Empty Graph batch")?;
+            let count = batch["requests"].as_array().map_or(0, Vec::len);
+            anyhow::ensure!((1..=20).contains(&count), "Invalid Graph batch size");
+            let body = Some(("application/json", serde_json::to_vec(batch)?));
+            let response = self.request_with_prefer(op, url, body, if_match, Transfer::Batch(count)).await?;
+            // Publish a sub-request's cooldown before other work can take its slots.
+            let _permit = response.extensions().get::<std::sync::Arc<budget::Permit>>().cloned();
+            let reply = Self::decode(response, op, url).await?;
+            if let Some(delay) = batch_delay(&reply.1) {
+                self.budget.defer(delay);
+                log::warn!(account = self.budget.account.as_str(); "Graph batch throttled: operations={count} cooldown_s={}", delay.as_secs());
+            }
+            return Ok(reply);
+        }
         let body = match body {
             Some(b) => Some(("application/json", serde_json::to_vec(b)?)),
             None => None,
@@ -161,6 +228,10 @@ impl Graph {
     /// Accept an explicit content type for non-JSON requests.
     pub async fn call_raw(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<(reqwest::StatusCode, Value)> {
         let resp = self.request(op, url, body, if_match).await?;
+        Self::decode(resp, op, url).await
+    }
+
+    async fn decode(resp: reqwest::Response, op: Operation, url: &str) -> Result<(reqwest::StatusCode, Value)> {
         let method = op.method();
         let status = resp.status();
         let bytes = transfer::read_body(resp, READ_IDLE, MAX_RESPONSE).await
@@ -199,11 +270,18 @@ impl Graph {
         let method = op.method();
         let body = body.map(|(mime, data)| (mime, bytes::Bytes::from(data)));
         let mut renewed = false;
+        let cost = if let Transfer::Batch(count) = kind { count } else { 1 };
+        let scan = matches!(kind, Transfer::Delta | Transfer::Batch(_)) || self.background && matches!(op, Operation::Get | Operation::ReadPost);
+        let account = self.budget.account.as_str();
+        let resource = resource(url);
         for attempt in 0..6 {
+            let permit = self.budget.acquire(cost, scan).await;
+            log::debug!(account; "Graph {method} resource={resource} attempt={}", attempt + 1);
             let token = self.token.read().unwrap().clone();
             let mut req = self.http.request(method.clone(), url).bearer_auth(&token);
             if self.mail_account.is_some() { req = req.header("Prefer", "IdType=\"ImmutableId\""); }
             if kind == Transfer::Delta { req = req.header("Prefer", "odata.maxpagesize=100"); }
+            if url.contains("/calendarView/delta?") { req = req.header("Prefer", "odata.maxpagesize=500"); }
             if let Some((mime, bytes)) = &body {
                 req = req.header("Content-Type", *mime);
                 if kind != Transfer::Upload { req = req.body(bytes.clone()); }
@@ -219,7 +297,10 @@ impl Graph {
             let resp = match result {
                 Err(e) if attempt < 5 && e.downcast_ref::<reqwest::Error>()
                     .is_some_and(|e| e.is_connect() || kind != Transfer::Download && op.replayable() && (e.is_timeout() || e.is_request())) => {
-                    tokio::time::sleep(crate::retry::connect_delay(attempt)).await;
+                    drop(permit);
+                    let delay = crate::retry::connect_delay(attempt);
+                    log::warn!(account; "Graph {method} resource={resource} retry; reason=transport failure delay_ms={}", delay.as_millis());
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 result => result.with_context(|| format!("{method} {url}"))?,
@@ -227,6 +308,8 @@ impl Graph {
             let status = resp.status();
             // A baseline of a large mailbox can outlive its access token.
             if status == reqwest::StatusCode::UNAUTHORIZED && let Some((acct, paths)) = &self.mail_account {
+                drop(resp);
+                drop(permit);
                 if !renewed && attempt < 5 {
                     let fresh = crate::oauth::graph_mail_token_except(acct, paths, &token).await
                         .context(RenewalFailed)?;
@@ -239,11 +322,14 @@ impl Graph {
                 return Err(anyhow::Error::msg(status).context(format!(
                     "Microsoft rejected the sign-in for {}. Sign in again in Account Settings → Servers.", acct.label())));
             }
-            if (status.as_u16() == 429 || op.replayable() && status.as_u16() == 503) && attempt < 5 {
-                let wait = crate::retry::retry_after(resp.headers(), attempt);
-                drop(resp);
-                tokio::time::sleep(wait).await;
-                continue;
+            if matches!(status.as_u16(), 429 | 503) {
+                let header = resp.headers().get("retry-after").and_then(|h| h.to_str().ok());
+                let wait = crate::retry::server_delay(header, attempt);
+                self.budget.defer(wait);
+                let retry = attempt < 5 && (status.as_u16() == 429 || op.replayable());
+                log::warn!(account; "Graph {method} resource={resource} status={} attempt={}/6 operations={cost} cooldown_s={} retry_after={} retry={retry}",
+                    status.as_u16(), attempt + 1, wait.as_secs(), header.is_some());
+                if retry { continue; }
             }
             if !status.is_success() {
                 let text = tokio::time::timeout(READ_IDLE, resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
@@ -253,6 +339,8 @@ impl Graph {
                     && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')));
                 return Err(http_error(&method, url, status, code.unwrap_or_default()));
             }
+            let mut resp = resp;
+            resp.extensions_mut().insert(permit);
             return Ok(resp);
         }
         bail!("{url}: the server kept asking to wait")
@@ -312,7 +400,7 @@ mod tests {
             http: client(&origin)?,
             origin: origin.clone(),
             token: String::from("access").into(),
-            mail_account: Some((Box::new(acct.clone()), paths.clone())),
+            budget: Default::default(), background: false, mail_account: Some((Box::new(acct.clone()), paths.clone())),
         };
         let server = tokio::spawn(async move {
             for token in ["access", "fresh"] {
@@ -342,7 +430,7 @@ mod tests {
             http: client(&origin)?,
             origin: origin.clone(),
             token: String::from("test").into(),
-            mail_account: None,
+            budget: Default::default(), background: false, mail_account: None,
         };
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await?;
@@ -379,7 +467,7 @@ mod tests {
     async fn graph_mime_upload_uses_progress_deadlines() -> Result<()> {
         transfer::testing::check_upload(async |url, bytes| {
             let origin = url.split_once("/me/").unwrap().0.to_owned();
-            let graph = Graph { http: client(&origin)?, origin, token: "test".to_owned().into(), mail_account: None };
+            let graph = Graph { http: client(&origin)?, origin, token: "test".to_owned().into(), budget: Default::default(), background: false, mail_account: None };
             graph.call_raw(Operation::Post, &url, Some(("text/plain", bytes)), None).await?;
             Ok(())
         }).await

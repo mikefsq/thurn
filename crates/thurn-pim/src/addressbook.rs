@@ -37,7 +37,7 @@ pub fn uses_graph(acct: &Account) -> bool {
 }
 
 async fn graph(acct: &Account, paths: &Paths) -> Result<crate::graph::client::Graph> {
-    crate::graph::client::Graph::new(crate::oauth::graph_token(acct, paths).await?)
+    crate::graph::client::Graph::for_account(acct, crate::oauth::graph_token(acct, paths).await?)
 }
 
 /// Refresh the folder listing and store contacts whose ETags changed.
@@ -83,7 +83,7 @@ pub use crate::dav_client::{client, client_for};
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
     if acct.jmap_contacts() { return crate::jmap_contacts::sync(acct, paths).await.map(Into::into); }
     if uses_graph(acct) {
-        return sync_graph_with(&graph(acct, paths).await?, &acct.name, paths).await.map(Into::into);
+        return sync_graph_with(&graph(acct, paths).await?.background(), &acct.name, paths).await.map(Into::into);
     }
     let c = client(acct, paths, Kind::Contacts).await?;
     let found = c.collections(Kind::Contacts).await.map_err(|e| hint(acct, e))?;

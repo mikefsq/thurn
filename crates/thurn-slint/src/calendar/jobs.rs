@@ -104,7 +104,7 @@ pub fn sync(g: &Gui) {
         window::reload(g);
         return window::status(g, "Local calendars are saved on this computer.");
     }
-    g.calendar_sync.request();
+    g.calendar_sync.request_manual();
     window::status(g, if g.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
 }
 

@@ -51,6 +51,25 @@ class Graph(QuietHandler):
                          isRemovable=True, allowedRoles=["read", "write"]),
                     dict(id="delegated", emailAddress={"address": "assistant@example.org"},
                          role="delegateWithPrivateEventAccess", isRemovable=True)]
+        elif path == "/v1.0/me/calendarView/delta":
+            if self.server.cursor_error and "cursor" in self.path:
+                if self.server.cursor_error == 410:
+                    self.server.cursor_error = None
+                    return self.send(410)
+                return self.reply({"value": [{"id": "a", "@removed": {}}]})
+            link = f"http://127.0.0.1:{self.server.server_port}{path}?cursor=primary"
+            changes = self.server.changes if "cursor" in self.path else self.server.events
+            return self.reply({"value": changes, "@odata.deltaLink": link})
+        elif path == "/v1.0/me/calendars/other/events":
+            if self.server.expect_inventory:
+                assert "$select=id,type,changeKey" in self.path, self.path
+            rows = [dict(self.server.events[0], id="team", iCalUId="team", hasAttachments=False)]
+        elif path == "/v1.0/me/calendars/owner/events":
+            rows = self.server.events
+        elif path == "/v1.0/me/calendars/owner/events/b":
+            return self.reply(self.server.events[1])
+        elif path == "/v1.0/me/events/a/attachments":
+            rows = [dict(id="file", name="plan.txt", size=5)]
         elif path.endswith(("/events", "/calendarView")):
             rows = []
         else:
@@ -96,6 +115,11 @@ class Graph(QuietHandler):
     def do_PATCH(self):
         assert self.headers["Authorization"] == "Bearer fixture"
         fields = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1.0/me/events/b":
+            assert self.headers["If-Match"] == 'W/"v2"'
+            self.server.events[1].update(fields, changeKey="3", **{"@odata.etag": 'W/"v3"'})
+            self.server.calls.append(self.path)
+            return self.reply(self.server.events[1])
         if self.path == "/v1.0/me/todo/lists/extra":
             self.server.extra_lists[0].update(fields)
             return self.reply(self.server.extra_lists[0])
@@ -141,7 +165,7 @@ provider = "microsoft"
 [account.cal]
 ''')
     cfg.chmod(0o600)
-    env = fixture.environment(home, server.server_port)
+    env = fixture.environment(home, server.server_port, THURN_LOG="info")
 
     def calendar(*args):
         code, out = run(home, "calendar", *args, cli=binary, env=env)
@@ -157,10 +181,59 @@ provider = "microsoft"
     server.calls = []
     server.forbidden = False
     server.calendars = [
-        dict(id="owner", name="Mine", owner={"address": "me@o365.example"}, canEdit=True, canShare=True),
+        dict(id="owner", name="Mine", isDefaultCalendar=True, owner={"address": "me@o365.example"}, canEdit=True, canShare=True),
         dict(id="other", name="Team", owner={"address": "other@example.org"}, canEdit=False, canShare=False),
     ]
+    server.changes, server.cursor_error = [], None
+    server.expect_inventory = False
+    server.events = [
+        dict(id=k, iCalUId=k, type="singleInstance", changeKey="1", subject="Event " + k,
+             hasAttachments=k == "a", **{"@odata.etag": 'W/"v1"'},
+             start=dict(dateTime="2026-12-25T12:00:00", timeZone="UTC"),
+             end=dict(dateTime="2026-12-25T13:00:00", timeZone="UTC"))
+        for k in ("a", "b")
+    ]
+    delta = "/v1.0/me/calendarView/delta"
+    listing = "/v1.0/me/calendars/owner/events"
+    attachments = "/v1.0/me/events/a/attachments"
     calendar("sync")
+    assert server.calls.count(attachments) == server.calls.count(listing) == 1, server.calls
+    server.expect_inventory = True
+    server.calls.clear()
+    calendar("sync")
+    assert server.calls.count(delta) == 1 and not {listing, attachments}.intersection(server.calls), server.calls
+    server.calls.clear()
+    server.events[1].update(subject="Updated", changeKey="2", **{"@odata.etag": 'W/"v2"'})
+    server.changes = [server.events[1]]
+    calendar("sync")
+    assert listing + "/b" in server.calls and listing not in server.calls, server.calls
+    # Leaving the bounded time window does not mean the event was deleted.
+    server.calls.clear()
+    server.changes = [{"id": "a", "@removed": {"reason": "deleted"}}]
+    calendar("sync")
+    assert listing in server.calls and attachments not in server.calls, server.calls
+    server.changes, server.cursor_error = [], "malformed"
+    code, out = run(home, "calendar", "sync", cli=binary, env=env)
+    assert code != 0, out
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        events = list(db.execute("SELECT data FROM events WHERE data LIKE '%BEGIN:VEVENT%'"))
+        assert len(events) == 3 and any("Updated" in row[0] for row in events), events
+    server.calls.clear()
+    server.cursor_error = 410
+    calendar("sync")
+    assert server.calls.count(delta) == 2 and listing in server.calls and attachments not in server.calls, server.calls
+    server.expect_inventory = False
+    log = (Path(home) / "data/thurn.log").read_text(encoding="utf-8")
+    for entry in ("reason=delta current", "reason=calendar version check", "reason=delta cursor rejected",
+                  "reason=event removed from view", "attachment_hits=1", "cursor retained"):
+        assert entry in log, entry
+    assert "cursor=primary" not in log and "plan.txt" not in log
+    print("PASS Graph calendar delta, version inventory, partial updates, failed cursor, reset and attachment reuse")
+    server.calls.clear()
+    calendar("edit", "Updated", "--location", "Elm St")
+    assert "/v1.0/me/events/b" in server.calls and listing in server.calls, server.calls
+    assert "/v1.0/me/calendars/other/events" not in server.calls and attachments not in server.calls, server.calls
+    print("PASS Graph event edit refreshes only the affected calendar")
     out = calendar("sharing", "o365", "Mine")
     assert "alex@example.org" in out and "View Only" in out and "Custom Access" in out, out
     server.calls.clear()

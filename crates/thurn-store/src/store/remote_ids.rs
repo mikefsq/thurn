@@ -1,6 +1,31 @@
 use super::*;
 
 impl Store {
+    /// Exchange properties are valid for exactly one server version. Local flag
+    /// edits are deliberately separate from this cache.
+    pub fn graph_properties(&self, folder: i64, rid: &str, version: &str) -> Result<Option<String>> {
+        if version.is_empty() { return Ok(None); }
+        Ok(self.db.prepare_cached(
+            "SELECT p.properties FROM remote_ids r JOIN graph_message_properties p USING(folder_id,uid)
+             WHERE r.folder_id=?1 AND r.rid=?2 AND p.version=?3"
+        )?.query_row(params![folder, rid, version], |r| r.get(0)).optional()?)
+    }
+
+    pub fn cache_graph_properties(&self, folder: i64, rows: &[(u32, String, String)]) -> Result<()> {
+        if rows.is_empty() { return Ok(()); }
+        self.transaction(|s| {
+            let mut insert = s.db.prepare_cached(
+                "INSERT INTO graph_message_properties(folder_id,uid,version,properties) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(folder_id,uid) DO UPDATE SET version=excluded.version, properties=excluded.properties
+                 WHERE version<>excluded.version OR properties<>excluded.properties"
+            )?;
+            for (uid, version, properties) in rows {
+                insert.execute(params![folder, uid, version, properties])?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn uid_for_existing(&self, folder: i64, rid: &str) -> Result<Option<u32>> {
         Ok(self.db.query_row(
             "SELECT uid FROM remote_ids WHERE folder_id=?1 AND rid=?2",
