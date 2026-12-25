@@ -1,6 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
 import { AppWindow, Theme, Icons, Label, DimLabel, Line, Title, ToolButton, SearchField, Splitter, Cmd, Frame } from "../common/widgets.slint";
-import { Cal, View, Found } from "views.slint";
+import { EventPanel, EventData } from "editor.slint";
+import { AddressList } from "../common/address-field.slint";
+import { Cal, View, Found, EventBounds } from "views.slint";
 import { Timeline } from "timeline.slint";
 import { Month } from "month.slint";
 import { Year } from "year.slint";
@@ -19,6 +21,7 @@ component ResultRow inherits Rectangle {
     accessible-description: found.source;
     accessible-action-default => { root.opened(); }
     keys := FocusScope {
+        enabled: !EventData.attached;
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") { root.opened(); return accept; }
@@ -46,7 +49,19 @@ component ResultRow inherits Rectangle {
     }
 }
 
+export struct PopoverPosition {
+    x: length, y: length, arrow-x: length, arrow-y: length,
+    right: bool, vertical: bool, below: bool,
+}
+
 export component CalendarWindow inherits AppWindow {
+    pure callback position-editor(event: EventBounds, w: length, h: length, area-width: length, area-height: length) -> PopoverPosition;
+    property <length> panel-width: min(470px, self.width - 16px);
+    property <length> panel-height: min(EventData.invited ? 660px : 540px, self.height - 16px);
+    property <bool> anchored: Cal.editing >= 0 && Cal.anchor.width > 0px && Cal.anchor.height > 0px;
+    out property <PopoverPosition> placement: root.position-editor(Cal.anchor, panel-width, panel-height, self.width, self.height);
+    public function focus-calendar() { keys.focus(); }
+
     in property <string> heading-strong;
     in property <string> heading;
     in property <string> back-label;
@@ -68,6 +83,7 @@ export component CalendarWindow inherits AppWindow {
     preferred-height: 800px;
 
     keys := FocusScope {
+        enabled: !EventData.attached;
         focus-on-click: false;
         focus-on-tab-navigation: false;
         init => { self.focus(); }
@@ -226,5 +242,53 @@ export component CalendarWindow inherits AppWindow {
             }
             DimLabel { text: root.status; font-size: Theme.small; vertical-stretch: 0; min-height: Theme.small * 1.4; min-width: 0px; accessible-role: AccessibleRole.text; }
         }
+    }
+
+    // Draw the editor and its shadow on the same surface as the calendar.
+    if EventData.attached: FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape || (event.modifiers.control && event.text == "w")) {
+                EventData.dismiss();
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            clicked => { EventData.dismiss(); }
+            scroll-event(event) => { accept }
+        }
+        card := Rectangle {
+            x: root.anchored ? root.placement.x : (root.width - self.width) / 2;
+            y: root.anchored ? root.placement.y : (root.height - self.height) / 2;
+            width: root.panel-width;
+            height: root.panel-height;
+            property <bool> vertical: root.placement.vertical;
+            property <bool> leading: self.vertical ? root.placement.below : root.placement.right;
+            property <length> tip: root.anchored ? 12px : 0px;
+            body := Rectangle {
+                x: !card.vertical && card.leading ? card.tip : 0px;
+                y: card.vertical && card.leading ? card.tip : 0px;
+                width: card.width - (card.vertical ? 0px : card.tip);
+                height: card.height - (card.vertical ? card.tip : 0px);
+                border-radius: 14px;
+                background: Theme.background;
+                drop-shadow-blur: 18px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: #00000066;
+                TouchArea { }
+            }
+            // Keep the pointer above the shadow and behind the controls.
+            if root.anchored: Path {
+                x: card.vertical ? root.placement.arrow-x - 12px : card.leading ? 0px : card.width - 24px;
+                y: !card.vertical ? root.placement.arrow-y - 12px : card.leading ? 0px : card.height - 24px;
+                width: 24px;
+                height: 24px;
+                commands: "M 0 12 L 12 0 L 24 12 L 12 24 Z";
+                fill: Theme.background;
+            }
+            EventPanel { x: body.x; y: body.y; width: body.width; height: body.height; }
+        }
+        AddressList { }
     }
 }

@@ -14,6 +14,7 @@ mod files;
 mod jobs;
 mod management;
 mod month;
+mod popover;
 mod reminders;
 mod sharing;
 mod sidebar;
@@ -21,6 +22,7 @@ mod tasks;
 mod timeline;
 mod views;
 mod window;
+mod work;
 mod year;
 #[cfg(test)]
 mod events_tests;
@@ -47,6 +49,7 @@ pub struct State {
     pub object_range: Cell<Option<(CalendarTime, CalendarTime)>>,
     pub events: editor::State,
     task_objects: RefCell<Vec<Object>>,
+    work: work::State,
     /// Drawn events. Their place is the `id` in the screen.
     shown: RefCell<Vec<Occurrence>>,
     found: RefCell<Vec<Occurrence>>,
@@ -70,7 +73,7 @@ impl Default for State {
             frame: Default::default(), window: Default::default(), view: Cell::new(ui::View::Week),
             anchor: Default::default(), tz: Cell::new(Tz::LOCAL), cals: Default::default(), hidden: Default::default(),
             objects: Default::default(), object_range: Default::default(), events: Default::default(),
-            task_objects: Default::default(), shown: Default::default(), found: Default::default(), days: Default::default(),
+            work: Default::default(), task_objects: Default::default(), shown: Default::default(), found: Default::default(), days: Default::default(),
             scroll_to: Default::default(), mini: Default::default(), drag: Default::default(), ghost: Default::default(),
             copied: Default::default(), task_scope: Default::default(), task_lists: Default::default(), tasks: Default::default(),
         }

@@ -41,13 +41,20 @@ impl TaskWindow {
         let ctx = &m.context[i];
         let date = |s: &Option<String>| s.as_ref().and_then(|v| v.parse().ok()).map_or_else(|| "Never".into(), |d| dates::relative(d, today));
         let p = self.window.global::<TaskPlanner>();
+        let left = ctx.end - i - 1 - ctx.completed;
+        let work = match left {
+            0 if ctx.completed > 0 => "All tasks complete".into(),
+            0 => "No tasks yet".into(),
+            1 => "1 task left".into(),
+            _ => format!("{left} tasks left"),
+        };
         p.set_review(PlanReview {
-            count: format!("Project {} of {}  ·  {} remaining", pos + 1, queue.len(), ctx.end - i - 1 - ctx.completed).into(),
+            count: format!("Project {} of {}  ·  {work}", pos + 1, queue.len()).into(),
             previous: pos > 0,
             next: pos + 1 < queue.len(),
             last: format!("Last reviewed · {}", date(&flow.last_review)).into(),
             due: format!("Due {}", date(&flow.review)).into(),
-            every: format!("Every {} days", if flow.review_days == 0 { 7 } else { flow.review_days }).into(),
+            every: match flow.review_days { 1 => "Daily".into(), 0 | 7 => "Weekly".into(), n => format!("Every {n} days").into() },
         });
         p.set_reviewing(true);
         Some(i)

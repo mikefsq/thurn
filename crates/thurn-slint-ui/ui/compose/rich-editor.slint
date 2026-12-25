@@ -120,9 +120,9 @@ export component RichToolbar inherits Rectangle {
         padding-left: 6px;
         spacing: 2px;
         alignment: start;
-        StyleButton { letter: "B"; name: "bold"; weight: 700; tip: "Bold (Ctrl+B)"; checked: RichText.state.bold; }
-        StyleButton { letter: "I"; name: "italic"; slanted: true; tip: "Italic (Ctrl+I)"; checked: RichText.state.italic; }
-        StyleButton { letter: "U"; name: "underline"; line-below: true; tip: "Underline (Ctrl+U)"; checked: RichText.state.underline; }
+        StyleButton { letter: "B"; name: "bold"; weight: 700; tip: "Bold (\{@keys(Control + B).to-string()})"; checked: RichText.state.bold; }
+        StyleButton { letter: "I"; name: "italic"; slanted: true; tip: "Italic (\{@keys(Control + I).to-string()})"; checked: RichText.state.italic; }
+        StyleButton { letter: "U"; name: "underline"; line-below: true; tip: "Underline (\{@keys(Control + U).to-string()})"; checked: RichText.state.underline; }
         StyleButton { letter: "S"; name: "strike"; line-through: true; tip: "Strikethrough"; checked: RichText.state.strike; }
         Line { vertical: true; }
         Rectangle {
@@ -140,7 +140,7 @@ export component RichToolbar inherits Rectangle {
         Line { vertical: true; }
         if !root.tight: ToolButton { text: "• List"; clicked => { RichText.act("bullets", ""); } }
         if !root.tight: ToolButton { text: "1. List"; clicked => { RichText.act("numbers", ""); } }
-        if !root.tight: ToolButton { text: "❝ Quote"; tip: "Quote level: Ctrl+' more, Ctrl+Alt+' less"; clicked => { RichText.act("quote", ""); } }
+        if !root.tight: ToolButton { text: "❝ Quote"; tip: "Quote level: " + @keys(Control + "'").to-string() + " more, " + @keys(Control + Alt + "'").to-string() + " less"; clicked => { RichText.act("quote", ""); } }
         link := ToolButton {
             text: "Link…";
             clicked => { popup.show(); }

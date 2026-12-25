@@ -9,15 +9,18 @@ use slint::ComponentHandle;
 pub(super) enum Destination { Existing(Option<cal::TaskBinding>), Create(String) }
 
 #[derive(Clone)]
-enum Choice { Project(Destination), Tag(String) }
+enum Choice { Project(Destination, String), Tag(String) }
 
-struct Shown { title: String, choice: Choice, active: bool, created: bool }
+struct Shown { choice: Choice, active: bool, created: bool }
+
+/// Where to return focus and whether to commit the choice immediately.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin { Inspector, Inbox, Outline }
 
 /// Open chooser.
 pub struct Picks {
     project: bool,
-    /// Save at once. Set when opened from the outline.
-    immediate: bool,
+    origin: Origin,
     options: Vec<(String, Choice)>,
     /// Tags of each selected task.
     values: Vec<Vec<String>>,
@@ -47,20 +50,20 @@ impl Picks {
                     None if n > 0 => "−  ",
                     None => "□  ",
                 };
-            } else {
-                exact |= title.rsplit(" › ").next().is_some_and(|s| s.to_lowercase() == q);
+            } else if let Choice::Project(_, project_name) = choice {
+                exact |= project_name.to_lowercase() == q;
             }
             shown.push(format!("{prefix}{title}").into());
-            self.rows.push(Shown { title: title.clone(), choice: choice.clone(), active: prefix.starts_with('✓'), created: false });
+            self.rows.push(Shown { choice: choice.clone(), active: prefix.starts_with('✓'), created: false });
         }
         if self.can_create && !q.is_empty() && !exact && (self.project || !q.contains(',')) {
             let (title, choice) = if self.project {
-                (format!("Create “{name}” in {}", self.dest), Choice::Project(Destination::Create(name.into())))
+                (format!("Create “{name}” in {}", self.dest), Choice::Project(Destination::Create(name.into()), name.into()))
             } else {
                 (format!("Create “{name}”"), Choice::Tag(name.into()))
             };
             shown.push(title.as_str().into());
-            self.rows.push(Shown { title, choice, active: false, created: true });
+            self.rows.push(Shown { choice, active: false, created: true });
         }
         shown
     }
@@ -75,8 +78,7 @@ pub(super) fn wire(w: &Rc<TaskWindow>, p: TaskPicker<'_>) {
     p.on_apply(move || if let Some(w) = weak.upgrade() { w.apply_picks(); });
     let weak = Rc::downgrade(w);
     p.on_close(move || if let Some(w) = weak.upgrade() {
-        let outline = w.close_picks().is_some_and(|p| p.immediate);
-        if outline { w.focus_selection(); }
+        w.close_picks();
     });
 }
 
@@ -90,11 +92,12 @@ impl TaskWindow {
     }
 
     pub(super) fn quick_pick(self: &Rc<Self>, project: bool) {
-        if !self.ready() || !self.check_field(&self.selected(), if project { "Project" } else { "Tags" }) { return; }
+        if !self.organizing() && !self.ready() { return; }
+        if !self.check_field(&self.selected(), if project { "Project" } else { "Tags" }) { return; }
         self.picker(self.row_anchor(), project, true);
     }
 
-    pub(super) fn picker(self: &Rc<Self>, at: Point, project: bool, immediate: bool) {
+    pub(super) fn picker(self: &Rc<Self>, at: Point, project: bool, from_outline: bool) {
         if self.picking.get() || self.busy.get() { return; }
         let m = self.model();
         let form = self.editing.borrow();
@@ -104,12 +107,15 @@ impl TaskWindow {
         };
         let mut options = vec![];
         if project {
-            options.push(("No project · move to top level".to_owned(), Choice::Project(Destination::Existing(None))));
             for (i, r) in m.items.iter().enumerate() {
-                if r.task.calendar == list.id && r.workflow.project && !r.finished() && !m.context[i].unresolved && !f.contains_branch(&m, i) {
-                    options.push((m.path(i), Choice::Project(Destination::Existing(Some(r.task.binding.clone())))));
-                }
+                if !r.workflow.project || r.finished() || m.context[i].unresolved || f.contains_branch(&m, i) { continue; }
+                let index = m.index(r.task.calendar);
+                if !f.accepts_project(&m.lists[index]) { continue; }
+                let title = format!("{}  —  {}", r.task.summary, m.labels[index]);
+                options.push((title, Choice::Project(Destination::Existing(Some(r.task.binding.clone())), r.task.summary.clone())));
             }
+            options.sort_by_cached_key(|(title, _)| title.to_lowercase());
+            options.insert(0, ("No project · move to top level".to_owned(), Choice::Project(Destination::Existing(None), "Find or create a project".into())));
         } else {
             let p = self.prefs.borrow();
             for id in p.organize.ordered() {
@@ -123,10 +129,11 @@ impl TaskWindow {
             }
         }
         let heading = if values.len() > 1 { format!("{} tasks selected", values.len()) } else { String::new() };
+        let origin = if !from_outline { Origin::Inspector } else if self.organizing() { Origin::Inbox } else { Origin::Outline };
         let picks = Picks {
-            project, immediate, options, values,
-            can_create: !project || list.can_create_task(),
-            dest: m.labels[m.index(list.id)].clone(),
+            project, origin, options, values,
+            can_create: !project || list.is_some_and(Calendar::can_create_task),
+            dest: list.map(|c| m.labels[m.index(c.id)].clone()).unwrap_or_default(),
             edits: Edits::new(),
             rows: vec![],
         };
@@ -155,16 +162,18 @@ impl TaskWindow {
     fn close_picks(&self) -> Option<Picks> {
         self.picker_ui(|p| p.set_open(false));
         self.picking.set(false);
-        self.picks.take()
+        let picks = self.picks.take()?;
+        if picks.origin != Origin::Inspector { self.focus_selection(); }
+        Some(picks)
     }
 
     fn choose_pick(self: &Rc<Self>, i: usize) {
         let choice = {
             let mut picks = self.picks.borrow_mut();
             let Some(p) = picks.as_mut() else { return };
-            let Some(Shown { title, choice, active, created }) = p.rows.get(i) else { return };
+            let Some(Shown { choice, active, created }) = p.rows.get(i) else { return };
             match choice {
-                Choice::Project(dest) => Some((dest.clone(), title.clone())),
+                Choice::Project(dest, title) => Some((dest.clone(), title.clone())),
                 Choice::Tag(name) => {
                     let (name, on, created) = (name.clone(), !active, *created);
                     if created { p.options.push((name.clone(), Choice::Tag(name.clone()))); }
@@ -177,25 +186,16 @@ impl TaskWindow {
             self.picker_ui(|p| p.set_text("".into()));
             return self.filter_picks("");
         };
-        let immediate = self.close_picks().is_some_and(|p| p.immediate);
+        let Some(picks) = self.close_picks() else { return };
         self.change(|f| f.assign(dest, &title));
-        self.finish_picks(immediate);
+        if picks.origin == Origin::Outline { self.save_form(false); }
     }
 
     fn apply_picks(self: &Rc<Self>) {
         let Some(picks) = self.close_picks() else { return };
         if !picks.edits.is_empty() {
             self.change_tags(|f| f.apply_tags(&picks.edits));
-            self.finish_picks(picks.immediate);
-        } else if picks.immediate {
-            self.focus_selection();
-        }
-    }
-
-    fn finish_picks(self: &Rc<Self>, immediate: bool) {
-        if immediate {
-            self.focus_selection();
-            self.save_form(false);
+            if picks.origin == Origin::Outline { self.save_form(false); }
         }
     }
 }

@@ -122,6 +122,7 @@ fn clear(gui: &Gui) {
 
 /// Call after the list selection or its conversation changed.
 pub fn selection_changed(gui: &Gui) {
+    side(gui).set_single_message(list::selected_count(gui) == 1);
     refresh(gui, "files");
     if side(gui).get_query().is_empty() { refresh(gui, "contacts"); }
 }

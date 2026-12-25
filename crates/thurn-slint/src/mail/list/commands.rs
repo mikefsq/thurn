@@ -330,8 +330,7 @@ fn fill_menu(gui: &Gui, pos: Option<usize>) -> bool {
         scan: if gui.cfg().filters.virus == ClamMode::Off { ScanMenu::None }
             else if gui.manual_scan.borrow().is_some() { ScanMenu::Cancel }
             else if super::selected_row(gui).is_some() { ScanMenu::Scan } else { ScanMenu::None },
-        tags: ModelRc::new(VecModel::from_iter(gui.cfg().tags().iter().enumerate()
-            .map(|(i, t)| SharedString::from(if i < 9 { format!("{}   ({})", t.name, i + 1) } else { t.name.clone() })))),
+        tags: ModelRc::new(VecModel::from_iter(gui.cfg().tags().iter().map(|t| SharedString::from(t.name.as_str())))),
         ..Default::default()
     };
     if large(gui) { (menu.read, menu.unread) = ("Mark Selection Read".into(), "Mark Selection Unread".into()); }

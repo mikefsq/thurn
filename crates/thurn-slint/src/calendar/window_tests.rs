@@ -190,6 +190,45 @@ fn menus_open_at_the_pointer() -> anyhow::Result<()> {
 }
 
 #[test]
+fn editor_follows_selected_event() -> anyhow::Result<()> {
+    let (s, w) = session()?;
+    fill(&s)?;
+    let cal = w.global::<ui::Cal>();
+    for (view, title) in [("w", "Meeting 1"), ("w", "Holiday"), ("m", "Budget")] {
+        s.key(&w, view, &[]);
+        let event = s.labelled(&w, title);
+        let at = event.absolute_position();
+        let height = event.size().height;
+        s.click(&w, title);
+        let form = w.global::<ui::EventData>();
+        assert!(form.get_attached());
+        assert!(s.gui.frames.find::<ui::EventEditor>().is_none());
+        assert_eq!(feed::shown(&s.gui, cal.get_editing()).unwrap().summary, title);
+        assert_eq!(form.get_summary(), title);
+        assert!(form.get_status().is_empty() && form.get_reply_comment().is_empty());
+        let anchor = cal.get_anchor();
+        let pos = w.get_placement();
+        assert!(anchor.height > 0. && anchor.width > 0., "{title} at {at:?}");
+        if !pos.vertical {
+            assert!((pos.arrow_y + pos.y - at.y - height / 2.).abs() < 2., "{title} at {at:?}, arrow {pos:?}");
+        }
+        s.shot(&w, &format!("anchored-{title}"));
+        // Neither a diagnostic nor a draft invitation reply belongs to the next event.
+        form.set_status("Prior status".into());
+        form.set_reply_comment("Unsent comment".into());
+        if view == "m" {
+            s.click(&w, "Calendars");
+        } else {
+            s.key(&w, Key::Escape, &[]);
+        }
+        assert!(!form.get_attached());
+        assert_eq!(cal.get_editing(), -1);
+        assert!(!w.global::<ui::Frame>().get_blocked());
+    }
+    Ok(())
+}
+
+#[test]
 fn keyboard_selects_events() -> anyhow::Result<()> {
     let (s, w) = session()?;
     let week = fill(&s)?;
@@ -210,7 +249,7 @@ fn keyboard_selects_events() -> anyhow::Result<()> {
     // Working hours stay in view while the selection is there.
     assert!(w.global::<ui::Cal>().get_scroll() < -300.);
     s.key(&w, Key::Return, &[]);
-    s.window::<ui::EventEditor>();
+    assert!(w.global::<ui::EventData>().get_attached() && w.global::<ui::Cal>().get_anchor().height > 0.);
     Ok(())
 }
 
@@ -229,6 +268,10 @@ fn calendar_list_and_tasks() -> anyhow::Result<()> {
     window::show_occurrence(&s.gui, id, "a", start);
     assert!(cal::calendars(&s.db)?[0].visible);
     assert_eq!(chosen(&s).1, week + 1.day());
+    // An outside click dismisses the popover without activating the control underneath.
+    s.click(&w, "On this computer");
+    assert!(!w.global::<ui::EventData>().get_attached());
+    assert!(side.get_accounts().row_data(0).unwrap().open);
     window::show_occurrence(&s.gui, id, "a", start + jiff::SignedDuration::from_secs(60));
     assert_eq!(w.get_status(), "This event has moved or is no longer available.");
 
@@ -254,6 +297,8 @@ fn calendar_list_and_tasks() -> anyhow::Result<()> {
     s.key(&w, Key::Return, &[]);
     idle(&s);
     assert_eq!(side.get_tasks().iter().map(|t| t.title).collect::<Vec<_>>(), ["Tea"]);
+    let model = thurn_app::tasks::Model::load(&s.db, &s.gui.cfg())?;
+    assert!(model.items.iter().any(|r| r.task.summary == "Tea" && r.workflow.inbox));
     side.invoke_task_menu(0);
     idle(&s);
     assert_eq!(side.get_tasks().row_count(), 0);
@@ -294,5 +339,63 @@ fn settings_and_zones() -> anyhow::Result<()> {
     assert!(weak.upgrade().is_none(), "window leaked");
     s.run("calendar");
     assert_eq!(chosen(&s).0, ui::View::Week);
+    Ok(())
+}
+
+#[test]
+fn plan_and_move_task_in_calendar_then_detect_a_new_conflict() -> anyhow::Result<()> {
+    let (s, w) = session()?;
+    let g = &s.gui;
+    let date = feed::today(g) + 1.day();
+    let time = |h| format!(":{}T{h:02}0000", date.strftime("%Y%m%d"));
+    let list = cal::calendars(&s.db)?.remove(0);
+    let edit = cal::TaskEdit { title: Some("Prepare slides".into()), ..Default::default() };
+    let flow = cal::Workflow { estimate_minutes: Some(45), ..Default::default() };
+    cal::save_tasks(&g.paths, &g.cfg(), &[cal::TaskAction::Create(list.task_list_id(), edit, flow)])?;
+    put(&s, 0, "a", &event("a", "Standup", &time(9), "DURATION:PT30M"))?;
+    super::reload(g);
+    g.calendar.view.set(ui::View::Day);
+    window::show_date(g, date, false);
+    w.set_tasks_visible(true);
+    s.settle();
+    w.window().take_snapshot()?;
+    let cal = w.global::<ui::Cal>();
+    let at = s.labelled(&w, "Standup").absolute_position();
+    let source = s.labelled(&w, "Open Prepare slides");
+    let task = w.global::<ui::Side>().get_tasks().row_data(0).unwrap();
+    assert!(!task.plan.is_empty(), "cannot plan task {}", task.reason);
+    s.shot(&w, "calendar-before-plan");
+    let start = source.absolute_position();
+    let from = LogicalPosition::new(start.x + 32., start.y + 10.);
+    let to = LogicalPosition::new(at.x + 48., at.y + cal.get_hour());
+    let send = |event| { w.window().dispatch_event(event); s.settle(); };
+    send(WindowEvent::PointerMoved { position: from });
+    send(WindowEvent::PointerPressed { position: from, button: PointerEventButton::Left });
+    for n in 1..=8 {
+        let position = LogicalPosition::new(from.x + (to.x - from.x) * n as f32 / 8., from.y + (to.y - from.y) * n as f32 / 8.);
+        send(WindowEvent::PointerMoved { position });
+    }
+    s.shot(&w, "calendar-planning");
+    assert!(cal.get_shadow().active, "no task preview for {from:?} to {to:?}");
+    send(WindowEvent::PointerReleased { position: to, button: PointerEventButton::Left });
+    idle(&s);
+    let block = || cal.get_timed().iter().find(|e| e.id < -1).expect("work block on the grid");
+    assert_eq!((block().start, block().end, block().conflict), (600, 645, false));
+    s.shot(&w, "calendar-task-plan");
+    let item = s.labelled(&w, "Task · Prepare slides");
+    let p = item.absolute_position();
+    let size = item.size();
+    item.mock_drag(LogicalPosition::new(p.x + size.width / 2., p.y + size.height / 2. + cal.get_hour()), PointerEventButton::Left);
+    idle(&s);
+    assert_eq!((block().start, block().end), (660, 705));
+    assert_eq!(titles(&s, date), ["09:00 Standup"]);
+    put(&s, 0, "b", &event("b", "Client call", &time(11), "DURATION:PT30M"))?;
+    super::reload(g);
+    assert!(block().conflict && block().lanes == 2);
+    s.shot(&w, "calendar-task-conflict");
+    g.calendar.view.set(ui::View::Week);
+    super::views::redraw(g);
+    assert!(block().conflict);
+    s.shot(&w, "calendar-task-week");
     Ok(())
 }

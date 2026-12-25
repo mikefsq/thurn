@@ -266,8 +266,22 @@ impl Frame {
         }
     }
 
-    /// Custom native event filters must forward activation replies as well as focus.
+    /// Custom native event filters must forward modifier and activation events as well as focus.
     pub fn activation_event(&self, _event: &WindowEvent) {
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::ModifiersChanged(modifiers) = _event {
+            use slint::winit_030::winit::keyboard::{ModifiersKeyState::Unknown, ModifiersState};
+            // AppKit can supply the Command flag on a letter without a physical
+            // flagsChanged key press. Slint only clears missing modifiers on this
+            // event. Supply the missing press using Slint's macOS Command mapping.
+            if modifiers.state() == ModifiersState::SUPER
+                && modifiers.lsuper_state() == Unknown && modifiers.rsuper_state() == Unknown
+            {
+                self.window(|w| w.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                    text: slint::platform::Key::Control.into(),
+                }));
+            }
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         if let WindowEvent::ActivationTokenDone { serial, token } = _event {
             if !self.activation_target.borrow().as_ref().is_some_and(|(s, _)| s == serial) { return; }

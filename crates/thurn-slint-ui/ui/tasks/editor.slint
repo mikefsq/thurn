@@ -1,12 +1,13 @@
 import { LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
-import { ButtonRow, DimLabel, Icon, Icons, Label, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { ButtonRow, DimLabel, Icon, Icons, Label, Line, Theme, Title, ToolButton } from "../common/widgets.slint";
 import { Beside, Check, Choice, Interval, Labelled, Note, TipButton } from "controls.slint";
+import { ScheduleActions, SchedulePanel, ScheduleView } from "availability.slint";
 import { TaskPicker } from "picker.slint";
 
 /// Note, or a button when `action` is not negative.
 export struct TaskLine { text: string, tip: string, action: int }
 
-export struct TaskDateField { text: string, enabled: bool }
+export struct TaskDateField { text: string, enabled: bool, unset: bool }
 
 export struct TaskForm {
     heading: string,
@@ -15,6 +16,22 @@ export struct TaskForm {
     multi: bool,
     writable: bool,
     can-save: bool,
+    can-organize: bool,
+    inbox-position: int,
+    inbox-id: string,
+    can-move: bool,
+    inbox-count: int,
+    modified: bool,
+    mail: bool,
+    sender: string,
+    owner: int,
+    people: [string],
+    linked: bool,
+    related: string,
+    suggested-project: string,
+    suggested-deadline: string,
+    suggested-tags: [string],
+    selection-title: string,
     lines: [TaskLine],
     activity: [string],
     series: bool,
@@ -22,6 +39,7 @@ export struct TaskForm {
 
     lists: [string],
     list: int,
+    destination-fixed: bool,
     context: string,
     quote: bool,
     quote-on: bool,
@@ -37,6 +55,11 @@ export struct TaskForm {
 
     start: TaskDateField,
     planned: TaskDateField,
+    can-plan: bool,
+    work: string,
+    estimate: int,
+    follows: bool,
+    availability: ScheduleView,
     deadline: TaskDateField,
     reminder: TaskDateField,
     next-review: TaskDateField,
@@ -79,7 +102,10 @@ export global TaskEditor {
     in-out property <string> title;
     in-out property <string> notes;
     in-out property <string> tag-text;
+    in-out property <string> person;
+    callback person-edited(value: string, suggest: bool);
     in-out property <bool> more;
+    in-out property <bool> scheduling;
     in-out property <bool> note-open;
     in-out property <bool> history-open;
     /// Text field with the focus.
@@ -87,6 +113,9 @@ export global TaskEditor {
 
     callback typed(field: string, text: string);
     callback title-accepted;
+    callback schedule(action: string, index: int);
+    callback quick-date(field: string, days: int);
+    out property <string> organize-key: @keys(Control + Shift + O).to-string();
     callback pick-date(field: string, x: length, y: length);
     callback pick-tags(x: length, y: length);
     callback pick-project(x: length, y: length);
@@ -98,9 +127,18 @@ export global TaskEditor {
     callback tag-removed(index: int);
     callback tag-added(index: int);
     callback line(action: int);
+    callback open-mail;
     callback change-series;
     callback skip;
     callback stop;
+    callback organize;
+    callback browse-inbox(step: int);
+    callback move-list;
+    callback use-selection;
+    callback related;
+    callback suggest-project;
+    callback suggest-deadline;
+    callback suggest-tag(index: int);
     callback save;
     callback cancel;
 }
@@ -114,12 +152,15 @@ component PickButton inherits TipButton {
     changed open => { if (!self.open && self.mine) { self.mine = false; self.focus(); } }
 }
 
-component DateButton inherits TipButton {
+component DateButton inherits ToolButton {
+    icon: Icons.x-office-calendar;
+    align: start;
     in property <string> field;
     in property <TaskDateField> value;
-    text: value.text;
+    in property <bool> quick;
+    text: quick ? "Pick…" : value.text;
     enabled: value.enabled;
-    tip: value.enabled || !TaskEditor.form.writable ? "" : "Unavailable for this list";
+    tip: quick ? "Choose another date" : value.enabled || !TaskEditor.form.writable ? "" : "Unavailable for this list";
     horizontal-stretch: 1;
     accessible-label: field;
     accessible-description: value.text;
@@ -130,7 +171,23 @@ component DateRow inherits Beside {
     in property <string> field;
     in property <TaskDateField> value;
     caption: field;
-    DateButton { field: root.field; value: root.value; }
+    property <bool> quick: TaskEditor.form.can-organize && (field == "Planned" || field == "Deadline")
+        && value.unset && value.enabled && root.width >= Theme.font * 22;
+    DateButton { field: root.field; value: root.value; quick: root.quick; }
+    if quick || (field == "Planned" && value.unset && value.enabled && root.width >= 285px): ToolButton {
+        text: "Today";
+        accessible-label: root.field == "Planned" ? "Plan for Today" : "Due Today";
+        tip: self.accessible-label;
+        tint: Theme.accent;
+        clicked => { TaskEditor.quick-date(root.field, 0); }
+    }
+    if quick: ToolButton {
+        text: "Tomorrow";
+        accessible-label: root.field == "Planned" ? "Plan for Tomorrow" : "Due Tomorrow";
+        tip: self.accessible-label;
+        tint: Theme.accent;
+        clicked => { TaskEditor.quick-date(root.field, 1); }
+    }
 }
 
 /// Header of a part that opens below it.
@@ -183,16 +240,76 @@ component TagField inherits VerticalLayout {
             clicked => { TaskEditor.tag-added(i); entry.focus(); }
         }
     }
-    entry := LineEdit {
-        text <=> TaskEditor.tag-text;
-        placeholder-text: root.form.tag-hint;
-        accessible-label: "Tags";
-        enabled: root.form.tags-field;
-        changed has-focus => { if (self.has-focus) { TaskEditor.typing = "Tags"; } else if (TaskEditor.typing == "Tags") { TaskEditor.typing = ""; } }
-        edited(text) => { TaskEditor.tags-typed(text); }
-        accepted => { TaskEditor.tags-accepted(); }
-        if !root.form.tags-field && root.form.writable: Tooltip { text: @markdown("Unavailable for this list"); }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        entry := LineEdit {
+            horizontal-stretch: 1;
+            min-width: 60px;
+            text <=> TaskEditor.tag-text;
+            placeholder-text: root.form.tag-hint;
+            accessible-label: "Tags";
+            enabled: root.form.tags-field;
+            changed has-focus => { if (self.has-focus) { TaskEditor.typing = "Tags"; } else if (TaskEditor.typing == "Tags") { TaskEditor.typing = ""; } }
+            edited(text) => { TaskEditor.tags-typed(text); }
+            accepted => { TaskEditor.tags-accepted(); }
+            if !root.form.tags-field && root.form.writable: Tooltip { text: @markdown("Unavailable for this list"); }
+        }
+        PickButton {
+            text: root.form.multi ? root.form.tag-button : "Choose…";
+            accessible-label: "Choose Tags…";
+            tip: "Browse, create or remove tags";
+            enabled: root.form.tags-enabled;
+            pick(x, y) => { TaskEditor.pick-tags(x, y); }
+        }
     }
+}
+
+component OwnerField inherits VerticalLayout {
+    property <TaskForm> form: TaskEditor.form;
+    spacing: 4px;
+    function use-person(value: string) {
+        TaskEditor.person = value;
+        TaskEditor.person-edited(value, false);
+    }
+    Beside {
+        caption: "Owner";
+        Choice {
+            model: ["Me", "Delegated to…", "Me, waiting for…"];
+            index: root.form.owner;
+            enabled: root.form.writable;
+            label: "Task owner";
+            picked(i) => { TaskEditor.choose("Owner", i); }
+        }
+    }
+    if form.owner != 0: HorizontalLayout {
+        spacing: Theme.gap;
+        LineEdit {
+            horizontal-stretch: 1;
+            min-width: 60px;
+            text <=> TaskEditor.person;
+            placeholder-text: "Name or email";
+            accessible-label: root.form.owner == 1 ? "Delegated to" : "Waiting for";
+            read-only: !root.form.writable;
+            changed has-focus => { if (self.has-focus) { TaskEditor.typing = "Person"; } else if (TaskEditor.typing == "Person") { TaskEditor.typing = ""; } }
+            edited(value) => { TaskEditor.person-edited(value, true); }
+        }
+        if root.form.writable && root.form.sender != "" && TaskEditor.person != root.form.sender: TipButton {
+            text: "Use Sender";
+            tip: root.form.sender;
+            clicked => { root.use-person(root.form.sender); }
+        }
+    }
+    for person in form.people: ToolButton {
+        text: person;
+        tip: person;
+        icon: Icons.avatar-default;
+        align: start;
+        tint: Theme.accent;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        clicked => { root.use-person(person); }
+    }
+    if form.owner != 0: Note { text: "Tracked on this device. No email is sent."; }
 }
 
 component NotesField inherits TextEdit {
@@ -300,32 +417,88 @@ component Advanced inherits VerticalLayout {
 }
 
 component Form inherits VerticalLayout {
+    callback reveal-owner(top: length, bottom: length);
     property <TaskForm> form: TaskEditor.form;
     padding: 12px;
     spacing: 8px;
     alignment: start;
 
-    if form.new: Labelled { caption: "Title"; TitleField { } }
-    if !form.new && form.heading != "": Title { text: root.form.heading; }
-    if form.context != "": DimLabel { text: root.form.context; }
-    if form.new: Labelled {
-        caption: "Save in";
-        Choice {
-            model: root.form.lists;
-            index: root.form.list;
-            label: "Save in";
-            picked(i) => { TaskEditor.choose("List", i); }
+    property <bool> expanded;
+    property <bool> details: !form.mail || expanded;
+    if !form.new && (form.context != "" || form.can-move): HorizontalLayout {
+        spacing: Theme.gap;
+        DimLabel { text: root.form.context; horizontal-stretch: 1; min-width: 0px; }
+        if root.form.can-move: ToolButton {
+            text: "Move…";
+            enabled: !root.form.modified;
+            tip: "Move to another task list";
+            clicked => { TaskEditor.move-list(); }
         }
     }
+    if form.sender != "" || form.linked: HorizontalLayout {
+        spacing: Theme.gap;
+        if root.form.sender != "": DimLabel {
+            text: "From " + root.form.sender;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            accessible-role: text;
+            Tooltip { text: @markdown("\{root.form.sender}"); }
+        }
+        if root.form.linked: ToolButton {
+            icon: Icons.mail-read;
+            text: "Open Email";
+            accessible-label: "Open Original Email";
+            tip: "Open the original email on this device";
+            tint: Theme.accent;
+            clicked => { TaskEditor.open-mail(); }
+        }
+    }
+    if form.new: Labelled { caption: "Title"; TitleField { } }
+    if form.selection-title != "" && form.selection-title != TaskEditor.title: HorizontalLayout {
+        alignment: start;
+        TipButton {
+            text: "Use selected text as title";
+            tip: root.form.selection-title;
+            clicked => { TaskEditor.use-selection(); }
+        }
+    }
+    if form.context != "" && form.new: DimLabel { text: root.form.context; }
     for line in form.lines: VerticalLayout {
         if line.action < 0: Note { text: line.text; }
         if line.action >= 0: HorizontalLayout {
             alignment: start;
-            TipButton { text: line.text; tip: line.tip; clicked => { TaskEditor.line(line.action); } }
+            ToolButton { text: line.text; tip: line.tip; tint: Theme.accent; clicked => { TaskEditor.line(line.action); } }
         }
     }
-    if form.activity.length > 0: Fold { caption: "Recent activity"; open <=> TaskEditor.history-open; }
-    if form.activity.length > 0 && TaskEditor.history-open: Inset { for entry in root.form.activity: Note { text: entry; } }
+    if form.related != "": VerticalLayout {
+        Label { text: "Already linked · " + root.form.related; overflow: elide; }
+        HorizontalLayout {
+            alignment: start;
+            TipButton { text: "Open Existing Task"; tip: root.form.related; clicked => { TaskEditor.related(); } }
+        }
+    }
+    if form.suggested-project != "" || form.suggested-tags.length > 0 || form.suggested-deadline != "": VerticalLayout {
+        spacing: 4px;
+        DimLabel { text: "Suggestions from mail"; }
+        FlexboxLayout {
+            spacing: 6px;
+            if root.form.suggested-deadline != "": TipButton {
+                text: "Due · " + root.form.suggested-deadline;
+                tip: "Use the date mentioned in this email";
+                clicked => { root.expanded = true; TaskEditor.suggest-deadline(); }
+            }
+            if root.form.suggested-project != "": TipButton {
+                text: "Project · " + root.form.suggested-project;
+                tip: "Use this project for the task";
+                clicked => { root.expanded = true; TaskEditor.suggest-project(); }
+            }
+            for tag[i] in root.form.suggested-tags: TipButton {
+                text: "+ " + tag;
+                tip: "Add the " + tag + " tag";
+                clicked => { root.expanded = true; TaskEditor.suggest-tag(i); }
+            }
+        }
+    }
     if form.series: Note { text: "Use Microsoft To Do to complete an occurrence. This changes the entire series."; }
     if form.series: Labelled {
         caption: "New series rule";
@@ -349,16 +522,8 @@ component Form inherits VerticalLayout {
         flipped(on) => { TaskEditor.check("Quote", on); }
     }
 
-    if !form.new && !form.multi && form.open: Labelled { caption: "Title"; TitleField { } }
-    if !form.new && !form.multi && form.open: Labelled { caption: "Notes"; NotesField { } }
-    if form.new: HorizontalLayout {
-        spacing: Theme.gap;
-        Labelled { horizontal-stretch: 1; caption: "Planned"; DateButton { field: "Planned"; value: root.form.planned; } }
-        Labelled { horizontal-stretch: 1; caption: "Deadline"; DateButton { field: "Deadline"; value: root.form.deadline; } }
-    }
-    if form.new: Fold { caption: "Add note"; open <=> TaskEditor.note-open; }
-    if form.new && TaskEditor.note-open: NotesField { }
-    if form.open: Labelled {
+    if form.mail: Fold { caption: "Project, tags, owner, dates and notes"; open <=> root.expanded; }
+    if form.open && (details || form.destination-fixed || (form.list < 0 && form.project-enabled)): Labelled {
         caption: "Project";
         PickButton {
             text: root.form.project;
@@ -367,19 +532,59 @@ component Form inherits VerticalLayout {
             pick(x, y) => { TaskEditor.pick-project(x, y); }
         }
     }
-    if form.repair != "": Note { text: root.form.repair; }
-    if form.open && !form.new: DateRow { field: "Start"; value: root.form.start; }
-    if form.open && !form.new: DateRow { field: "Planned"; value: root.form.planned; }
-    if form.open && !form.new: DateRow { field: "Deadline"; value: root.form.deadline; }
-    if form.open: Labelled { caption: "Tags"; TagField { } }
-    if form.open: PickButton {
-        text: root.form.tag-button;
-        tip: "Browse, create or remove tags";
-        enabled: root.form.tags-enabled;
-        pick(x, y) => { TaskEditor.pick-tags(x, y); }
+    if form.new && details: HorizontalLayout {
+        spacing: Theme.gap;
+        Labelled { horizontal-stretch: 1; caption: "Planned"; DateButton { field: "Planned"; value: root.form.planned; } }
+        Labelled { horizontal-stretch: 1; caption: "Deadline"; DateButton { field: "Deadline"; value: root.form.deadline; } }
     }
-    if form.open && !form.new: Beside { caption: "Priority"; PriorityBox { } }
-    if form.open && !form.new: DateRow { field: "Reminder"; value: root.form.reminder; }
+    if form.new && details: Fold { caption: "Add note"; open <=> TaskEditor.note-open; }
+    if form.new && details && TaskEditor.note-open: NotesField { }
+    if form.repair != "": Note { text: root.form.repair; }
+    if form.open && details: Labelled { caption: "Tags"; TagField { } }
+    if form.open && details && !form.multi: OwnerField {
+        // Suggestions arrive asynchronously and can extend below the fixed save bar.
+        changed height => {
+            if (root.form.people.length > 0) { root.reveal-owner(self.y, self.y + self.height); }
+        }
+    }
+    if form.open && !form.new && !form.multi: Fold { caption: TaskEditor.notes == "" ? "Add note" : "Notes"; open <=> TaskEditor.note-open; }
+    if form.open && !form.new && !form.multi && TaskEditor.note-open: NotesField { }
+    if form.open && !form.new: VerticalLayout {
+        spacing: 6px;
+        Line { }
+        Title { text: "Schedule"; }
+        if root.form.estimate > 0: DimLabel { text: "Estimate · \{root.form.estimate} min"; }
+        DateRow { field: "Planned"; value: root.form.planned; }
+        if root.form.work != "": Beside {
+            caption: "Work time";
+            Label {
+                text: root.form.work;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                accessible-role: text;
+                Tooltip { text: @markdown("Planned on this device · \{root.form.work}"); }
+            }
+            if root.form.can-plan: ToolButton {
+                icon: Icons.window-close;
+                tip: "Remove work time and keep the planned day";
+                accessible-label: "Remove work time";
+                clicked => { TaskEditor.schedule("clear", 0); }
+            }
+        }
+        DateRow { field: "Deadline"; value: root.form.deadline; }
+        if root.form.follows: FlexboxLayout {
+            DimLabel { text: "Follows calendar event"; }
+            ToolButton { text: "Unlink"; tip: "Keep the current deadline"; clicked => { TaskEditor.schedule("unlink", 0); } }
+        }
+        if root.form.can-plan: ScheduleActions {
+            run(action, i) => { TaskEditor.schedule(action, i); }
+        }
+        Fold { caption: "Start, reminder and priority"; open <=> TaskEditor.scheduling; }
+        if TaskEditor.scheduling: DateRow { field: "Start"; value: root.form.start; }
+        if TaskEditor.scheduling: DateRow { field: "Reminder"; value: root.form.reminder; }
+        if TaskEditor.scheduling: Beside { caption: "Priority"; PriorityBox { } }
+        Line { }
+    }
     if form.alarm-note != "": Note { text: root.form.alarm-note; }
     if form.repeat-note != "": Note { text: root.form.repeat-note; }
     if form.repeat-note != "": TipButton {
@@ -392,29 +597,135 @@ component Form inherits VerticalLayout {
         tip: "Keep this task and its children";
         clicked => { TaskEditor.stop(); }
     }
-    if form.open && !form.multi: Fold { caption: "Organization and repeat"; open <=> TaskEditor.more; }
-    if form.open && !form.multi && TaskEditor.more: Inset { Advanced { } }
-    if form.limits != "": Note { text: root.form.limits; }
+    if form.open && details && !form.multi: Fold { caption: "Organization and repeat"; open <=> TaskEditor.more; }
+    if form.open && details && !form.multi && TaskEditor.more: Inset { Advanced { } }
+    if form.activity.length > 0: Fold { caption: "Recent activity"; open <=> TaskEditor.history-open; }
+    if form.activity.length > 0 && TaskEditor.history-open: Inset { for entry in root.form.activity: Note { text: entry; } }
+    if details && form.limits != "": Note { text: root.form.limits; }
 }
 
 /// Task details with Save and Cancel. Used in the window and in quick capture.
 export component Inspector inherits VerticalLayout {
-    ScrollView {
+    property <TaskForm> form: TaskEditor.form;
+    if form.inbox-position > 0: HorizontalLayout {
+        padding: 8px;
+        padding-left: 12px;
+        spacing: 4px;
+        vertical-stretch: 0;
+        Title {
+            text: "Inbox · \{root.form.inbox-position} of \{root.form.inbox-count}";
+            accessible-role: text;
+            accessible-live-region: AccessibleLiveness.polite;
+            horizontal-stretch: 1;
+        }
+        if root.form.inbox-count > 1: ToolButton {
+            icon: Icons.go-up;
+            tip: "Previous Inbox task";
+            enabled: !TaskEditor.busy && !root.form.modified && root.form.inbox-position > 1;
+            clicked => { TaskEditor.browse-inbox(-1); }
+        }
+        if root.form.inbox-count > 1: ToolButton {
+            icon: Icons.go-down;
+            tip: "Next Inbox task";
+            enabled: !TaskEditor.busy && !root.form.modified && root.form.inbox-position < root.form.inbox-count;
+            clicked => { TaskEditor.browse-inbox(1); }
+        }
+    }
+    if form.inbox-position == 0 && form.heading != "": HorizontalLayout {
+        padding: 14px;
+        vertical-stretch: 0;
+        Title { text: root.form.heading; }
+    }
+    if form.open && !form.multi && !form.new: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-bottom: 8px;
+        vertical-stretch: 0;
+        TitleField { enabled: !TaskEditor.busy; }
+    }
+    if form.open && !form.new: Line { }
+    if form.availability.open: SchedulePanel {
+        view: root.form.availability;
+        run(action, i) => { TaskEditor.schedule(action, i); }
+    }
+    if !form.availability.open: scroll := ScrollView {
+        property <string> inbox-id: root.form.inbox-id;
+        changed inbox-id => { self.content-y = 0px; }
         vertical-stretch: 1;
         enabled: !TaskEditor.busy;
         mouse-drag-pan-enabled: false;
         VerticalLayout {
             width: parent.visible-width;
-            Form { }
+            Form {
+                reveal-owner(top, bottom) => {
+                    // Keep the entry in sight even if the window cannot fit all matches.
+                    scroll.content-y = min(scroll.content-y, max(-top, scroll.visible-height - bottom - 6px));
+                }
+            }
         }
         if TaskEditor.busy: FocusScope { TouchArea { } }
     }
-    ButtonRow {
+    if form.can-organize && !form.availability.open: Line { }
+    if form.can-organize && !form.availability.open: VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        vertical-stretch: 0;
+        Note {
+            text: root.form.modified && root.form.inbox ? "Save keeps it in Inbox. Organize moves it out." :
+                "Organized tasks leave Inbox and stay open in All Tasks.";
+            font-size: Theme.small;
+        }
+        FlexboxLayout {
+            spacing: 6px;
+            alignment: end;
+            if !root.form.modified && root.form.inbox-count > 1: TipButton {
+                text: "Skip";
+                tip: "Leave this task in Inbox and go to the next one";
+                enabled: !TaskEditor.busy;
+                clicked => { TaskEditor.browse-inbox(root.form.inbox-position < root.form.inbox-count ? 1 : 1 - root.form.inbox-count); }
+            }
+            if root.form.modified: TipButton { text: "Cancel"; tip: "Discard edits"; enabled: !TaskEditor.busy; clicked => { TaskEditor.cancel(); } }
+            if root.form.modified && root.form.inbox: TipButton {
+                text: "Save";
+                tip: "Save changes and keep in Inbox";
+                enabled: root.form.can-save && !TaskEditor.busy;
+                clicked => { TaskEditor.save(); }
+            }
+            TipButton {
+                text: root.form.inbox-count > 1 ? "Organize & Next" : "Mark Organized";
+                tip: "Save and leave Inbox without completing this task (\{TaskEditor.organize-key})";
+                primary: true;
+                enabled: root.form.can-save && !TaskEditor.busy;
+                clicked => { TaskEditor.organize(); }
+            }
+        }
+    }
+    if form.new && form.lists.length > 0: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: Theme.gap;
+        vertical-stretch: 0;
+        DimLabel { text: root.form.list < 0 ? "Choose a list" : "Save in"; }
+        if root.form.list >= 0 && (root.form.destination-fixed || root.form.lists.length == 1): DimLabel {
+            text: root.form.lists[root.form.list];
+            horizontal-stretch: 1;
+            min-width: 0px;
+            accessible-role: text;
+            Tooltip { text: @markdown("\{root.form.lists[root.form.list]}"); }
+        }
+        if root.form.list < 0 || (!root.form.destination-fixed && root.form.lists.length > 1): Choice {
+            model: root.form.lists;
+            index: root.form.list;
+            label: "Save in";
+            picked(i) => { TaskEditor.choose("List", i); }
+        }
+    }
+    if !form.availability.open && !form.can-organize && (form.new || form.modified): ButtonRow {
         padding: 6px;
         TipButton { text: "Cancel"; tip: "Discard changes"; clicked => { TaskEditor.cancel(); } }
         TipButton {
-            text: TaskEditor.form.new ? "Create" : "Save";
-            tip: "Save changes (Ctrl+S)";
+            text: TaskEditor.form.new ? (TaskEditor.form.inbox ? "Add to Inbox" : "Create") : "Save";
+            tip: "Save changes (\{@keys(Control + S).to-string()})";
             primary: true;
             enabled: TaskEditor.form.can-save && !TaskEditor.busy;
             clicked => { TaskEditor.save(); }

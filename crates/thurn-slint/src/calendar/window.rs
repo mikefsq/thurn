@@ -49,6 +49,7 @@ pub fn show(g: &Gui) {
     }));
     let weak = g.weak();
     frame.on_closed(move || if let Some(g) = weak.upgrade() {
+        editor::calendar_closed(&g);
         g.calendar.frame.take();
         g.calendar.window.take();
     });
@@ -73,6 +74,7 @@ pub fn reload(g: &Gui) {
     state.hidden.replace(cals.iter().filter(|c| !c.visible).map(|c| c.id).collect());
     let empty = cals.is_empty();
     state.cals.replace(cals);
+    super::work::load(g);
     editor::calendars_changed(g);
     sidebar::fill(g);
     views::redraw(g);
@@ -114,7 +116,7 @@ pub fn show_saved_event(g: &Gui, event: &Occurrence) {
     }
     if state.view.get() == ui::View::Year { state.view.set(ui::View::Day); }
     views::redraw(g);
-    editor::open(g, event);
+    editor::open(g, event, -1);
 }
 
 /// Look the event up again, since it may have changed after it was listed.
@@ -234,6 +236,12 @@ fn bind(g: &Gui, window: &ui::CalendarWindow) {
         g.calendar.tz.set(if name == local_zone() { Tz::LOCAL } else { cal::zone(&name) });
         views::redraw(&g);
     });
+    editor::fields(window);
+    crate::addresses!(crate::ui::calendar, g, window);
+    calendar_zones(window);
+}
+
+pub(super) fn calendar_zones(window: &ui::CalendarWindow) {
     let fields = window.global::<ui::Fields>();
     fields.set_zones(zones(""));
     let w = window.as_weak();

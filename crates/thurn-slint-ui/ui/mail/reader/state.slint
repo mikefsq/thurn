@@ -2,6 +2,7 @@ import { Theme, Tone } from "../../common/widgets.slint";
 import { SharedFile } from "../../common/shared-links.slint";
 
 export struct Tag { name: string, color: color }
+export struct LinkedTask { id: string, title: string, status: string, reply: bool }
 export struct Notice { tone: Tone, text: string }
 export struct SenderCheck { tone: Tone, summary: string, detail: string }
 export struct Scan { tone: Tone, text: string, tip: string, button: string, enabled: bool }
@@ -52,6 +53,8 @@ export global Reader {
     in property <string> subject;
     in property <[Tag]> tags;
     callback toggle-vip();
+    in property <[LinkedTask]> tasks;
+    callback open-task(id: string);
 
     in property <[Notice]> notices;
     in property <SenderCheck> sender-check;

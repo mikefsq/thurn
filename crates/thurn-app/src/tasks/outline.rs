@@ -10,6 +10,7 @@ pub fn matches_view(view: &str, r: &TaskItem, context: &TaskContext, day: Date) 
         "Projects" => r.workflow.project && !r.finished(),
         "Tags" => !r.finished() && !r.task.categories.is_empty(),
         "Untagged" => !r.finished() && r.task.categories.is_empty(),
+        "Waiting For" => !r.finished() && !r.workflow.assignment.is_mine(),
         "Flagged" => !r.finished() && context.flag_from.is_some(),
         "Inbox" => !r.finished() && r.workflow.inbox,
         "Today" => {

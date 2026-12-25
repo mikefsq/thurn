@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Label, DimLabel, Line } from "../common/widgets.slint";
-import { Cal, Timed, EventArea, SlotArea, DayDrop, ChipView, DayButton } from "views.slint";
+import { Cal, Timed, EventBounds, EventArea, SlotArea, DayDrop, ChipView, DayButton } from "views.slint";
 
 component TimedView inherits EventArea {
     in property <Timed> item;
@@ -17,23 +17,23 @@ component TimedView inherits EventArea {
     border-radius: 4px;
     clip: true;
     opacity: Cal.shadow.active && Cal.shadow.id == item.id ? 0.35 : 1;
-    background: item.colour.with-alpha(0.25);
-    border-width: selected ? 2px : 0px;
-    border-color: Theme.foreground;
+    background: item.conflict ? Theme.warning.with-alpha(0.18) : item.colour.with-alpha(self.editing ? 0.45 : 0.25);
+    border-width: self.editing || selected ? 2px : item.id < -1 ? 1px : 0px;
+    border-color: item.conflict ? Theme.warning : item.id < -1 ? item.colour : Theme.foreground;
     accessible-role: button;
     accessible-label: item.title;
     accessible-description: item.tip;
     accessible-action-default => { Cal.open(item.id); }
     Rectangle { x: 0; width: 3px; background: root.item.colour; }
     touch := TouchArea {
-        mouse-cursor: root.item.can-move && root.bottom ? MouseCursor.ns-resize : MouseCursor.default;
+        mouse-cursor: root.item.can-move && root.item.id < -1 ? MouseCursor.grab : root.item.can-move && root.bottom ? MouseCursor.ns-resize : MouseCursor.default;
         clicked => { if (!root.dragging) { Cal.open(root.item.id); } }
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                 root.dragging = false;
                 root.pressed(root.bottom);
             } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
-                if (root.dragging) { root.dragging = false; Cal.release(); }
+                if (root.dragging) { Cal.release(); }
             } else if (event.kind == PointerEventKind.cancel) {
                 root.dragging = false;
                 Cal.cancel();
@@ -63,6 +63,12 @@ export component Timeline inherits VerticalLayout {
     property <length> column: (scroll.visible-width - gutter) / count;
     property <int> selected: 0;
     property <length> at <=> Cal.scroll;
+    property <EventBounds> grid: {
+        x: scroll.absolute-position.x + gutter, y: scroll.absolute-position.y,
+        width: scroll.visible-width - gutter, height: scroll.visible-height,
+    };
+    init => { Cal.grid = grid; }
+    changed grid => { Cal.grid = grid; }
     changed at => { root.keep-inside(); }
 
     function keep-inside() {
@@ -189,6 +195,8 @@ export component Timeline inherits VerticalLayout {
                 width: max(1px, self.lane-width - 3px);
                 height: (item.end - item.start) * Cal.hour / 60 - 2px;
                 item: item;
+                clip-top: scroll.absolute-position.y;
+                clip-bottom: scroll.absolute-position.y + scroll.visible-height;
                 selected: keys.has-focus && i == root.selected;
                 pressed(resize) => {
                     Cal.choose-day(item.day);

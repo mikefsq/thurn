@@ -58,6 +58,74 @@ impl Desk {
 }
 
 #[test]
+fn inbox_shortcuts_edit_one_draft_and_advance_once() -> Result<()> {
+    let d = Desk::new(&["Work"], |d| vec![
+        task(&d.lists[0], "Launch", Default::default(), Workflow { project: true, ..Default::default() }),
+        task(&d.lists[0], "Estimate", Default::default(), Workflow { inbox: true, ..Default::default() }),
+        task(&d.lists[0], "Invoice", Default::default(), Workflow { inbox: true, ..Default::default() }),
+    ])?;
+    let (w, s, e) = (&d.w, &d.s, d.editor());
+    d.view("Inbox");
+    d.pick("Estimate");
+    w.show_details();
+    s.click(&w.window, "Skip");
+    assert_eq!(d.chosen(), ["Invoice"]);
+    s.click(&w.window, "Skip");
+    assert_eq!(d.chosen(), ["Estimate"]);
+    d.key("p", &[]);
+    assert!(d.picker().get_open());
+    for c in "Launch".chars() { d.key(c.to_string(), &[]); }
+    d.key(Key::Return, &[]);
+    assert_eq!(e.get_form().project, "Launch");
+    assert!(w.dirty.get() && w.outline_focused());
+    d.key("t", &[]);
+    assert!(d.picker().get_open());
+    for c in "Alex".chars() { d.key(c.to_string(), &[]); }
+    d.key(Key::Return, &[]);
+    d.key(Key::Return, &[Key::Control]);
+    assert!(w.outline_focused() && !w.picking.get());
+    d.key("P", &[Key::Shift]);
+    assert!(w.picking.get());
+    s.click(&w.window, "Apply");
+    assert!(!e.get_form().planned.unset);
+    d.outline().invoke_date(d.row("Estimate") as i32, true, 10., 10.);
+    assert!(w.picking.get());
+    d.key(Key::Escape, &[]);
+    d.key("d", &[]);
+    assert!(w.picking.get());
+    d.key(Key::Escape, &[]);
+    s.click(&w.window, "Due Tomorrow");
+    assert!(w.undo.borrow().is_empty() && d.item("Estimate").workflow.inbox);
+    assert!(d.item("Estimate").task.parent.is_none());
+    s.shot(&w.window, "inbox-ready");
+    d.key("O", &[Key::Control, Key::Shift]);
+    assert_eq!(d.chosen(), ["Invoice"], "{}", w.status());
+    assert!(w.outline_focused());
+    let task = d.item("Estimate");
+    assert!(!task.workflow.inbox && !task.finished());
+    assert_eq!(d.parent("Estimate").as_deref(), Some("Launch"));
+    assert_eq!(task.task.categories, ["Alex"]);
+    assert_eq!(task.planned(), Some(day(0)));
+    assert_eq!(task.task.deadline, Some(TaskDate::Day(day(1))));
+    assert_eq!(w.undo.borrow().len(), 1);
+    d.key("z", &[Key::Control]);
+    let original = d.item("Estimate");
+    assert!(original.workflow.inbox && original.task.parent.is_none() && original.task.categories.is_empty());
+    assert!(original.planned().is_none() && original.task.deadline.is_none());
+
+    // With the inspector hidden, outline commands still work as immediate edits.
+    d.pick("Estimate");
+    w.act("toggle-details");
+    assert!(!w.window.global::<TaskShell>().get_show_details());
+    d.key("p", &[]);
+    for c in "Launch".chars() { d.key(c.to_string(), &[]); }
+    d.key(Key::Return, &[]);
+    assert!(!w.dirty.get() && !d.item("Estimate").workflow.inbox);
+    assert_eq!(d.parent("Estimate").as_deref(), Some("Launch"));
+    Ok(())
+}
+
+#[test]
 fn keys_enter_nest_rename_and_undo() -> Result<()> {
     let d = Desk::new(&["Work"], |d| vec![task(&d.lists[0], "First", Default::default(), Workflow::default())])?;
     let w = &d.w;
@@ -103,6 +171,8 @@ fn keys_enter_nest_rename_and_undo() -> Result<()> {
     d.key("a", &[Key::Control]);
     assert_eq!(d.chosen().len(), 5);
     d.pick("Second");
+    d.key("f", &[Key::Meta]);
+    assert!(!d.item("Second").workflow.flagged);
     d.key("f", &[]);
     assert!(d.item("Second").workflow.flagged);
     Ok(())
@@ -186,7 +256,7 @@ fn outline_folds_searches_and_opens_its_menu() -> Result<()> {
     s.key(&w.window, Key::Escape, &[]);
     row.mock_single_click(PointerEventButton::Right);
     s.settle();
-    s.click(&w.window, "Flag");
+    s.click(&w.window, if cfg!(target_os = "macos") { "Flag\u{2063}    F" } else { "Flag    F" });
     d.settle();
     assert!(d.item("Visa").workflow.flagged, "{}", w.status());
     // The project opens from the navigation.
@@ -196,6 +266,35 @@ fn outline_folds_searches_and_opens_its_menu() -> Result<()> {
     w.undo();
     d.settle();
     assert!(!d.item("Trip").finished());
+    Ok(())
+}
+
+#[test]
+fn view_menu_and_inline_planning() -> Result<()> {
+    let d = Desk::new(&["Work"], |d| vec![
+        task(&d.lists[0], "Pack", Default::default(), Workflow::default()),
+    ])?;
+    let (s, w) = (&d.s, &d.w);
+    d.pick("Pack");
+    s.click(&w.window, "View");
+    s.shot(&w.window, "view-menu");
+    s.click(&w.window, "Sort by deadline");
+    assert_eq!(w.sort(), 1);
+    s.click(&w.window, "View · Deadline");
+    s.click(&w.window, "Compact rows");
+    assert!(d.outline().get_compact());
+    s.click(&w.window, "View · Deadline");
+    s.click(&w.window, "Compact rows");
+    assert!(!d.outline().get_compact());
+    s.click(&w.window, "Plan…");
+    s.click(&w.window, "Tomorrow");
+    s.click(&w.window, "Apply");
+    d.settle();
+    assert_eq!(d.item("Pack").planned(), Some(day(1)));
+    s.click(&w.window, "Undo");
+    d.settle();
+    assert_eq!(d.item("Pack").planned(), None);
+    assert!(!w.window.global::<TaskShell>().get_can_undo());
     Ok(())
 }
 
@@ -226,8 +325,10 @@ fn refresh_keeps_place_and_selection() -> Result<()> {
     let drag = d.drag();
     w.drag.pressed.set(104);
     assert!(drag.invoke_over("row:101".into(), 0.1), "{}", w.status());
-    drag.set_pointer_x(400.);
-    drag.set_pointer_y(655.);
+    let list = ElementHandle::find_by_element_type_name(&w.window, "OutlineList").next().unwrap();
+    let (pos, size) = (list.absolute_position(), list.size());
+    drag.set_pointer_x(pos.x + size.width / 2.);
+    drag.set_pointer_y(pos.y + size.height - 10.);
     d.s.wait(|| top().0.as_str() > "Task 102");
     drag.invoke_finished();
     let end = top();
@@ -308,6 +409,49 @@ fn pointer_drags_a_row() -> Result<()> {
     d.settle();
     assert_eq!(d.parent("C").as_deref(), Some("A"), "{}", d.w.status());
     assert!(!d.w.drag.active());
+    Ok(())
+}
+
+#[test]
+fn unified_projects_and_tags_keep_storage_optional() -> Result<()> {
+    let d = Desk::new(&["Personal", "Work"], |d| {
+        let project = |list: usize, name: &str| task(&d.lists[list], name,
+            TaskEdit { categories: Some(vec!["Calls".into()]), ..Default::default() },
+            Workflow { project: true, ..Default::default() });
+        vec![project(0, "Travel"), project(1, "Launch"), project(0, "Review budget"), project(1, "Review budget")]
+    })?;
+    let (s, w) = (&d.s, &d.w);
+    let nav = w.window.global::<TaskNav>();
+    let labels = || nav.get_rows().iter().map(|r| r.text.to_string()).collect::<Vec<_>>();
+    let a = d.item("Travel").id();
+    let b = d.item("Launch").id();
+    w.reorganize(|cat| {
+        cat.folders.insert("shared".into(), "Planning".into());
+        for id in [a, b] { cat.filing.insert(id, "shared".into()); }
+    });
+    d.view("Projects");
+    assert_eq!(d.titles().len(), 4);
+    let rows = labels();
+    assert!(rows.iter().any(|r| r == "Storage Locations"));
+    assert!(!rows.iter().any(|r| r == "Work" || r == "Personal"));
+    assert!(rows.windows(3).any(|r| r == ["Planning", "Launch", "Travel"]));
+    let details: HashSet<_> = nav.get_rows().iter().filter(|r| r.text == "Review budget").map(|r| r.detail.to_string()).collect();
+    assert_eq!(details.len(), 2);
+    assert!(details.iter().all(|label| !label.is_empty()));
+    s.shot(&w.window, "combined-projects");
+    s.click(&w.window, "Planning");
+    let mut titles = d.titles();
+    titles.sort();
+    assert_eq!(titles, ["Launch", "Travel"]);
+    s.click(&w.window, "Calls");
+    assert_eq!(d.titles().len(), 4);
+    s.click(&w.window, "Collapse Projects");
+    s.click(&w.window, "Expand Storage Locations");
+    assert!(labels().iter().any(|r| r == "Work"));
+    s.click(&w.window, "Work");
+    assert_eq!(d.titles().len(), 2);
+    s.click(&w.window, "Projects");
+    assert_eq!(d.titles().len(), 4);
     Ok(())
 }
 
@@ -399,13 +543,16 @@ fn navigation_menus_and_filters() -> Result<()> {
     let (s, w) = (&d.s, &d.w);
     s.shot(&w.window, "rich");
     let nav = w.window.global::<TaskNav>();
-    let row = |text: &str| nav.get_rows().iter().position(|r| r.text == text).unwrap_or_else(|| panic!("no {text}"));
+    let row = |text: &str| nav.get_rows().iter().position(|r| r.text == text && !r.target.starts_with("scope:tag:")).unwrap_or_else(|| panic!("no {text}"));
     let rows = || ElementHandle::find_by_element_type_name(&w.window, "NavLine");
     let menu = |text: &str| {
         rows().nth(row(text)).unwrap().mock_single_click(PointerEventButton::Right);
         s.settle();
         nav.get_menu().iter().map(String::from).collect::<Vec<_>>()
     };
+    // Keep the storage row in the visible part of the sidebar for the right click.
+    s.click(&w.window, "Collapse Tags");
+    s.click(&w.window, "Expand Storage Locations");
     assert_eq!(menu("Work"), ["New Task…", "Exclude from All Tasks", "Exclude from Today", "New Task List…", "Manage Lists…"]);
     s.click(&w.window, "Exclude from Today");
     s.click(&w.window, "Today");
@@ -414,10 +561,9 @@ fn navigation_menus_and_filters() -> Result<()> {
     s.click(&w.window, "Include in Today");
     assert_eq!(d.titles().len(), 2);
     s.shot(&w.window, "rich-today");
-    // A project opens under its list and keeps its commands.
-    let list = d.lists[0].task_list_id().id.to_string();
-    d.view(&list);
-    s.click(&w.window, "Expand");
+    // A project stays accessible with storage hidden.
+    s.click(&w.window, "Collapse Storage Locations");
+    s.click(&w.window, "Projects");
     assert!(menu("Renewal").iter().any(|m| m == "Pause Project"));
     s.shot(&w.window, "nav-menu");
     s.click(&w.window, "Rename Project");
@@ -456,6 +602,12 @@ fn today_keeps_done_tasks_until_cleanup() -> Result<()> {
     assert_eq!((d.titles().len(), d.chosen()), (3, vec!["C".into()]), "{}", w.status());
     assert!(d.outline().get_rows().iter().any(|r| r.title == "B" && r.done));
     s.shot(&w.window, "today");
+    assert_eq!(d.outline().get_completion_key_target(), "Complete Selected");
+    d.select(&["B"]);
+    assert_eq!(d.outline().get_completion_key_target(), "Reopen Selected");
+    d.select(&["B", "C"]);
+    assert_eq!(d.outline().get_completion_key_target(), "Complete Selected");
+    d.pick("C");
     w.reload();
     assert_eq!(d.titles().len(), 3);
     w.act("hide-done");
@@ -463,6 +615,27 @@ fn today_keeps_done_tasks_until_cleanup() -> Result<()> {
     w.undo();
     d.settle();
     assert_eq!((d.titles().len(), d.chosen()), (3, vec!["B".into()]));
+    Ok(())
+}
+
+#[test]
+fn narrow_planner_with_multiple_lists() -> Result<()> {
+    let d = Desk::new(&["Studio", "Home"], |d| (0..24).map(|i| {
+        task(&d.lists[i % 2], &format!("Prepare the presentation for the quarterly planning meeting {i}"), TaskEdit {
+            categories: Some(vec!["Finance".into(), "Follow up with the team".into()]),
+            planned: Some(Some(day(1))),
+            ..Default::default()
+        }, Workflow { project: i < 2, review: Some(day(0).to_string()), ..Default::default() })
+    }).collect())?;
+    let (s, w) = (&d.s, &d.w);
+    w.window.window().set_size(LogicalSize::new(520., 540.));
+    s.wait(|| w.narrow.get());
+    w.back();
+    for view in ["Tags", "Upcoming", "Review"] {
+        d.view(view);
+        s.shot(&w.window, &format!("narrow-{}", view.to_lowercase()));
+        assert!(w.window.global::<TaskShell>().get_show_center());
+    }
     Ok(())
 }
 
@@ -497,5 +670,259 @@ fn calendar_sync_refreshes_tasks_once() -> Result<()> {
     assert_eq!(d.w.refresh_generation.get(), before + 1);
     d.settle();
     assert!(d.titles().contains(&"One".to_string()));
+    Ok(())
+}
+
+#[test]
+fn delegate_from_mail_and_track_follow_up_across_lists() -> Result<()> {
+    let d = Desk::new(&["Work", "Personal"], |d| {
+        let row = d.s.db.list(&[d.s.first]).unwrap().remove(0);
+        let source = cal::MailSource::capture(&d.s.db, &row).unwrap();
+        vec![
+            task(&d.lists[0], "Review report", TaskEdit::default(), Workflow {
+                inbox: true, source: Some(source), ..Default::default()
+            }),
+            task(&d.lists[1], "Confirm dates", TaskEdit::default(), Workflow {
+                assignment: cal::Assignment::Waiting("Sam Ortiz".into()), ..Default::default()
+            }),
+        ]
+    })?;
+    let (s, w, e) = (&d.s, &d.w, d.editor());
+    d.view("Inbox");
+    d.select(&["Review report"]);
+    let sender = e.get_form().sender;
+    assert_eq!(sender, "Ann Example <ann@example.org>");
+    e.invoke_choose("Owner".into(), 1);
+    assert!(!e.get_form().can_save);
+    e.invoke_organize();
+    assert!(w.status().contains("Enter a name"), "{}", w.status());
+    assert!(d.item("Review report").workflow.assignment.is_mine());
+    s.click(&w.window, "Use Sender");
+    assert_eq!(e.get_person(), sender);
+    assert!(e.get_form().can_save && !w.status().contains("Enter a name"));
+    s.shot(&w.window, "tasks-delegate");
+    s.click(&w.window, "Mark Organized");
+    d.settle();
+    let saved = d.item("Review report");
+    assert_eq!(saved.workflow.assignment, cal::Assignment::Delegated(sender.to_string()));
+    assert!(saved.workflow.source.is_some() && !saved.workflow.inbox && saved.task.description.is_empty());
+    d.view("Available");
+    assert!(d.titles().is_empty());
+    d.view("Waiting For");
+    assert_eq!(d.titles().len(), 2);
+    d.select(&["Review report"]);
+    s.shot(&w.window, "tasks-waiting");
+    for (query, expected) in [("person:ann is:delegated", "Review report"), ("is:waiting", "Confirm dates"), ("ortiz", "Confirm dates")] {
+        w.set_search(query);
+        s.settle();
+        assert_eq!(d.titles(), [expected]);
+    }
+    w.set_search("");
+    s.settle();
+    d.select(&["Review report"]);
+    e.invoke_choose("Owner".into(), 0);
+    e.invoke_cancel();
+    assert_eq!(d.item("Review report").workflow.assignment, saved.workflow.assignment);
+    d.select(&["Review report"]);
+    e.invoke_choose("Owner".into(), 0);
+    e.invoke_save();
+    d.settle();
+    assert_eq!(d.titles(), ["Confirm dates"]);
+    d.view("Available");
+    assert_eq!(d.titles(), ["Review report"]);
+    w.undo();
+    d.settle();
+    assert_eq!(d.item("Review report").workflow.assignment, saved.workflow.assignment);
+    d.store(&[TaskAction::Change(Box::new(saved), TaskChange::SetDone(true))])?;
+    d.view("Waiting For");
+    assert_eq!(d.titles(), ["Confirm dates"]);
+    Ok(())
+}
+
+#[test]
+fn waiting_contact_completion_and_free_text() -> Result<()> {
+    let d = Desk::new(&["Work"], |d| vec![
+        task(&d.lists[0], "Estimate", TaskEdit::default(), Workflow::default()),
+    ])?;
+    let (s, w, e) = (&d.s, &d.w, d.editor());
+    let sent = s.db.upsert_folder("first", "Sent", None, Some("sent"), true)?;
+    let raw = b"To: Alice <alice@example.org>, Bob <bob@example.org>\r\n\r\n";
+    s.db.insert_headers(sent, &[thurn_store::store::parse_header(1, raw, Some(100), 200, 0)])?;
+    let ready = s.gui.contacts.reload(&s.gui.paths);
+    s.wait(|| ready.try_recv().is_ok());
+    d.view("All Tasks");
+    d.select(&["Estimate"]);
+    e.invoke_choose("Owner".into(), 2);
+    e.invoke_person_edited("bo".into(), true);
+    s.click(&w.window, "Waiting for");
+    for key in ["a", "l"] { s.key(&w.window, key, &[]); }
+    assert_eq!(e.get_person(), "al");
+    s.wait(|| e.get_form().people.row_count() > 0);
+    assert_eq!(e.get_form().people.row_data(0).unwrap(), "Alice <alice@example.org>");
+    s.shot(&w.window, "tasks-contact");
+    s.click(&w.window, "Alice <alice@example.org>");
+    assert_eq!(e.get_form().people.row_count(), 0);
+    e.invoke_save();
+    d.settle();
+    assert_eq!(d.item("Estimate").workflow.assignment, cal::Assignment::Waiting("Alice <alice@example.org>".into()));
+    d.select(&["Estimate"]);
+    e.invoke_person_edited("  Taylor  ".into(), true);
+    e.invoke_save();
+    d.settle();
+    assert_eq!(d.item("Estimate").workflow.assignment.person(), Some("Taylor"));
+    Ok(())
+}
+
+#[test]
+fn follow_up_capture_keeps_last_contact_above_the_footer() -> Result<()> {
+    let d = Desk::new(&["Work"], |_| vec![])?;
+    let (s, w) = (&d.s, &d.w);
+    let sent = s.db.upsert_folder("first", "Sent", None, Some("sent"), true)?;
+    let raw = b"To: Alex <alex@example.org>, Alexia <alexia@example.org>, Alice <alice@example.org>\r\n\r\n";
+    s.db.insert_headers(sent, &[thurn_store::store::parse_header(1, raw, Some(100), 200, 0)])?;
+    let ready = s.gui.contacts.reload(&s.gui.paths);
+    s.wait(|| ready.try_recv().is_ok());
+
+    s.click(&w.window, "Waiting For");
+    assert!(d.outline().get_waiting_clear());
+    s.shot(&w.window, "tasks-waiting-clear");
+    d.key("n", &[Key::Control]);
+    assert!(w.quick.borrow().is_some());
+    s.click(&s.window::<CaptureWindow>(), "Cancel");
+    s.click(&w.window, "New Follow-Up…");
+    let q = s.window::<CaptureWindow>();
+    let capture = q.global::<TaskEditor>();
+    assert_eq!(capture.get_form().owner, 2);
+    q.window().set_size(LogicalSize::new(500., 445.));
+    s.settle();
+    s.click(&q, "Waiting for");
+    for key in ["a", "l"] { s.key(&q, key, &[]); }
+    s.wait(|| capture.get_form().people.row_count() == 3);
+    let last = capture.get_form().people.row_data(2).unwrap();
+    // Lay out the suggestions and scroll them into view even when PNG output is off.
+    q.window().take_snapshot()?;
+    s.shot(&q, "tasks-follow-up");
+    s.click(&q, &last);
+    assert_eq!(capture.get_person(), last);
+    s.click(&q, "Cancel");
+    assert!(d.titles().is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn command_shortcuts_with_only_appkit_modifier_flags() -> Result<()> {
+    use slint::winit_030::winit::{event::WindowEvent as NativeEvent, keyboard::ModifiersState};
+
+    let d = Desk::new(&["Work"], |_| vec![])?;
+    let w = &d.w;
+    let frame = w.frame.borrow().as_ref().unwrap().clone();
+    let flags = |state: ModifiersState| frame.activation_event(&NativeEvent::ModifiersChanged(state.into()));
+    let release = || {
+        // The test backend has no winit handler to release modifiers after the filter.
+        w.window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    };
+    d.s.click(&w.window, "Waiting For");
+    flags(ModifiersState::CONTROL);
+    d.key("n", &[]);
+    assert!(w.quick.borrow().is_none());
+
+    flags(ModifiersState::SUPER);
+    d.key("f", &[]);
+    release();
+    assert!(w.window.get_search_focus());
+    w.window.invoke_focus_outline();
+    d.s.settle();
+    flags(ModifiersState::SUPER);
+    d.key("n", &[]);
+    release();
+    assert!(w.quick.borrow().is_some());
+    d.s.click(&d.s.window::<CaptureWindow>(), "Cancel");
+    d.key("n", &[]);
+    assert!(w.quick.borrow().is_none());
+    Ok(())
+}
+
+#[test]
+fn projects_show_next_work_and_deadlines_even_when_collapsed() -> Result<()> {
+    let d = Desk::new(&["Work", "Home"], |d| {
+        let project = |list: usize, name: &str, sequential| task(&d.lists[list], name,
+            TaskEdit::default(), Workflow { project: true, sequential, ..Default::default() });
+        vec![project(0, "Product launch", false), project(1, "Kitchen remodel", true), project(0, "Planning", false)]
+    })?;
+    let (s, w) = (&d.s, &d.w);
+    let add = |list: usize, parent: &str, title: &str, order: i64, due: Option<i64>, assignment| {
+        task(&d.lists[list], title, TaskEdit {
+            order: Some(order), deadline: due.map(|n| Some(TaskDate::Day(day(n)))),
+            ..child(&d.item(parent).task.binding)
+        }, Workflow { assignment, ..Default::default() })
+    };
+    use cal::Assignment::{Mine, Delegated, Waiting};
+    d.store(&[
+        add(0, "Product launch", "Choose a venue", 1, Some(-4), Mine),
+        add(0, "Product launch", "Confirm guest list", 2, Some(1), Delegated("Alex".into())),
+        add(0, "Product launch", "Draft the announcement", 3, Some(5), Mine),
+        add(1, "Kitchen remodel", "Get a quote", 1, None, Waiting("Sam".into())),
+        add(1, "Kitchen remodel", "Order cabinets", 2, Some(-1), Mine),
+    ])?;
+    d.store(&[TaskAction::Change(Box::new(d.item("Choose a venue")), TaskChange::SetDone(true))])?;
+    d.view("Projects");
+    let row = |name| d.outline().get_rows().row_data(d.row(name)).unwrap();
+    let launch = row("Product launch");
+    assert_eq!(launch.progress, "2 left");
+    assert_eq!(launch.next_action, "Next · Draft the announcement");
+    assert_eq!(launch.task_due.text, "Task due Tomorrow");
+    assert!(launch.task_due.tip.contains("Confirm guest list"));
+    assert!(row("Kitchen remodel").next_action.is_empty());
+    assert!(row("Kitchen remodel").info.contains("Waiting for Sam"));
+    assert_eq!(row("Kitchen remodel").task_due.tone, MarkTone::Late);
+    assert_eq!(row("Planning").next_action, "Add first task…");
+    s.shot(&w.window, "projects-expanded");
+    s.click(&w.window, "Collapse All");
+    assert_eq!(d.titles().len(), 3);
+    assert_eq!(w.status(), "3 projects");
+    s.shot(&w.window, "projects-overview");
+    s.click(&w.window, "Next · Draft the announcement");
+    assert_eq!(d.chosen(), ["Draft the announcement"]);
+    assert_eq!(w.prefs.borrow().view, "Projects");
+    assert!(row("Kitchen remodel").collapsed);
+    s.shot(&w.window, "projects-next");
+    s.click(&w.window, "Collapse All");
+    assert_eq!(d.chosen(), ["Product launch"]);
+    s.click(&w.window, "Task due Tomorrow");
+    assert_eq!(d.chosen(), ["Confirm guest list"]);
+    s.click(&w.window, "Collapse All");
+    s.click(&w.window, "Expand All");
+    assert_eq!(d.titles().len(), 8);
+    s.click(&w.window, "Add first task…");
+    assert!(w.entry.borrow().is_some());
+    d.write("Set a budget", false);
+    assert_eq!(w.status(), "Saved");
+    assert_eq!(d.parent("Set a budget").as_deref(), Some("Planning"));
+    assert_eq!(row("Planning").next_action, "Next · Set a budget");
+    w.set_search("budget");
+    s.settle();
+    assert!(row("Planning").next_action.is_empty());
+    assert!(!d.planner().get_can_fold_projects());
+    w.set_search("");
+    s.settle();
+    w.window.window().set_size(LogicalSize::new(650., 520.));
+    s.wait(|| w.narrow.get());
+    w.back();
+    s.shot(&w.window, "projects-narrow");
+    Ok(())
+}
+
+#[test]
+fn empty_projects_opens_project_capture() -> Result<()> {
+    let d = Desk::new(&["Work"], |_| vec![])?;
+    d.view("Projects");
+    assert!(d.outline().get_projects_clear());
+    d.s.shot(&d.w.window, "projects-empty");
+    d.s.click(&d.w.window, "New Project…");
+    let capture = d.s.window::<CaptureWindow>();
+    assert_eq!(capture.get_heading(), "New Project");
+    d.s.click(&capture, "Cancel");
+    assert!(d.titles().is_empty());
     Ok(())
 }

@@ -17,11 +17,74 @@ pub struct Workflow {
     pub review: Option<String>,
     pub last_review: Option<String>,
     pub planned: Option<String>,
+    /// A personal time reservation, separate from the provider's start and due dates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_block: Option<WorkBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_minutes: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<MeetingDeadline>,
+    /// Private follow-up tracking. Never added to the provider's attendees or notes.
+    #[serde(skip_serializing_if = "Assignment::is_mine")]
+    pub assignment: Assignment,
     pub source: Option<MailSource>,
     /// A local template advances only when explicitly completed in Thurn.
     pub repeat_days: u16,
     pub from_completion: bool,
     pub skip_missed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Assignment {
+    #[default]
+    Mine,
+    Delegated(String),
+    Waiting(String),
+}
+
+impl Assignment {
+    pub fn is_mine(&self) -> bool {
+        matches!(self, Self::Mine)
+    }
+
+    pub fn person(&self) -> Option<&str> {
+        match self {
+            Self::Mine => None,
+            Self::Delegated(person) | Self::Waiting(person) => Some(person),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkBlock {
+    /// Unix seconds. Only used while the block belongs to the planned day.
+    pub start: i64,
+    pub minutes: u16,
+}
+
+/// Only the deadline is shared. The link and offset stay on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingDeadline {
+    pub calendar: i64,
+    pub uid: String,
+    pub instance: Option<i64>,
+    pub start: i64,
+    pub timed: bool,
+    pub before: i64,
+    /// Don't overwrite a deadline that another client changed.
+    pub expected: String,
+}
+
+impl WorkBlock {
+    pub fn bounds(self) -> Option<(Timestamp, Timestamp)> {
+        let start = Timestamp::from_second(self.start).ok()?;
+        let end = start.checked_add(i64::from(self.minutes).minutes()).ok()?;
+        (start < end).then_some((start, end))
+    }
+
+    pub fn day(self) -> Option<Date> {
+        Some(Tz::LOCAL.display(self.bounds()?.0).date())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +94,9 @@ pub struct MailSource {
     row: i64,
     date: i64,
     no_id: Option<(String, String)>,
+    // Only used for private filing suggestions within this mail account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<String>,
 }
 
 impl MailSource {
@@ -46,6 +112,7 @@ impl MailSource {
             message: row.message_id.clone().unwrap_or_default(),
             row: row.id,
             date: row.date,
+            sender: store.sender_addr(row.id).ok().flatten().filter(|s| s.contains('@')),
             no_id: row
                 .message_id
                 .as_deref()
@@ -53,6 +120,22 @@ impl MailSource {
                 .is_empty()
                 .then(|| (row.sender.clone(), row.subject.clone())),
         })
+    }
+
+    /// A local link is meaningful only within its original account.
+    pub fn same_message(&self, other: &Self) -> bool {
+        self.account == other.account && self.message == other.message && self.date == other.date
+            && (!self.message.is_empty() || (self.row == other.row && self.no_id == other.no_id))
+    }
+
+    pub fn same_sender(&self, other: &Self) -> bool {
+        self.account == other.account && self.sender.as_ref().zip(other.sender.as_ref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    pub fn referenced_by(&self, other: &Self, references: &str) -> bool {
+        self.account == other.account && !self.message.is_empty()
+            && references.split_whitespace().any(|id| id == self.message)
     }
 
     pub fn resolve(&self, store: &Store) -> Result<crate::store::Row> {
@@ -107,6 +190,10 @@ impl TaskItem {
         self.task
             .planned
             .or_else(|| self.workflow.planned.as_ref()?.parse().ok())
+    }
+    pub fn work_block(&self) -> Option<WorkBlock> {
+        let day = self.planned()?;
+        self.workflow.work_block.filter(|b| b.day() == Some(day))
     }
     fn anchor(&self, today: Date) -> Date {
         // Shift the date written in the original zone, just as the editor previews it.
@@ -190,10 +277,14 @@ impl TaskDates {
     pub fn due(self) -> Option<CalendarTime> {
         self.deadline.map(|(d, _)| d)
     }
+    // Date-only deadlines allow the entire day, after timed deadlines.
+    fn deadline_key(rows: &[TaskItem], (d, j): (CalendarTime, usize)) -> (Date, bool, Timestamp) {
+        (d.date(), !rows[j].task.due_has_time(), d.instant)
+    }
+
     pub fn for_child(self, rows: &[TaskItem], i: usize) -> Self {
         let r = &rows[i];
-        // Date-only deadlines allow the entire day.
-        let key = |(d, j): (CalendarTime, usize)| (d.date(), !rows[j].task.due_has_time(), d.instant);
+        let key = |entry| Self::deadline_key(rows, entry);
         let own = r.task.due().map(|d| (d, i));
         let deadline = match (own, self.deadline) {
             (Some(a), Some(b)) if key(a) <= key(b) => own,
@@ -217,6 +308,10 @@ pub struct TaskContext {
     pub available: bool,
     pub unresolved: bool,
     pub completed: usize,
+    /// First available descendant in outline order, even when collapsed.
+    pub next_action: Option<usize>,
+    /// Open descendant with a deadline earlier than this row's effective deadline.
+    pub next_due: Option<usize>,
 }
 
 /// Parent-before-child traversal. A finished parent never hides unfinished work.
@@ -282,8 +377,26 @@ pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
         } else {
             None
         });
-        ctx.available = ctx.blocker.is_none() && !row.finished() && !row.workflow.project;
+        ctx.available = ctx.blocker.is_none() && !row.finished() && !row.workflow.project
+            && row.workflow.assignment.is_mine();
         ctx.first_available = ctx.available && project[i].is_none_or(|p| started_projects.insert(p));
+    }
+    // Fold children into their parents once, independently of view filters and sorting.
+    // Reverse order lets the first available branch win. A deadline may belong
+    // to a different branch, including work that is blocked or delegated.
+    for i in (0..rows.len()).rev() {
+        let Some(p) = context[i].parent else { continue };
+        if let Some(next) = context[i].available.then_some(i).or(context[i].next_action) {
+            context[p].next_action = Some(next);
+        }
+        let own = context[i].dates.deadline.is_some_and(|(_, source)| source == i) && !rows[i].finished();
+        let key = |j: usize| context[j].dates.deadline.map(|d| (TaskDates::deadline_key(rows, d), j));
+        if let Some(due) = context[i].next_due.or(own.then_some(i))
+            && let Some(candidate) = key(due)
+            && key(context[p].next_due.unwrap_or(p)).is_none_or(|best| candidate < best)
+        {
+            context[p].next_due = Some(due);
+        }
     }
     context
 }
@@ -648,7 +761,15 @@ pub fn save_task_batch(
                 );
                 let checked = t.for_edit(c, Some(edit))?;
                 let mut root = checked_root(c, &o, &checked, change)?;
-                receipt.workflow(s, c, &row.id(), w)?;
+                let mut flow = w.clone();
+                if edit.deadline.is_some() && flow.meeting == row.workflow.meeting {
+                    flow.meeting = None;
+                }
+                let plan = edit.planned.unwrap_or_else(|| t.planned.or_else(|| flow.planned.as_ref()?.parse().ok()));
+                if flow.work_block.is_some_and(|b| b.day() != plan) {
+                    flow.work_block = None;
+                }
+                receipt.workflow(s, c, &row.id(), &flow)?;
                 let item = root
                     .children
                     .iter_mut()
@@ -778,6 +899,8 @@ fn next_instance(
             }
         }
         let mut w = row.workflow.clone();
+        w.work_block = None;
+        w.meeting = None;
         if let Some(date) = &w.planned {
             w.planned = Some(shift(date.parse()?)?.to_string());
         }
@@ -987,10 +1110,12 @@ mod tests {
         }
         let initial = read()?;
         let context = task_context(&initial, Timestamp::now());
+        assert_eq!(context[0].next_action, Some(1));
         let mut deferred = initial.clone();
         deferred[1].task.start = Some(TaskDate::Day(jiff::Zoned::now().date().checked_add(1.day())?));
         let blocked = task_context(&deferred, Timestamp::now());
         assert!(blocked.iter().all(|c| !c.available));
+        assert_eq!(blocked[0].next_action, None);
         assert_eq!(blocked[1].blocker, Some(TaskBlock::Deferred(1)));
         assert_eq!(blocked[2].blocker, Some(TaskBlock::Predecessor(1)));
         deferred.swap(1, 2);
@@ -1014,6 +1139,16 @@ mod tests {
         assert_eq!(contexts[1].dates.plan, Some((day.checked_add(1.day())?, 1)));
         assert_eq!(contexts[2].dates.plan, Some((day, 0)));
         assert_eq!(contexts[1].dates.deadline.unwrap().1, 0);
+        assert_eq!(contexts[0].next_due, None, "inherited deadline is already on the project");
+        let mut nested = paused.clone();
+        nested[1].task.deadline = Some(TaskDate::Day(day));
+        nested[2].task.depth = 2;
+        nested[2].task.deadline = Some(TaskDate::Time { local: day.at(10, 0, 0, 0), zone: None });
+        let timed = task_context(&nested, Timestamp::now());
+        assert_eq!(timed[0].next_due, Some(2), "timed deadline precedes end of day");
+        assert_eq!(timed[1].next_due, Some(2));
+        nested[2].task.done = true;
+        assert_eq!(task_context(&nested, Timestamp::now())[0].next_due, None);
         assert!(paused[2].task.deadline.is_none() && !paused[2].workflow.flagged);
         paused[0].workflow.paused = false;
         paused[0].workflow.sequential = false;
@@ -1176,6 +1311,7 @@ url = "https://dav.example/"
                 },
                 Workflow {
                     project: true,
+                    assignment: Assignment::Delegated("Alex <alex@example.org>".into()),
                     ..Default::default()
                 },
             )],
@@ -1185,7 +1321,19 @@ url = "https://dav.example/"
         assert_eq!(rows.len(), 1);
         assert_eq!(Some(rows[0].id()), receipt.selected);
         assert!(rows[0].workflow.project);
-        assert!(!s.task_operations(None)?[0].draft.as_ref().unwrap().contains("project"));
+        assert_eq!(rows[0].workflow.assignment.person(), Some("Alex <alex@example.org>"));
+        let operations = s.task_operations(None)?;
+        let draft = operations[0].draft.as_ref().unwrap();
+        assert!(!draft.contains("project") && !draft.contains("Alex") && !draft.contains("alex@example.org"));
+        let mut workflow = rows[0].workflow.clone();
+        workflow.assignment = Assignment::Waiting("Sam".into());
+        let change = save_tasks(&p, &cfg, &[TaskAction::Edit(Box::new(rows[0].clone()), TaskEdit::default(), workflow)])?;
+        let after = s.task_operations(None)?;
+        assert_eq!(after.len(), operations.len());
+        assert_eq!(after[0].draft, operations[0].draft);
+        assert_eq!(task_items(&s, &lists)?[0].workflow.assignment.person(), Some("Sam"));
+        change.undo(&p, &cfg)?;
+        assert_eq!(task_items(&s, &lists)?[0].workflow, rows[0].workflow);
         assert_eq!(task_alerts(&reopened, &lists[0], Timestamp::now(), when)?.len(), 1);
         receipt.undo(&p, &cfg)?;
         assert!(task_items(&s, &lists)?.is_empty());

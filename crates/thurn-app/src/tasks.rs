@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use crate::calendar::{self as cal, Calendar, TaskAction, TaskChange, TaskContext, TaskDate, TaskEdit, TaskItem};
 
+pub mod availability;
 pub mod dates;
 pub mod entry;
 pub mod moving;
@@ -17,19 +18,20 @@ pub mod views;
 
 pub const PREFS: &str = "tasks.window.v1";
 
-pub const VIEWS: [&str; 12] = [
+pub const VIEWS: [&str; 13] = [
     "Inbox",
     "Today",
     "Upcoming",
     "Available",
+    "Flagged",
+    "Waiting For",
     "All Tasks",
     "Projects",
+    "Tags",
+    "Untagged",
     "Review",
     "Completed",
     "Changed",
-    "Flagged",
-    "Tags",
-    "Untagged",
 ];
 
 #[derive(Default, Serialize, Deserialize)]

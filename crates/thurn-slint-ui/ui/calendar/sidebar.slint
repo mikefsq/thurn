@@ -1,6 +1,6 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
 import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Title } from "../common/widgets.slint";
-import { DayButton } from "views.slint";
+import { DayButton, Cal, View } from "views.slint";
 
 export struct SideCalendar {
     id: int, name: string, hint: string, note: string, note-tip: string, colour: color,
@@ -11,7 +11,7 @@ export struct MiniDay { day: int, other: bool, today: bool, chosen: bool }
 /// `menu` is empty when the task cannot be deleted.
 export struct SideTask {
     title: string, done: bool, cancelled: bool, can-change: bool, reason: string, depth: int, colour: color,
-    pending: string, due: string, late: bool, menu: string,
+    plan: string, work: string, pending: string, due: string, late: bool, menu: string,
 }
 
 export global Side {
@@ -256,15 +256,14 @@ component TaskRow inherits Rectangle {
                 background: touch.has-hover ? Theme.hover : transparent;
                 accessible-role: button;
                 accessible-label: "Open \{root.task.title}";
-                accessible-action-default => { touch.clicked(); }
+                accessible-action-default => { Side.open-task(root.index); }
                 keys := FocusScope {
                     focus-on-click: false;
                     key-pressed(event) => {
-                        if (event.text == Key.Return || event.text == " ") { touch.clicked(); return accept; }
+                        if (event.text == Key.Return || event.text == " ") { Side.open-task(root.index); return accept; }
                         reject
                     }
                 }
-                touch := TouchArea { clicked => { Side.open-task(root.index); } }
                 VerticalLayout {
                     padding: 3px;
                     HorizontalLayout {
@@ -283,10 +282,37 @@ component TaskRow inherits Rectangle {
                                 : root.task.done ? @markdown("~~\{root.task.title}~~") : @markdown("\{root.task.title}");
                         }
                     }
+                    if root.task.work != "": Label { text: root.task.work; color: Theme.accent; font-size: Theme.small; min-width: 0px; }
                     if root.task.pending != "": Label { text: "Pending \{root.task.pending}"; }
                     if root.task.due != "": Label { text: "due \{root.task.due}"; font-size: Theme.small; color: root.task.late ? #e5484d : Theme.dim; }
                 }
-                Tooltip { text: @markdown("Open in Tasks"); }
+                touch := TouchArea {
+                    property <bool> available: root.task.plan != "" && !Cal.searching && (Cal.view == View.day || Cal.view == View.week);
+                    property <bool> dragging;
+                    mouse-cursor: dragging && self.pressed ? MouseCursor.grabbing : available ? MouseCursor.grab : MouseCursor.pointer;
+                    clicked => { if (!dragging) { Side.open-task(root.index); } }
+                    function preview(commit: bool) {
+                        let x = self.absolute-position.x + self.mouse-x - Cal.grid.x;
+                        let y = self.absolute-position.y + self.mouse-y - Cal.grid.y;
+                        if (x < 0px || x >= Cal.grid.width || y < 0px || y >= Cal.grid.height) {
+                            Cal.cancel();
+                            return;
+                        }
+                        Cal.plan(root.task.plan, floor(x * Cal.days.length / Cal.grid.width), floor((y - Cal.scroll) / Cal.hour * 60), commit);
+                    }
+                    moved => {
+                        if (self.pressed && self.available && abs(self.mouse-x - self.pressed-x) > 4px) {
+                            self.dragging = true;
+                            self.preview(false);
+                        }
+                    }
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) { self.dragging = false; }
+                        if (event.kind == PointerEventKind.up && self.dragging && event.button == PointerEventButton.left) { self.preview(true); }
+                        if (event.kind == PointerEventKind.cancel && self.dragging) { self.dragging = false; Cal.cancel(); }
+                    }
+                }
+                Tooltip { text: root.task.plan != "" ? @markdown("Click to open or drag to a time in Day or Week") : @markdown("Open in Tasks"); }
             }
         }
     }
@@ -299,6 +325,12 @@ export component TasksPanel inherits VerticalLayout {
     padding-left: 8px;
     spacing: 6px;
     Title { text: "Tasks"; vertical-stretch: 0; }
+    if Side.tasks.length > 0 && !Cal.searching && (Cal.view == View.day || Cal.view == View.week): DimLabel {
+        text: "Drag a task to a time to plan work.";
+        font-size: Theme.small;
+        vertical-stretch: 0;
+        min-width: 0px;
+    }
     if Side.lists-visible: ComboBox {
         model: Side.lists;
         current-index <=> Side.list;
@@ -310,7 +342,7 @@ export component TasksPanel inherits VerticalLayout {
     entry := LineEdit {
         visible: Side.can-add-task;
         height: Side.can-add-task ? Theme.font * 2.4 : 0px;
-        placeholder-text: "New task (Enter)";
+        placeholder-text: "Add to task Inbox (Enter)";
         accessible-label: "New task (Enter)";
         accepted(text) => { self.text = ""; Side.add-task(text); }
     }
@@ -322,6 +354,7 @@ export component TasksPanel inherits VerticalLayout {
         if !Side.no-lists: DimLabel { text: "No tasks."; horizontal-alignment: center; }
     }
     if Side.tasks.length > 0: ListView {
+        mouse-drag-pan-enabled: false;
         for task[i] in Side.tasks: TaskRow { width: parent.visible-width; task: task; index: i; }
     }
     CheckBox { text: "Show done and cancelled"; checked <=> Side.show-done; toggled => { Side.fill-tasks(); } }

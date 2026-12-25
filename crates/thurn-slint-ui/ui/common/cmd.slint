@@ -1,6 +1,11 @@
 /// Every menu item, button and shortcut runs a named command. Names equal the GTK action names,
 /// such as "reply" or "flag-color" with target "Red".
 export global Cmd {
+    /// ContextMenuArea only accepts a title. Mark the shortcut for AppKit in macos.m.
+    public pure function menu-key(key: string) -> string {
+        return (Platform.os == OperatingSystemType.macos ? "\u{2063}    " : "    ") + key;
+    }
+
     /// Rust raises it after any enabled or checked change. Pass it to the two questions below.
     in property <int> rev;
     pure callback enabled(rev: int, name: string) -> bool;

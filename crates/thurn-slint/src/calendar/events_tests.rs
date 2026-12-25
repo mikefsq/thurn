@@ -48,18 +48,19 @@ fn unsaved_event_asks_first() -> anyhow::Result<()> {
     let (s, w) = session(&["Personal"])?;
     window::new_event_now(&s.gui);
     let form = s.window::<ui::EventEditor>();
+    let data = form.global::<ui::EventData>();
     s.shot(&form, "test-new-event");
     assert!(!editor::has_edits(&s.gui) && has(&form, "Add Guests") && !has(&form, "Guests"));
     // Opening more fields is no edit.
     s.click(&form, "Add Guests");
     s.click(&form, "More Options");
     assert!(has(&form, "Guests") && has(&form, "alert") && !editor::has_edits(&s.gui));
-    form.set_summary("Unsaved".into());
+    data.set_summary("Unsaved".into());
     assert!(editor::has_edits(&s.gui));
     window::new_event_now(&s.gui);
     s.settle();
     answer(&s, "Keep Editing");
-    assert_eq!(form.get_summary(), "Unsaved");
+    assert_eq!(data.get_summary(), "Unsaved");
     // Closing the calendar asks too, then saves and closes both.
     s.key(&w, "w", &[Key::Control]);
     answer(&s, "Save");
@@ -71,41 +72,62 @@ fn unsaved_event_asks_first() -> anyhow::Result<()> {
 }
 
 #[test]
+fn outside_click_keeps_unsaved_event_until_confirmed() -> anyhow::Result<()> {
+    let (s, w) = session(&["Personal"])?;
+    let day = feed::today(&s.gui);
+    put(&s, &event("edited", &format!("DTSTART:{}T100000\nDURATION:PT1H", day.strftime("%Y%m%d"))))?;
+    s.click(&w, "Budget");
+    let form = s.window::<ui::CalendarWindow>();
+    let data = form.global::<ui::EventData>();
+    data.set_summary("Unsaved".into());
+    s.click(&w, "Tasks");
+    answer(&s, "Keep Editing");
+    assert_eq!(data.get_summary(), "Unsaved");
+    assert!(!w.get_tasks_visible());
+    s.click(&w, "Tasks");
+    answer(&s, "Discard Changes");
+    s.wait(|| editor::current(&s.gui).is_none());
+    assert_eq!(feed::between(&s.gui, day, day + 1.day())[0].summary, "Budget");
+    Ok(())
+}
+
+#[test]
 fn unreadable_fields_and_files() -> anyhow::Result<()> {
     let (s, _) = session(&["Personal"])?;
     let late = feed::today(&s.gui).at(23, 0, 0, 0);
     editor::new_event(&s.gui, late, late + 1.hour(), false);
     let form = s.window::<ui::EventEditor>();
-    let start = form.get_start_time();
-    form.set_start_time("noonish".into());
+    let data = form.global::<ui::EventData>();
+    let start = data.get_start_time();
+    data.set_start_time("noonish".into());
     s.click(&form, "Add");
     let d = s.window::<MessageDialog>();
     assert!(d.get_heading() == "Not saved" && d.get_detail().starts_with("noonish: give a time like"));
     answer(&s, "Close");
     // A late-evening default event ends tomorrow. This check needs both
     // times on the same day, independent of the runner's clock/time zone.
-    form.set_end_date(form.get_start_date());
-    form.set_start_time("23:59".into());
-    form.set_end_time("0:10".into());
+    data.set_end_date(data.get_start_date());
+    data.set_start_time("23:59".into());
+    data.set_end_time("0:10".into());
     s.click(&form, "Add");
     assert_eq!(s.window::<MessageDialog>().get_detail(), "it ends before it starts");
     answer(&s, "Close");
-    form.set_start_time(start.clone());
-    form.set_end_time(start);
-    form.set_show_guests(true);
-    form.set_guests("nobody".into());
+    data.set_start_time(start.clone());
+    data.set_end_time(start);
+    data.set_show_guests(true);
+    data.set_guests("nobody".into());
     s.click(&form, "Add");
-    assert_eq!(form.get_status(), "Enter a valid email address for each guest.");
-    form.set_guests("".into());
+    assert_eq!(data.get_status(), "Enter a valid email address for each guest.");
+    data.set_guests("".into());
     let (small, big) = (s.dir.path().join("notes.txt"), s.dir.path().join("big.bin"));
     std::fs::write(&small, "x")?;
     std::fs::write(&big, vec![0; (5 << 20) + 1])?;
     crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![small, big]));
-    form.invoke_attach();
+    data.invoke_attach();
     s.settle();
-    assert_eq!(form.get_files(), "notes.txt");
-    form.invoke_clear_files();
-    assert_eq!(form.get_files(), "None");
+    assert_eq!(data.get_files(), "notes.txt");
+    data.invoke_clear_files();
+    assert_eq!(data.get_files(), "None");
     Ok(())
 }
 
@@ -114,15 +136,16 @@ fn failed_save_keeps_the_editor() -> anyhow::Result<()> {
     let (s, _) = session(&["Personal"])?;
     window::new_event_now(&s.gui);
     let form = s.window::<ui::EventEditor>();
-    form.set_summary("Unsaved edit".into());
+    let data = form.global::<ui::EventData>();
+    data.set_summary("Unsaved edit".into());
     let me = editor::current(&s.gui).unwrap();
     me.run("Saving", None, || Err(graph_calendar::Conflict::Changed.to_string()));
-    assert!(form.get_busy());
+    assert!(data.get_busy());
     editor::leave(&s.gui, |_| panic!("must wait"));
-    assert_eq!(form.get_status(), "Wait for the calendar change to finish.");
+    assert_eq!(data.get_status(), "Wait for the calendar change to finish.");
     idle(&s);
     answer(&s, "Close");
-    assert!(!form.get_busy() && form.get_summary() == "Unsaved edit");
+    assert!(!data.get_busy() && data.get_summary() == "Unsaved edit");
     me.run("Saving", None, || Ok("Saved".into()));
     idle(&s);
     closed::<ui::EventEditor>(&s);
@@ -151,8 +174,9 @@ fn series_edit_repeat_and_answers() -> anyhow::Result<()> {
     put(&s, &event("shared", &when))?;
     let find = |uid: &str| feed::between(&s.gui, day, day + 2.days()).into_iter().find(|o| o.uid == uid).unwrap();
     window::show_saved_event(&s.gui, &find("shared"));
-    let form = s.window::<ui::EventEditor>();
-    assert!(form.get_repeat() == 5 && form.get_repeat_note().contains("Pattern from this date"));
+    let form = s.window::<ui::CalendarWindow>();
+    let data = form.global::<ui::EventData>();
+    assert!(data.get_repeat() == 5 && data.get_repeat_note().contains("Pattern from this date"));
     // Cancel keeps the pattern, OK replaces it.
     s.click(&form, "Edit…");
     let d = s.window::<ui::RepeatDialog>();
@@ -186,27 +210,29 @@ fn series_edit_repeat_and_answers() -> anyhow::Result<()> {
     editor::leave(&s.gui, |_| {});
     s.settle();
     answer(&s, "Discard Changes");
-    closed::<ui::EventEditor>(&s);
+    s.wait(|| editor::current(&s.gui).is_none());
 
     window::show_saved_event(&s.gui, &find("shared"));
-    let form = s.window::<ui::EventEditor>();
-    form.set_summary("Just once".into());
+    let form = s.window::<ui::CalendarWindow>();
+    let data = form.global::<ui::EventData>();
+    data.set_summary("Just once".into());
     s.click(&form, "Save");
     s.shot(&s.window::<MessageDialog>(), "test-scope");
     answer(&s, "This Occurrence");
     idle(&s);
-    closed::<ui::EventEditor>(&s);
+    s.wait(|| editor::current(&s.gui).is_none());
     let titles: Vec<_> = feed::between(&s.gui, day, day + 2.days()).into_iter().map(|o| o.summary).collect();
     assert_eq!(titles, ["Just once", "Budget"]);
 
     put(&s, &event("guest", &format!("{when}\nORGANIZER:mailto:organizer@example.org\nATTENDEE;PARTSTAT=ACCEPTED:mailto:first@example.org")))?;
     window::show_saved_event(&s.gui, &find("guest"));
-    let form = s.window::<ui::EventEditor>();
+    let form = s.window::<ui::CalendarWindow>();
+    let data = form.global::<ui::EventData>();
     s.shot(&form, "test-invited");
-    let reply = form.get_reply();
+    let reply = data.get_reply();
     assert_eq!(reply.context, "Organizer · organizer@example.org\nReply as · first@example.org\nYour answer · accepted");
     assert!(has(&form, "Remove from Calendar…") && !has(&form, "Add Guests"));
-    form.set_reply_notify(false);
+    data.set_reply_notify(false);
     assert!(has(&form, "Your answer is recorded without emailing the organizer."));
     s.click(&form, "Decline");
     assert!(s.window::<MessageDialog>().get_detail().contains("No response email"));
@@ -214,7 +240,7 @@ fn series_edit_repeat_and_answers() -> anyhow::Result<()> {
     assert!(!super::busy(&s.gui));
     s.click(&form, "Propose New Time…");
     let d = s.window::<ui::ProposeDialog>();
-    closed::<ui::EventEditor>(&s);
+    s.wait(|| editor::current(&s.gui).is_none());
     d.set_end("soon".into());
     s.click(&d, "Send");
     assert_eq!(s.window::<MessageDialog>().get_heading(), "Use times like 2026-12-10 15:00");
@@ -227,7 +253,7 @@ fn series_edit_repeat_and_answers() -> anyhow::Result<()> {
     closed::<ui::ProposeDialog>(&s);
 
     window::show_saved_event(&s.gui, &find("guest"));
-    s.click(&s.window::<ui::EventEditor>(), "Delegate…");
+    s.click(&s.window::<ui::CalendarWindow>(), "Delegate…");
     let d = s.window::<ui::DelegateDialog>();
     s.shot(&d, "test-delegate");
     s.click(&d, "Send");
@@ -236,7 +262,7 @@ fn series_edit_repeat_and_answers() -> anyhow::Result<()> {
     s.click(&d, "Cancel");
 
     window::show_saved_event(&s.gui, &find("shared"));
-    s.click(&s.window::<ui::EventEditor>(), "Delete");
+    s.click(&s.window::<ui::CalendarWindow>(), "Delete");
     answer(&s, "Entire Series");
     idle(&s);
     assert!(feed::between(&s.gui, day, day + 2.days()).iter().all(|o| o.uid == "guest"));
@@ -261,17 +287,18 @@ fn exchange_event_files_and_links() -> anyhow::Result<()> {
         super::reload(&s.gui);
         let saved = feed::between(&s.gui, day, day + 1.day()).remove(0);
         window::show_saved_event(&s.gui, &saved);
-        let form = s.window::<ui::EventEditor>();
-        assert!(form.get_can_overwrite() && has(&form, "View attachments in Outlook") && has(&form, "Join meeting"));
-        assert_eq!((form.get_exchange_loadable(), form.get_exchange_loaded()), (!loaded, loaded));
+        let form = s.window::<ui::CalendarWindow>();
+        let data = form.global::<ui::EventData>();
+        assert!(data.get_can_overwrite() && has(&form, "View attachments in Outlook") && has(&form, "Join meeting"));
+        assert_eq!((data.get_exchange_loadable(), data.get_exchange_loaded()), (!loaded, loaded));
         s.shot(&form, if loaded { "test-exchange" } else { "test-exchange-names" });
         if loaded {
-            let rows: Vec<_> = form.get_exchange_rows().iter().map(|r| (r.name.to_string(), r.save_only)).collect();
+            let rows: Vec<_> = data.get_exchange_rows().iter().map(|r| (r.name.to_string(), r.save_only)).collect();
             assert_eq!(rows, [("plan.pdf".into(), false), ("setup.exe".into(), true)]);
             s.click(&form, "Open");
             assert_eq!(s.window::<MessageDialog>().get_heading(), "Could not access the attachment");
             answer(&s, "Close");
-            assert!(form.get_status().starts_with("plan.pdf: ") && !form.get_exchange_rows().row_data(0).unwrap().busy);
+            assert!(data.get_status().starts_with("plan.pdf: ") && !data.get_exchange_rows().row_data(0).unwrap().busy);
             s.click(&form, "Join meeting");
             let d = s.window::<ui::LinkDialog>();
             assert_eq!((d.get_host().as_str(), d.get_open_label().as_str()), ("meet.example.org", "Open Link"));
@@ -279,7 +306,7 @@ fn exchange_event_files_and_links() -> anyhow::Result<()> {
             s.key(&d, Key::Escape, &[]);
         } else {
             s.click(&form, "Load attachments");
-            s.wait(|| form.get_status().starts_with("Loading attachments: "));
+            s.wait(|| data.get_status().starts_with("Loading attachments: "));
         }
     }
     Ok(())
@@ -308,15 +335,16 @@ fn guests_ask_before_mail() -> anyhow::Result<()> {
     let (s, _) = session(&["Team", "Other"])?;
     window::new_event_now(&s.gui);
     let form = s.window::<ui::EventEditor>();
+    let data = form.global::<ui::EventData>();
     // Two calendars and no default: nothing is chosen for the user.
-    if form.get_calendars().row_count() == 3 {
+    if data.get_calendars().row_count() == 3 {
         s.click(&form, "Add");
-        assert_eq!(form.get_status(), "Calendar unavailable. Choose an available calendar before saving.");
-        form.set_calendar(1);
+        assert_eq!(data.get_status(), "Calendar unavailable. Choose an available calendar before saving.");
+        data.set_calendar(1);
     }
-    form.set_summary("Lunch".into());
-    form.set_show_guests(true);
-    form.set_guests("bob@example.org".into());
+    data.set_summary("Lunch".into());
+    data.set_show_guests(true);
+    data.set_guests("bob@example.org".into());
     s.click(&form, "Add");
     let d = s.window::<MessageDialog>();
     assert!(d.get_heading() == "Send invitations?" && d.get_detail().contains("From first@example.org\nTo bob@example.org"));
@@ -328,10 +356,11 @@ fn guests_ask_before_mail() -> anyhow::Result<()> {
     let day = feed::today(&s.gui);
     let saved = feed::between(&s.gui, day, day + 1.day()).remove(0);
     window::show_saved_event(&s.gui, &saved);
-    let form = s.window::<ui::EventEditor>();
-    assert!(form.get_guests() == "bob@example.org" && form.get_guest_status() == "bob@example.org: no answer yet");
+    let form = s.window::<ui::CalendarWindow>();
+    let data = form.global::<ui::EventData>();
+    assert!(data.get_guests() == "bob@example.org" && data.get_guest_status() == "bob@example.org: no answer yet");
     // Move to the other calendar.
-    form.set_calendar(1 - form.get_calendar());
+    data.set_calendar(1 - data.get_calendar());
     s.click(&form, "Save");
     answer(&s, "Save Only");
     idle(&s);
@@ -532,7 +561,7 @@ fn reminders_follow_the_calendar() -> anyhow::Result<()> {
     }
     let target = r.register(r.queue.borrow().front().unwrap());
     super::open_notification(&s.gui, target);
-    assert_eq!(s.window::<ui::EventEditor>().get_summary(), "Rescheduled");
+    assert_eq!(s.window::<ui::CalendarWindow>().global::<ui::EventData>().get_summary(), "Rescheduled");
     super::open_notification(&s.gui, i64::MIN);
     assert_eq!(s.window::<ui::CalendarWindow>().get_status(), "This reminder has expired.");
     let (at, second) = (r.next().unwrap(), SignedDuration::from_secs(1));

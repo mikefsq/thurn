@@ -18,6 +18,11 @@ pub struct Line {
 
 /// Subject without reply/forward prefixes, lowercased.
 pub fn base_subject(s: &str) -> String {
+    subject_without_prefix(s).to_lowercase()
+}
+
+/// Keep the original spelling for editable titles.
+pub fn subject_without_prefix(s: &str) -> &str {
     let mut s = s.trim();
     loop {
         let lower = s.to_ascii_lowercase();
@@ -26,7 +31,7 @@ pub fn base_subject(s: &str) -> String {
         };
         s = s[p.len()..].trim_start();
     }
-    s.to_lowercase()
+    s
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {

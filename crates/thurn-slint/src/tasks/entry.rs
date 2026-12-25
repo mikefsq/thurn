@@ -82,11 +82,13 @@ impl TaskWindow {
         // The selection keeps its tasks: the row goes below all of them.
         self.window.invoke_show_row(index as i32);
         self.focus_entry();
-        self.say(if caps.order {
-            "One task per line · Enter adds another · Ctrl+S finishes · Esc cancels"
+        let save = slint::Keys::from_parts(["Control", "S"]).unwrap();
+        let hint = if caps.order {
+            format!("One task per line · Enter adds another · {save} finishes · Esc cancels")
         } else {
-            "This list controls task order · Enter adds another · Ctrl+S finishes"
-        });
+            format!("This list controls task order · Enter adds another · {save} finishes")
+        };
+        self.say(&hint);
     }
 
     pub(super) fn save_row(self: &Rc<Self>, another: bool) {

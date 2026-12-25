@@ -1,7 +1,7 @@
 //! Every keyboard shortcut. Menus and the help window must agree with this table.
 use slint::Keys;
 
-/// Command, keys and label. An empty command marks a single key that the message list handles.
+/// Command, keys and label. An empty command displays its key label verbatim.
 /// Keys are parts of `slint::Keys`, so Control is Command on macOS.
 pub type Shortcut = (&'static str, &'static [&'static str], &'static str);
 
@@ -15,7 +15,7 @@ pub const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         ("edit-new", &["Control E"], "Edit as new / Send again"),
         // macOS keeps Command+M for Minimize.
         #[cfg(target_os = "macos")]
-        ("toggle-read", &["Meta M"], "Mark read or unread"),
+        ("toggle-read", &["Control Shift U"], "Mark read or unread"),
         #[cfg(not(target_os = "macos"))]
         ("toggle-read", &["Control M"], "Mark read or unread"),
         ("toggle-flag", &["Control J"], "Toggle flag"),
@@ -47,6 +47,28 @@ pub const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         ("", &["N / P"], "Next / previous unread"),
         ("", &["F / B or ] / ["], "Next / previous message"),
     ]),
+    ("Tasks", &[
+        ("new-task", &["Control N"], "New task in Tasks"),
+        ("find", &["Control F"], "Search tasks"),
+        ("save", &["Control S"], "Save task"),
+        ("organize", &["Control Shift O"], "Organize and advance in Inbox"),
+        ("below", &["Return"], "Add task below"),
+        ("child", &["Shift Return", "Insert"], "Add subtask"),
+        ("paste", &["Control V"], "Paste as tasks"),
+        ("title", &["F2"], "Edit task title"),
+        ("complete", &["Control Return"], "Complete or reopen"),
+        ("", &["Delete"], "Delete and promote children"),
+        ("", &["P"], "Assign project"),
+        ("", &["T"], "Assign tags"),
+        ("", &["F"], "Toggle task flag"),
+        ("", &["D"], "Set deadline"),
+        ("plan", &["Shift P"], "Set planned date"),
+        ("out", &["Alt LeftArrow"], "Outdent task"),
+        ("in", &["Alt RightArrow"], "Indent task"),
+        ("up", &["Alt UpArrow"], "Move task up"),
+        ("down", &["Alt DownArrow"], "Move task down"),
+        ("undo", &["Control Z"], "Undo task change"),
+    ]),
     ("Editing", &[
         ("edit-undo", &["Control Z"], "Undo"),
         ("edit-redo", &["Control Shift Z", "Control Y"], "Redo"),
@@ -70,6 +92,7 @@ pub const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         ("new-task", &["Control D"], "New task"),
         ("address-book", &["Control Shift B"], "Address book"),
         ("calendar", &["Control Shift C"], "Calendar"),
+        ("tasks", &["Control Shift T"], "Tasks"),
         ("shortcuts", &["Control Shift? ?", "F1"], "Keyboard shortcuts"),
         ("quit", &["Control Q"], "Quit"),
     ]),
@@ -78,20 +101,17 @@ pub const SHORTCUTS: &[(&str, &[Shortcut])] = &[
 fn shown(command: &str, key: &str) -> String {
     if command.is_empty() { return key.into(); }
     let keys = Keys::from_parts(key.split(' ')).expect("valid shortcut").to_string();
-    keys.replace("LeftArrow", "←").replace("RightArrow", "→")
+    keys.replace("UpArrow", "↑").replace("DownArrow", "↓").replace("LeftArrow", "←").replace("RightArrow", "→")
 }
 
 /// Groups with (keys, label) lines that contain every word of the query.
 pub fn matching(query: &str) -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let query = query.to_lowercase();
     SHORTCUTS.iter().map(|&(group, items)| (group, items.iter().filter_map(|&(command, keys, label)| {
-        let mut all: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
-        // The Control key works like Command, but not for Minimize.
-        if cfg!(target_os = "macos") && command != "minimize" {
-            all.extend(keys.iter().filter(|key| key.starts_with("Control ")).map(|key| key.replacen("Control", "Meta", 1)));
-        }
-        let names = all.iter().map(|key| shown(command, key)).collect::<Vec<_>>().join(" / ");
-        let text = format!("{group} {label} {names} {}", keys.join(" ")).to_lowercase();
+        let names = keys.iter().map(|key| shown(command, key)).collect::<Vec<_>>().join(" / ");
+        let mut terms = keys.join(" ");
+        if cfg!(target_os = "macos") { terms = terms.replace("Control", "Command"); }
+        let text = format!("{group} {label} {names} {terms}").to_lowercase();
         query.split_whitespace().all(|word| text.contains(word)).then_some((names, label))
     }).collect::<Vec<_>>())).filter(|(_, items)| !items.is_empty()).collect()
 }

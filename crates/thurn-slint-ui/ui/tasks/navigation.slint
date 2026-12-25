@@ -5,12 +5,13 @@ import { MiniButton } from "rows.slint";
 
 export struct NavRow {
     text: string,
+    detail: string,
     icon: image,
     heading: bool,
     /// Group title over an account or section.
     gap: bool,
     indent: int,
-    /// 0 none, 1 open, 2 closed, 3 empty space.
+    /// 0 none, 1 open, 2 closed.
     fold: int,
     /// 0 none, 1 off, 2 on.
     check: int,
@@ -43,10 +44,11 @@ component NavLine inherits Rectangle {
     in property <bool> list-focus;
     callback menu(x: length, y: length);
     callback grab();
-    property <brush> ink: nav.selected ? Theme.on-selected : Theme.foreground;
-    height: Theme.font * 1.95 + (nav.gap ? 8px : 0px);
+    property <brush> ink: Theme.foreground;
+    height: Theme.font * (nav.detail == "" ? 2.2 : 3.35) + (nav.gap ? 8px : 0px);
+    property <string> caption: nav.detail == "" ? nav.text : nav.text + " · " + nav.detail;
     accessible-role: list-item;
-    accessible-label: nav.text;
+    accessible-label: caption;
     accessible-item-index: index;
     accessible-item-selectable: !nav.heading;
     accessible-item-selected: nav.selected;
@@ -56,30 +58,32 @@ component NavLine inherits Rectangle {
         y: root.nav.gap ? 8px : 0px;
         height: parent.height - self.y;
         border-radius: Theme.radius;
-        background: root.nav.selected ? Theme.selected : touch.has-hover && !root.nav.heading ? Theme.hover : transparent;
+        background: root.nav.selected ? Theme.invite-fill : touch.has-hover && touch.enabled ? Theme.hover : transparent;
         DropTarget {
             target: root.nav.target;
             touch := TouchArea {
-                enabled: !root.nav.heading;
-                clicked => { root.grab(); TaskNav.open(root.index); }
+                enabled: !root.nav.heading || root.nav.fold > 0;
+                clicked => {
+                    root.grab();
+                    if (root.nav.heading) { TaskNav.fold(root.index); }
+                    else { TaskNav.open(root.index); }
+                }
                 pointer-event(event) => {
                     if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down && TaskNav.open-menu(root.index)) {
                         root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                     }
                 }
-                Tooltip { text: @markdown("\{root.nav.text}"); }
+                Tooltip { text: @markdown("\{root.caption}"); }
             }
             HorizontalLayout {
-                padding-left: 4px + root.nav.indent * 1px;
-                padding-right: 6px;
-                spacing: 5px;
+                padding-left: 8px + root.nav.indent * 1px;
+                padding-right: 12px;
+                spacing: 7px;
                 if root.nav.fold > 0: VerticalLayout {
                     alignment: center;
                     MiniButton {
-                        opacity: root.nav.fold == 3 ? 0 : 1;
-                        enabled: root.nav.fold != 3;
                         icon: root.nav.fold == 1 ? Icons.pan-down : Icons.pan-end;
-                        tip: root.nav.fold == 1 ? "Collapse" : "Expand";
+                        tip: (root.nav.fold == 1 ? "Collapse " : "Expand ") + root.nav.text;
                         tint: root.ink;
                         clicked => { TaskNav.fold(root.index); }
                     }
@@ -93,7 +97,7 @@ component NavLine inherits Rectangle {
                         if root.nav.selected && root.nav.check == 1: Rectangle { width: 18px; height: 18px; border-radius: 3px; background: Theme.background; }
                         check := CheckBox {
                             checked: root.nav.check == 2;
-                            accessible-label: "\{root.nav.check-tip}: \{root.nav.text}";
+                            accessible-label: "\{root.nav.check-tip}: \{root.caption}";
                             toggled => { TaskNav.check(root.index, self.checked); }
                             Tooltip { text: @markdown("\{root.nav.check-tip}"); }
                         }
@@ -108,21 +112,33 @@ component NavLine inherits Rectangle {
                         Tooltip { text: @markdown("Read only"); }
                     }
                 }
-                if root.nav.icon.width > 0: VerticalLayout {
+                if root.nav.icon.width > 0 && root.nav.check == 0 && root.nav.fold == 0: VerticalLayout {
                     alignment: center;
-                    Icon { source: root.nav.icon; tint: root.ink; opacity: root.nav.dim ? 0.75 : 1; }
+                    Icon { source: root.nav.icon; tint: root.nav.selected ? Theme.accent : Theme.dim; opacity: root.nav.dim ? 0.75 : 1; }
                 }
-                Label {
-                    text: root.nav.text;
-                    color: root.ink;
-                    opacity: root.nav.dim ? 0.75 : 1;
-                    font-weight: root.nav.heading ? 700 : 400;
+                VerticalLayout {
                     horizontal-stretch: 1;
                     min-width: 0px;
+                    alignment: center;
+                    Label {
+                        text: root.nav.text;
+                        color: root.ink;
+                        opacity: root.nav.dim ? 0.75 : 1;
+                        font-size: root.nav.heading ? Theme.small : Theme.font;
+                        font-weight: root.nav.heading || root.nav.selected || root.nav.fold > 0 ? 600 : 400;
+                        min-width: 0px;
+                    }
+                    if root.nav.detail != "": Label {
+                        text: root.nav.detail;
+                        color: Theme.dim;
+                        font-size: Theme.small;
+                        min-width: 0px;
+                    }
                 }
                 if root.nav.late > 0: Label {
                     text: "\{root.nav.late} late";
-                    color: root.nav.selected ? root.ink : Theme.error;
+                    color: Theme.error;
+                    font-size: Theme.small;
                     Tooltip { text: @markdown("\{root.nav.late} overdue"); }
                 }
                 if root.nav.late > 0 && root.nav.total > 0: VerticalLayout {
@@ -131,12 +147,13 @@ component NavLine inherits Rectangle {
                 }
                 if root.nav.total > 0: Label {
                     text: root.nav.total;
-                    color: root.nav.selected ? root.ink : Theme.dim;
+                    color: Theme.dim;
+                    font-size: Theme.small;
                     Tooltip { text: @markdown("\{root.nav.total} tasks"); }
                 }
             }
         }
-        if root.list-focus && TaskNav.cursor == root.index: Rectangle { border-radius: Theme.radius; border-width: 1px; border-color: root.nav.selected ? Theme.on-selected : Theme.accent; }
+        if root.list-focus && TaskNav.cursor == root.index: Rectangle { border-radius: Theme.radius; border-width: 1px; border-color: Theme.accent; }
         if TaskDrag.active && root.nav.target != "" && TaskDrag.mark == root.nav.target: Rectangle {
             border-radius: Theme.radius;
             border-width: 2px;
@@ -162,7 +179,7 @@ export component NavigationList inherits Rectangle {
     }
     scope := FocusScope {
         key-pressed(event) => {
-            if (event.modifiers.alt || event.modifiers.control) { return reject; }
+            if (event.modifiers.alt || event.modifiers.control || event.modifiers.meta) { return reject; }
             if (event.text == Key.UpArrow) { root.step(-1); return accept; }
             if (event.text == Key.DownArrow) { root.step(1); return accept; }
             if (event.text == Key.Home) { root.step(-100000); return accept; }

@@ -74,6 +74,7 @@ impl TaskWindow {
         me.reload();
         me.layout();
         me.watch();
+        meetings::check(gui);
         gui.calendar_sync.request();
         Ok(me)
     }
@@ -109,6 +110,7 @@ impl TaskWindow {
                 self.layout();
             }
             "toggle-details" => {
+                if shell.get_show_details() && !self.ready() { return; }
                 let on = !shell.get_details_on();
                 shell.set_details_on(on);
                 self.detail_page.set(on);
@@ -129,6 +131,7 @@ impl TaskWindow {
             }
             "back" => self.go_back(),
             "new" => self.capture(false, None, None),
+            "organize-inbox" => self.browse_inbox(0),
             "new-project" => self.capture(true, None, None),
             "new-list" => self.new_list(),
             "manage-lists" => self.manage_lists(),
@@ -155,7 +158,17 @@ impl TaskWindow {
     }
 
     pub(super) fn reveal_selected(self: &Rc<Self>) {
-        if let Some(i) = self.single() { self.reveal(&self.model().items[i].id()) }
+        if !self.ready() { return; }
+        let Some(i) = self.single() else { return };
+        let m = self.model();
+        let item = &m.items[i];
+        {
+            let mut p = self.prefs.borrow_mut();
+            p.nav_open.insert(navigation::STORAGE.into());
+            p.nav_closed.remove(&m.lists[m.index(item.task.calendar)].account);
+        }
+        self.jump(item.task.binding.list.id.to_string(), &item.id());
+        self.show_details();
     }
 
     pub(super) fn new_list(&self) { if let Some(g) = self.gui.upgrade() { g.new_task_list(); } }
@@ -163,12 +176,17 @@ impl TaskWindow {
     pub(super) fn manage_lists(&self) { if let Some(g) = self.gui.upgrade() { g.manage_collections(); } }
 
     /// Keys that no focused control took.
-    fn window_key(self: &Rc<Self>, text: &str, ctrl: bool, _shift: bool, alt: bool) -> bool {
+    fn window_key(self: &Rc<Self>, text: &str, ctrl: bool, shift: bool, alt: bool) -> bool {
         if self.picking.get() { return false; }
+        if is(text, Key::Escape) && self.window.global::<TaskEditor>().get_form().availability.open {
+            self.window.global::<TaskEditor>().invoke_schedule("close".into(), 0);
+            return true;
+        }
         let editing = self.typing();
         match text {
             "n" if ctrl => self.capture(false, None, None),
             "s" if ctrl => self.save_form(false),
+            "o" | "O" if ctrl && shift && !alt && self.can_organize() => self.save_organized(),
             "f" if ctrl => self.window.invoke_focus_search(),
             t if is(t, Key::Escape) => {
                 if self.cancel_drag() {}
@@ -181,15 +199,7 @@ impl TaskWindow {
             t if alt && is(t, Key::UpArrow) => self.arrange("up"),
             t if alt && is(t, Key::DownArrow) => self.arrange("down"),
             "z" if ctrl => self.undo(),
-            t if ctrl && is(t, Key::Return) => {
-                let ids = self.selected();
-                if ids.is_empty() {
-                    self.say("Select tasks to complete or reopen.");
-                } else {
-                    let m = self.model();
-                    self.complete_by_key(&ids, ids.iter().any(|&i| !m.items[i].finished()));
-                }
-            }
+            t if ctrl && is(t, Key::Return) => self.complete_by_key(),
             t if is(t, Key::F2) => self.inline(),
             t if is(t, Key::Insert) => self.subtask(),
             t if is(t, Key::Delete) => self.delete(false),
@@ -243,7 +253,8 @@ impl TaskWindow {
     pub(super) fn layout(&self) {
         let shell = self.window.global::<TaskShell>();
         let narrow = self.narrow.get();
-        let detail = if narrow { self.detail_page.get() } else { shell.get_details_on() };
+        let detail = self.window.global::<TaskEditor>().get_form().open
+            && if narrow { self.detail_page.get() } else { shell.get_details_on() };
         shell.set_show_side(shell.get_nav_on() && !(narrow && detail));
         shell.set_show_center(!narrow || !detail);
         shell.set_show_details(detail);

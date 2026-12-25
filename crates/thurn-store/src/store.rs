@@ -1090,6 +1090,14 @@ impl Store {
         })
     }
 
+    /// Avoid parsing every task on calendar refresh when no deadlines follow events.
+    pub fn has_linked_deadlines(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM account_state WHERE key GLOB 'task.workflow.v1.*' AND instr(value, '"meeting":{') > 0)"#,
+            [], |r| r.get(0),
+        )?)
+    }
+
     pub fn state(&self, account: &str, key: &str) -> Result<Option<String>> {
         Ok(self
             .db

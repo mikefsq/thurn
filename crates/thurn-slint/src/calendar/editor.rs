@@ -1,8 +1,8 @@
-//! Event editor window.
+//! Event editing shared by the calendar overlay and the standalone window.
 use super::{dialogs, exchange, feed::{self, tz_name}, jobs, ui, window};
 use crate::{Gui, addresses::strings, windows::Frame};
 use jiff::{Timestamp, civil::{Date, DateTime, Time}};
-use slint::{Color, ComponentHandle, Global, Model, ModelRc, PhysicalPosition, VecModel};
+use slint::{Color, ComponentHandle, Global, Model, ModelRc, VecModel};
 use std::{cell::{Cell, RefCell}, collections::HashSet, rc::{Rc, Weak}};
 use thurn_app::{events::{layout::last_day, save::{self, Guests, Scope}, text::{ALERTS, hm, identities, meeting_notice, pattern_description, response_address, selected_repeat}}, jobs::Serial, runtime};
 use thurn_mail::{compose::{Addr, content_type_for, parse_addrs}, send::block_on};
@@ -20,15 +20,27 @@ const FILE_LIMIT: usize = 5 << 20;
 #[derive(Default)]
 pub struct State {
     form: RefCell<Option<Rc<Form>>>,
-    /// The next editor opens where the last one was.
-    place: Cell<Option<PhysicalPosition>>,
     pub jobs: Serial<Gui>,
     pub activity: RefCell<Option<Rc<super::activity::Activity>>>,
     pub watch: RefCell<Option<thurn_mail::sync::CalendarWatch>>,
 }
 
+enum Host {
+    Calendar(ui::CalendarWindow),
+    Standalone(ui::EventEditor),
+}
+
+impl Host {
+    fn data(&self) -> ui::EventData<'_> {
+        match self {
+            Self::Calendar(w) => w.global(),
+            Self::Standalone(w) => w.global(),
+        }
+    }
+}
+
 pub struct Form {
-    pub window: ui::EventEditor,
+    host: Host,
     pub frame: Rc<Frame>,
     gui: Weak<Gui>,
     pub existing: Option<(Object, Occurrence)>,
@@ -98,25 +110,29 @@ pub fn fields<T: ComponentHandle + 'static>(window: &T) where for<'a> ui::Fields
 
 pub fn current(g: &Gui) -> Option<Rc<Form>> { g.calendar.events.form.borrow().clone() }
 
-pub fn has_edits(g: &Gui) -> bool { current(g).is_some_and(|f| f.window.get_busy() || f.changed()) }
+pub fn calendar_closed(g: &Gui) {
+    if current(g).is_some_and(|f| f.attached()) { g.calendar.events.form.take(); }
+}
+
+pub fn has_edits(g: &Gui) -> bool { current(g).is_some_and(|f| f.data().get_busy() || f.changed()) }
 
 /// Close the editor, after a question about unsaved changes, then go on.
 pub fn leave(g: &Gui, next: impl FnOnce(&Rc<Gui>) + 'static) {
     let g = g.rc();
     let Some(form) = current(&g) else { return next(&g) };
-    if form.window.get_busy() { return form.say("Wait for the calendar change to finish."); }
+    if form.data().get_busy() { return form.say("Wait for the calendar change to finish."); }
     if form.frame.blocked() { return form.frame.ask_close(); }
     if !form.changed() {
-        form.frame.close();
+        form.close();
         return next(&g);
     }
     runtime::spawn(async move {
         let save = g.unsaved(&form.frame, "this event").await;
-        if !form.frame.is_open() { return; }
+        if !form.is_open() { return; }
         match save {
             Some(true) => form.save(Some(Box::new(next))).await,
             Some(false) => {
-                form.frame.close();
+                form.close();
                 next(&g);
             }
             None => {}
@@ -126,11 +142,11 @@ pub fn leave(g: &Gui, next: impl FnOnce(&Rc<Gui>) + 'static) {
 
 /// Calendars were read again. An untouched editor follows them.
 pub fn calendars_changed(g: &Gui) {
-    let Some(form) = current(g).filter(|f| !f.window.get_busy() && !f.changed()) else { return };
+    let Some(form) = current(g).filter(|f| !f.data().get_busy() && !f.changed()) else { return };
     let cals = g.calendar.cals.borrow().clone();
     let gone = form.existing.as_ref().is_some_and(|(o, _)| !cals.iter().any(|c| c.id == o.calendar));
     if !gone { form.fill_calendars(g, &cals, form.selected().map(|(id, _)| id)); }
-    if gone || form.calendars.borrow().iter().all(Option::is_none) { return form.frame.close(); }
+    if gone || form.calendars.borrow().iter().all(Option::is_none) { return form.close(); }
     form.remember();
 }
 
@@ -139,14 +155,14 @@ pub fn new_event(g: &Gui, start: DateTime, end: DateTime, all_day: bool) {
         return g.alert_in(g.calendar.frame.borrow().as_ref(), "No calendar to add to",
             "Choose + Calendar and select On this computer, or enable a calendar account.");
     }
-    show(g, None, Edit {
+    show(g, None, -1, Edit {
         all_day, start, end, repeat: Repeat::Never, tz: tz_name(g),
         alert: feed::prefs(g).default_alert.map_or(Alert::None, Alert::Before),
         busy: Some(true), private: Some(false), url: Some(String::new()), ..Default::default()
     });
 }
 
-pub fn open(g: &Gui, o: &Occurrence) {
+pub fn open(g: &Gui, o: &Occurrence, id: i32) {
     let Some(object) = g.calendar.objects.borrow().iter().find(|x| x.calendar == o.calendar && x.url == o.url).cloned() else { return };
     // The event's own local time, next to its zone.
     let zone = o.tzid.as_deref().map_or(g.calendar.tz.get(), cal::zone);
@@ -166,7 +182,7 @@ pub fn open(g: &Gui, o: &Occurrence) {
         private: Some(o.private),
         ..Default::default()
     };
-    show(g, Some((object, o.clone())), edit);
+    show(g, Some((object, o.clone())), id, edit);
 }
 
 /// Who was asked, for one event.
@@ -200,11 +216,22 @@ fn meeting(g: &Gui, existing: Option<&(Object, Occurrence)>) -> Meeting {
 }
 
 /// Without `existing` the editor creates an event.
-fn show(g: &Gui, existing: Option<(Object, Occurrence)>, e: Edit) {
-    if current(g).is_some() { return leave(g, move |g| show(g, existing, e)); }
-    let window = match ui::EventEditor::new() {
-        Ok(window) => window,
-        Err(e) => return log::error!("cannot open the event editor: {e}"),
+fn show(g: &Gui, existing: Option<(Object, Occurrence)>, id: i32, e: Edit) {
+    if current(g).is_some() { return leave(g, move |g| show(g, existing, id, e)); }
+    let parent = g.calendar.frame.borrow().clone();
+    let target = existing.as_ref().map_or(-1, |(_, o)| super::popover::target(g, o, id));
+    let (host, frame) = if target >= 0 && let (Some(calendar), Some(frame)) = (window::screen(g), parent.as_ref()) {
+        fields(&calendar);
+        (Host::Calendar(calendar), frame.clone())
+    } else {
+        let window = match ui::EventEditor::new() {
+            Ok(window) => window,
+            Err(e) => return log::error!("cannot open the event editor: {e}"),
+        };
+        fields(&window);
+        crate::addresses!(crate::ui::calendar, g, &window);
+        let frame = g.adopt(&window, parent.as_ref(), false);
+        (Host::Standalone(window), frame)
     };
     let calendar = existing.as_ref().and_then(|(_, o)| feed::calendar(g, o.calendar));
     let read_only = existing.is_some() && calendar.as_ref().is_none_or(|c| !c.can_update());
@@ -231,9 +258,24 @@ fn show(g: &Gui, existing: Option<(Object, Occurrence)>, e: Edit) {
         Repeat::Keep | Repeat::Custom(_) => 5,
     };
 
-    fields(&window);
-    crate::addresses!(crate::ui::calendar, g, &window);
-    let w = &window;
+    let w = host.data();
+    // A calendar keeps its globals between events. Clear optional and asynchronous
+    // fields before filling the next event, even if the previous form was discarded.
+    w.set_status(Default::default());
+    w.set_busy(false);
+    w.set_overwrite(false);
+    w.set_reply_comment(Default::default());
+    w.set_reply_notify(true);
+    w.set_reply(Default::default());
+    w.set_show_guests(false);
+    w.set_guests(Default::default());
+    w.set_guest_status(Default::default());
+    w.set_identity(0);
+    w.set_copies(Default::default());
+    w.set_exchange_rows(Default::default());
+    w.set_exchange_loadable(false);
+    w.set_exchange_loaded(false);
+    w.set_exchange_loading(false);
     w.set_is_new(existing.is_none());
     w.set_read_only(read_only);
     w.set_summary((&e.summary).into());
@@ -256,7 +298,7 @@ fn show(g: &Gui, existing: Option<(Object, Occurrence)>, e: Edit) {
     w.set_can_overwrite(!read_only && calendar.as_ref().is_some_and(graph_calendar::is_graph));
     w.set_can_delete(calendar.as_ref().is_some_and(Calendar::can_remove));
     w.set_identities(strings(identities.iter().map(|(a, x)| format!("{x} ({})", g.account_label(a)))));
-    if let Some((_, o)) = &existing { links(w, o); }
+    if let Some((_, o)) = &existing { links(&w, o); }
     let old_files = existing.as_ref().map(|(_, o)| o.attachments.clone()).unwrap_or_default();
     w.set_more(!old_files.is_empty() || e.url.as_deref().is_some_and(|u| !u.is_empty()) || w.get_private() || w.get_show_as() == 1);
     let invited = invited_me && existing.is_some();
@@ -281,8 +323,6 @@ fn show(g: &Gui, existing: Option<(Object, Occurrence)>, e: Edit) {
     if !invited_me && existing.as_ref().is_some_and(|(_, o)| o.meeting) { notes.push("Saving asks before sending anything to the invitees."); }
     w.set_note(notes.join("\n").into());
 
-    let parent = g.calendar.frame.borrow().clone();
-    let frame = g.adopt(&window, parent.as_ref(), false);
     let form = Rc::new(Form {
         gui: g.weak(), frame: frame.clone(), read_only, invited_me, had_people: !people.attendees.is_empty(), identities,
         calendars: Default::default(),
@@ -292,8 +332,8 @@ fn show(g: &Gui, existing: Option<(Object, Occurrence)>, e: Edit) {
         alerts: alerts.into_iter().map(|(_, m)| m).collect(),
         first_alert: existing.as_ref().map(|_| alert_row),
         old_files, files: Default::default(), dropped: Default::default(), exchange: Default::default(),
-        copies: existing.as_ref().map(|(o, _)| exchange::copies(g, &window, o)).unwrap_or_default(),
-        route, initial: Default::default(), existing, window,
+        copies: existing.as_ref().map(|(o, _)| exchange::copies(g, &w, o)).unwrap_or_default(),
+        route, initial: Default::default(), existing, host,
     });
     form.pick_calendar(g);
     if !invited { form.fill_guests(g, &people); }
@@ -303,21 +343,26 @@ fn show(g: &Gui, existing: Option<(Object, Occurrence)>, e: Edit) {
     form.bind();
     form.remember();
     g.calendar.events.form.replace(Some(form.clone()));
-    let weak = g.weak();
-    *frame.may_close.borrow_mut() = Some(Rc::new(move || {
-        if let Some(g) = weak.upgrade() { leave(&g, |_| {}); }
-        false
-    }));
-    let weak = g.weak();
-    frame.on_closed(move || if let Some(g) = weak.upgrade() && let Some(form) = g.calendar.events.form.take() {
-        g.calendar.events.place.set(Some(form.window.window().position()));
-    });
-    if let Some(at) = g.calendar.events.place.get() { form.window.window().set_position(at); }
-    frame.present();
-    if form.window.get_is_new() { form.window.invoke_focus_title(); }
+    match &form.host {
+        Host::Calendar(calendar) => {
+            calendar.global::<ui::Cal>().set_editing(target);
+            form.data().set_attached(true);
+        }
+        Host::Standalone(window) => {
+            let weak = g.weak();
+            *frame.may_close.borrow_mut() = Some(Rc::new(move || {
+                if let Some(g) = weak.upgrade() { leave(&g, |_| {}); }
+                false
+            }));
+            let weak = g.weak();
+            frame.on_closed(move || if let Some(g) = weak.upgrade() { g.calendar.events.form.take(); });
+            frame.present();
+            if form.data().get_is_new() { window.invoke_focus_title(); }
+        }
+    }
 }
 
-fn links(w: &ui::EventEditor, o: &Occurrence) {
+fn links(w: &ui::EventData<'_>, o: &Occurrence) {
     let (mut seen, mut join, mut more) = (HashSet::new(), None, vec![]);
     let link = |label: &str, url: &str| ui::EventLink { label: label.into(), url: url.into() };
     for uri in &o.conference_links {
@@ -336,17 +381,43 @@ fn links(w: &ui::EventEditor, o: &Occurrence) {
 }
 
 impl Form {
+    pub fn data(&self) -> ui::EventData<'_> { self.host.data() }
+
+    pub fn attached(&self) -> bool { matches!(self.host, Host::Calendar(_)) }
+
+    pub fn is_open(&self) -> bool {
+        self.frame.is_open() && self.gui().and_then(|g| current(&g)).is_some_and(|f| std::ptr::eq(f.as_ref(), self))
+    }
+
+    pub fn close(&self) {
+        if !self.is_open() { return; }
+        match &self.host {
+            Host::Standalone(_) => self.frame.close(),
+            Host::Calendar(w) => {
+                if let Some(g) = self.gui() { g.calendar.events.form.take(); }
+                w.global::<ui::Addresses>().invoke_hide();
+                self.data().set_attached(false);
+                let cal = w.global::<ui::Cal>();
+                cal.set_editing(-1);
+                cal.set_anchor(Default::default());
+                window::calendar_zones(w);
+                w.invoke_focus_calendar();
+            }
+        }
+    }
+
     pub fn gui(&self) -> Option<Rc<Gui>> { self.gui.upgrade() }
 
-    pub fn say(&self, text: &str) { self.window.set_status(text.into()); }
+    pub fn say(&self, text: &str) { self.data().set_status(text.into()); }
 
     fn bind(self: &Rc<Self>) {
-        let w = &self.window;
+        let w = self.data();
         let me = || Rc::downgrade(self);
         let plain = |run: fn(&Rc<Self>)| {
             let me = me();
             move || if let Some(me) = me.upgrade() { run(&me); }
         };
+        w.on_dismiss(plain(|me| if let Some(g) = me.gui() { leave(&g, |_| {}); }));
         w.on_save(plain(|me| {
             let me = me.clone();
             runtime::spawn(async move { me.save(None).await; });
@@ -387,12 +458,12 @@ impl Form {
 
     fn reply_elsewhere(&self, ask: fn(&Gui, &Object, &Occurrence, &str, bool)) {
         let (Some(g), Some((o, occ))) = (self.gui(), self.existing.clone()) else { return };
-        let (route, graph) = (self.route.clone(), self.window.get_reply().graph);
+        let (route, graph) = (self.route.clone(), self.data().get_reply().graph);
         leave(&g, move |g| ask(g, &o, &occ, &route, graph));
     }
 
     fn selected(&self) -> Option<(i64, TaskListId)> {
-        self.calendars.borrow().get(usize::try_from(self.window.get_calendar()).ok()?).copied().flatten()
+        self.calendars.borrow().get(usize::try_from(self.data().get_calendar()).ok()?).copied().flatten()
     }
 
     fn pick_calendar(&self, g: &Gui) {
@@ -418,12 +489,12 @@ impl Form {
             names.insert(0, String::new());
         }
         self.calendars.replace(ids);
-        self.window.set_calendars(strings(names));
-        self.window.set_calendar(row.unwrap_or(0) as i32);
+        self.data().set_calendars(strings(names));
+        self.data().set_calendar(row.unwrap_or(0) as i32);
     }
 
     fn fill_guests(&self, g: &Gui, people: &Meeting) {
-        let w = &self.window;
+        let w = self.data();
         let organizer = people.organizer.as_ref().map(|o| o.email.as_str()).unwrap_or_default();
         let others: Vec<_> = people.attendees.iter().filter(|p| !p.email.eq_ignore_ascii_case(organizer)).collect();
         w.set_show_guests(!people.attendees.is_empty() || people.organizer.is_some());
@@ -437,19 +508,19 @@ impl Form {
     }
 
     fn snapshot(&self) -> Snapshot {
-        (self.read(), self.selected(), self.window.get_guests().into(), self.window.get_identity(), self.files.borrow().len())
+        (self.read(), self.selected(), self.data().get_guests().into(), self.data().get_identity(), self.files.borrow().len())
     }
 
     fn remember(&self) { self.initial.replace(Some(self.snapshot())); }
 
     fn changed(&self) -> bool { !self.read_only && self.initial.borrow().as_ref() != Some(&self.snapshot()) }
 
-    fn repeat(&self) -> Repeat { selected_repeat(self.window.get_repeat() as u32, &self.rule.borrow()) }
+    fn repeat(&self) -> Repeat { selected_repeat(self.data().get_repeat() as u32, &self.rule.borrow()) }
 
-    fn zone(&self) -> Tz { cal::zone(&self.window.get_zone()) }
+    fn zone(&self) -> Tz { cal::zone(&self.data().get_zone()) }
 
     fn read(&self) -> Result<Edit, String> {
-        let w = &self.window;
+        let w = self.data();
         let all_day = w.get_all_day();
         let at = |date: ui::Date, time: slint::SharedString| {
             let time = if all_day { Time::MIN } else {
@@ -480,7 +551,7 @@ impl Form {
 
     /// Next dates of the repeat pattern.
     fn preview(&self) {
-        let w = &self.window;
+        let w = self.data();
         let pattern = self.repeat();
         if pattern == Repeat::Never { return w.set_repeat_note("".into()); }
         let Some(rule) = pattern.rule() else { return w.set_repeat_note("Uses the existing series dates.".into()) };
@@ -505,8 +576,8 @@ impl Form {
         let me = self.clone();
         runtime::spawn(async move {
             let Some(g) = me.gui() else { return };
-            let start = picked(me.window.get_start_date()).unwrap_or_else(|| feed::today(&g));
-            let zone = (!me.window.get_all_day()).then(|| me.zone());
+            let start = picked(me.data().get_start_date()).unwrap_or_else(|| feed::today(&g));
+            let zone = (!me.data().get_all_day()).then(|| me.zone());
             let current = me.rule.borrow().clone();
             match dialogs::repeat(&g, &me.frame, start, zone, current.as_deref()).await {
                 Some(rule) => {
@@ -514,7 +585,7 @@ impl Form {
                     me.picked_repeat.set(5);
                     me.preview();
                 }
-                None => me.window.set_repeat(me.picked_repeat.get()),
+                None => me.data().set_repeat(me.picked_repeat.get()),
             }
         });
     }
@@ -524,8 +595,8 @@ impl Form {
         let names: Vec<_> = self.old_files.iter().map(|(n, _)| n).filter(|n| !dropped.contains(n)).cloned()
             .chain(self.files.borrow().iter().map(|(n, _, _)| n.clone())).collect();
         let links: Vec<_> = self.old_files.iter().filter(|(_, u)| u != "inline").map(|(n, u)| format!("{n}: {u}")).collect();
-        self.window.set_files(if names.is_empty() { "None".into() } else { names.join(", ").into() });
-        self.window.set_files_tip(if links.is_empty() { names.join("\n") } else { links.join("\n") }.into());
+        self.data().set_files(if names.is_empty() { "None".into() } else { names.join(", ").into() });
+        self.data().set_files_tip(if links.is_empty() { names.join("\n") } else { links.join("\n") }.into());
     }
 
     fn attach(self: &Rc<Self>) {
@@ -539,22 +610,22 @@ impl Form {
                 let kind = content_type_for(&name).to_owned();
                 me.files.borrow_mut().push((name, kind, data));
             }
-            me.show_files();
+            if me.is_open() { me.show_files(); }
         });
     }
 
     /// Job that disables the editor while it runs and closes it when it worked.
     pub fn run(self: &Rc<Self>, what: &str, after: After, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        let Some(g) = self.gui().filter(|_| self.frame.is_open() && !self.window.get_busy()) else { return };
+        let Some(g) = self.gui().filter(|_| self.is_open() && !self.data().get_busy()) else { return };
         self.say("");
-        self.window.set_busy(true);
+        self.data().set_busy(true);
         jobs::start(&g, what, jobs::Plan { form: Some(self.clone()), after, config: false }, job);
     }
 
     /// Save the event, then guests and invitations.
     async fn save(self: Rc<Self>, after: After) {
-        let Some(g) = self.gui().filter(|_| !self.read_only && !self.window.get_busy()) else { return };
-        let (w, frame) = (&self.window, Some(&self.frame));
+        let Some(g) = self.gui().filter(|_| !self.read_only && !self.data().get_busy()) else { return };
+        let (w, frame) = (self.data(), Some(&self.frame));
         self.say("");
         let mut edit = match self.read() {
             Ok(edit) => edit,
@@ -678,10 +749,10 @@ impl Form {
         let (Some(g), Some((o, occ))) = (self.gui(), self.existing.clone()) else { return };
         let Some(c) = feed::calendar(&g, o.calendar) else { return };
         if has_edits(&g) { return self.say("Save or discard your event changes before answering."); }
-        let text: Option<String> = self.window.get_reply_notify().then(|| self.window.get_reply_comment().into());
+        let text: Option<String> = self.data().get_reply_notify().then(|| self.data().get_reply_comment().into());
         let (cfg, paths) = (g.cfg(), g.paths.clone());
         if let (Some(instance), true) = (occ.instance, occ.recurring) {
-            let detail = format!("{}\n{label} · {} · {}", self.window.get_reply().context, occ.start.strftime("%a %-d %b %Y"),
+            let detail = format!("{}\n{label} · {} · {}", self.data().get_reply().context, occ.start.strftime("%a %-d %b %Y"),
                 if text.is_some() { "Email the organizer" } else { "No response email" });
             match g.choose(Some(&self.frame), &format!("{} repeats.", occ.summary), &detail, &["Cancel", "This Occurrence", "Entire Series"], None).await {
                 0 => return,

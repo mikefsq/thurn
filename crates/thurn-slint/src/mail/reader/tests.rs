@@ -407,7 +407,10 @@ fn message_windows_run_their_own_commands() -> anyhow::Result<()> {
     s.key(&w, Key::Escape, &[]);
     assert!(!p.ui.get_find_open() && frame(&p).is_open());
     // Other message commands select it first.
-    s.key(&w, "m", if cfg!(target_os = "macos") { &[Key::Meta] } else { &[Key::Control] });
+    #[cfg(target_os = "macos")]
+    s.key(&w, "U", &[Key::Control, Key::Shift]);
+    #[cfg(not(target_os = "macos"))]
+    s.key(&w, "m", &[Key::Control]);
     s.wait(|| row(ids[0]).flags & SEEN == 0);
     assert_eq!(list::selected_row(g).unwrap().id, ids[0]);
     assert!(row(ids[1]).flags & SEEN != 0);
@@ -790,5 +793,53 @@ fn short_windows_keep_a_usable_body() -> anyhow::Result<()> {
         s.shot(&w, &format!("window-{width}"));
         assert!(p.body_size().1 >= 96., "{:?}", p.body_size());
     }
+    Ok(())
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn linked_tasks_follow_mail_selection_and_replies_in_one_account() -> anyhow::Result<()> {
+    use thurn_pim::calendar::{self as cal, Assignment, MailSource, TaskAction, TaskEdit, Workflow};
+    let s = Session::seeded("", |db, folder| {
+        for (uid, headers) in [(1, "Message-ID: <original@x>"), (2, "Message-ID: <reply@x>\r\nReferences: <original@x>")] {
+            let raw = format!("From: Ann Example <ann@example.org>\r\nSubject: Proposal\r\n{headers}\r\n\r\nPlease review by 2090-02-01.");
+            db.insert_headers(folder, &[store::parse_header(uid, raw.as_bytes(), Some(100 + i64::from(uid)), 140, SEEN)])?;
+            db.store_body(folder, uid, raw.as_bytes())?;
+        }
+        Ok(())
+    })?;
+    let g = &s.gui;
+    let account = g.cfg().pim_account(thurn_app::config::LOCAL_PIM)?;
+    thurn_mail::send::block_on(cal::create_collection(&account, &g.paths, cal::CollectionKind::Mixed, None, "Work", ""))?;
+    let list = cal::calendars(&s.db)?.remove(0);
+    let ids = s.db.ids_for_uids(s.first, &[1, 2])?;
+    let row = s.db.row(ids[0])?.unwrap();
+    let source = MailSource::capture(&s.db, &row)?;
+    let other = s.db.row(s.db.ids_for_uids(s.second, &[2])?[0])?.unwrap();
+    let other_link = MailSource::capture(&s.db, &other)?;
+    assert!(!source.same_sender(&other_link) && !source.referenced_by(&other_link, &other.refs));
+    let workflow = Workflow { source: Some(source), assignment: Assignment::Waiting("Ann".into()), ..Default::default() };
+    let edit = TaskEdit { title: Some("Review proposal".into()), ..Default::default() };
+    cal::save_tasks(&g.paths, &g.cfg(), &[TaskAction::Create(list.task_list_id(), edit, workflow)])?;
+    g.tasks_changed();
+    let p = pane(&s);
+    go(&s, ids[0]);
+    s.wait(|| p.ui.get_tasks().row_count() == 1);
+    assert_eq!(p.ui.get_tasks().row_data(0).unwrap().status, "Waiting for Ann");
+    go(&s, ids[1]);
+    s.wait(|| p.ui.get_tasks().row_data(0).is_some_and(|t| t.reply));
+    assert_eq!(p.ui.get_tasks().row_data(0).unwrap().title, "Review proposal");
+    s.shot(&g.main_window(), "reply-follow-up");
+    s.click(&g.main_window(), "Review Task");
+    s.window::<crate::ui::tasks::TasksWindow>();
+    assert!(!cal::task_items(&s.db, &[list])?[0].finished());
+    g.task_from_message(&s.db.row(ids[1])?.unwrap());
+    let q = s.window::<crate::ui::tasks::CaptureWindow>();
+    let e = q.global::<crate::ui::tasks::TaskEditor>();
+    assert!(!e.get_form().suggested_deadline.is_empty());
+    assert!(e.get_form().deadline.unset);
+    e.invoke_suggest_deadline();
+    assert!(!e.get_form().deadline.unset);
+    e.invoke_cancel();
     Ok(())
 }

@@ -106,6 +106,8 @@ impl Gui {
 
     /// A task was saved, undone or deleted.
     pub fn tasks_changed(&self) {
+        #[cfg(all(feature = "tasks", feature = "mail", not(feature = "calendar")))]
+        crate::mail::reader::tasks_changed(self);
         #[cfg(feature = "calendar")]
         crate::calendar::reload(self);
         #[cfg(feature = "mail")]

@@ -1326,7 +1326,8 @@ impl RichEditor {
         if self.state.borrow().view.preedit.is_some() { return false; }
         if is(Key::Tab) || is(Key::Backtab) {
             if self.leaving.take() { return false; }
-            if control || meta {
+            if meta { return false; }
+            if control {
                 let me = self.me.clone();
                 let back = shift || is(Key::Backtab);
                 runtime::spawn(async move { if let Some(e) = me.upgrade() { e.leaving.set(true); e.host.leave(back); e.leaving.set(false); } });

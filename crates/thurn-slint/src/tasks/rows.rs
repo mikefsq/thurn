@@ -23,18 +23,50 @@ impl TaskWindow {
             let action = t.activity.first().filter(|(ts, _)| *ts == at).map_or("Modified", |(_, verb)| verb);
             parts.push(format!("{action} · {}", at.to_zoned(jiff::tz::TimeZone::system()).strftime("%b %-d, %H:%M")));
         }
+        let owner = |item: &TaskItem| match &item.workflow.assignment {
+            cal::Assignment::Mine => None,
+            cal::Assignment::Delegated(person) => Some(format!("Delegated to {person}")),
+            cal::Assignment::Waiting(person) => Some(format!("Waiting for {person}")),
+        };
+        parts.extend(owner(r));
         if repeats { parts.push("Repeats".into()); }
         if let Some(action) = t.pending_action() { parts.push(format!("Pending {action}")); }
         if !hit { parts.push("Parent".into()); }
         if let Some(issue) = t.hierarchy_issue { parts.push(issue.into()); }
         if t.cancelled { parts.push("Cancelled".into()); }
         if let Some((why, _)) = m.block_reason(i) { parts.push(why); }
-        if r.workflow.inbox { parts.push("Inbox".into()); }
+        if r.workflow.inbox && view != "Inbox" { parts.push("Inbox".into()); }
         if t.priority > 0 { parts.push(format!("P{}", t.priority)); }
+        let overview = hit && r.workflow.project && !r.finished() && query.is_empty()
+            && (view == "Projects" || view.starts_with("folder:") || view.starts_with("project:"));
+        let total = ctx.end - i - 1;
+        let remaining = total - ctx.completed;
+        let mut next_action = String::new();
+        let mut next_tip = String::new();
+        if overview {
+            if let Some(next) = ctx.next_action {
+                let title = &m.items[next].task.summary;
+                next_action = format!("Next · {title}");
+                next_tip = format!("Open next available task · {title}");
+            } else if total == 0 && writable && list.can_create_task() && !ctx.unresolved
+                && list.task_capabilities().is_some_and(|caps| caps.hierarchy)
+            {
+                next_action = "Add first task…".into();
+                next_tip = format!("Add a task to {}", t.summary);
+            } else if total == 0 {
+                parts.push("No tasks".into());
+            } else if remaining > 0 && ctx.blocker.is_none() && r.workflow.assignment.is_mine() {
+                let reason = (i + 1..ctx.end).find(|&j| !m.items[j].finished())
+                    .and_then(|j| owner(&m.items[j]).or_else(|| m.block_reason(j).map(|(why, _)| why)));
+                parts.push(reason.unwrap_or_else(|| "No available tasks".into()));
+            }
+        }
         let status = !parts.is_empty();
         if aggregate {
-            parts.push(list.display_label());
-            if let Some(p) = ctx.parent && (matches!(view, "Upcoming" | "Today") || view.starts_with("day:")) {
+            if !((view == "Projects" || view.starts_with("folder:")) && !r.workflow.project && ctx.parent.is_some()) {
+                parts.push(list.display_label());
+            }
+            if let Some(p) = ctx.parent && (matches!(view, "Upcoming" | "Today" | "Inbox") || view.starts_with("day:")) {
                 parts.push(m.items[p].task.summary.clone());
             }
         }
@@ -43,12 +75,15 @@ impl TaskWindow {
         if !t.categories.is_empty() { parts.push(t.categories.join(", ")); }
 
         let (mut progress, mut progress_tip, mut ratio) = (String::new(), String::new(), -1.);
-        if r.workflow.project {
-            let total = ctx.end - i - 1;
+        if r.workflow.project && ctx.end > i + 1 {
             progress = format!("{} of {total}", ctx.completed);
             progress_tip = format!("{} · {progress} complete", if r.workflow.sequential { "Sequential" } else { "Parallel" });
+            if overview {
+                progress = if remaining == 0 { "All done".into() } else { format!("{remaining} left") };
+                progress_tip += &format!(" · {remaining} remaining");
+            }
             parts.push(progress_tip.clone());
-            if total > 0 && !compact { ratio = ctx.completed as f32 / total as f32; }
+            if !compact { ratio = ctx.completed as f32 / total as f32; }
         }
         let mark = |on: bool, name: &str, parts: &mut Vec<String>| {
             let on = on && !compact;
@@ -61,17 +96,41 @@ impl TaskWindow {
         if r.workflow.source.is_some() { parts.push("Linked email".into()); }
 
         let due = ctx.dates.due();
+        let when = |date: Date, time: Option<cal::CalendarTime>| {
+            let mut label = dates::relative(date, day);
+            if let Some(t) = time {
+                let twelve = cfg.is_some_and(|cfg| cfg.calendar.twelve_hour());
+                label += &t.strftime(if twelve { " %-I:%M %p" } else { " %H:%M" }).to_string();
+            }
+            label
+        };
+        let mut task_due = DateMark::default();
+        if overview && let Some(j) = ctx.next_due && let Some(deadline) = m.context[j].dates.due() {
+            let date = deadline.date();
+            let when = when(date, m.items[j].task.due_has_time().then_some(deadline));
+            let label = if date < day { "Task overdue" } else { "Task due" };
+            let tip = format!("{} · {label} {when}", m.items[j].task.summary);
+            parts.push(tip.clone());
+            task_due = DateMark {
+                text: format!("{label} {when}").into(),
+                tip: tip.into(),
+                tone: if date < day { MarkTone::Late } else if date == day { MarkTone::Today } else { MarkTone::Plain },
+            };
+        }
+        if !next_action.is_empty() { parts.push(next_action.clone()); }
         let mut date_mark = |planned: bool, date: Option<Date>| {
             let Some(date) = date else { return DateMark::default() };
             let late = !planned && date < day && !r.finished();
             let name = if planned { "Planned" } else if late { "Overdue" } else { "Due" };
-            let mut when = dates::relative(date, day);
-            if !planned && ctx.dates.deadline.is_some_and(|(_, j)| m.items[j].task.due_has_time()) && let Some(dt) = &due {
-                when += &dt.datetime().strftime(" %H:%M").to_string();
-            }
+            let time = if planned {
+                r.work_block().and_then(|b| b.bounds()).map(|(start, _)| cal::Tz::LOCAL.display(start))
+            } else {
+                ctx.dates.deadline.filter(|&(_, j)| m.items[j].task.due_has_time()).map(|(dt, _)| dt)
+            };
+            let when = when(date, time);
             let source = if planned { ctx.dates.plan.map(|v| v.1) } else { ctx.dates.deadline.map(|v| v.1) };
             let origin = source.filter(|&j| j != i).map(|j| format!(" · from {}", m.items[j].task.summary)).unwrap_or_default();
-            let caption = format!("{name} {when}");
+            let caption = if view == "Inbox" && late { format!("Overdue · {when}") } else { format!("{name} {when}") };
             parts.push(format!("{caption}{origin}"));
             if compact && planned && due.is_some() { return DateMark::default(); }
             DateMark {
@@ -128,6 +187,9 @@ impl TaskWindow {
             badge: badge.into(),
             progress: progress.into(),
             progress_tip: progress_tip.into(),
+            next_action: next_action.into(),
+            next_tip: next_tip.into(),
+            task_due,
             ratio,
             notes,
             alarm,
@@ -152,7 +214,7 @@ impl TaskWindow {
     }
 
     pub(super) fn pick_dates(self: &Rc<Self>, planned: bool) {
-        if self.ready() { self.date_popup(self.selected(), self.row_anchor(), planned); }
+        self.date_popup(self.selected(), self.row_anchor(), planned);
     }
 
     /// Lower left of the cursor row, for popups that belong to the selection.
@@ -163,7 +225,8 @@ impl TaskWindow {
 
     pub(super) fn date_popup(self: &Rc<Self>, ids: Vec<usize>, at: Point, planned: bool) {
         let name = if planned { "Planned" } else { "Deadline" };
-        if !self.check_field(&ids, name) { return; }
+        if self.organizing() && ids == self.selected() { return self.pick_field(name, at); }
+        if !self.ready() || !self.check_field(&ids, name) { return; }
         let m = self.model();
         let caps = |m: &Model, i: usize| m.lists[m.index(m.items[i].task.calendar)].task_capabilities().unwrap();
         let value = |i: usize| if planned { m.items[i].planned().map(TaskDate::Day) } else { m.items[i].task.deadline.clone() };

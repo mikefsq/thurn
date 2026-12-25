@@ -62,12 +62,12 @@ async fn finish(g: &Rc<Gui>, plan: Plan, result: Result<String, String>) {
     let mut after = plan.after.filter(|_| result.is_ok());
     let mut parent = frame.clone();
     if let Some(form) = &plan.form {
-        form.window.set_busy(false);
-        if result.is_ok() && form.frame.is_open() {
-            form.frame.close();
+        form.data().set_busy(false);
+        if result.is_ok() && form.is_open() {
+            form.close();
         } else {
             after = None;
-            if form.frame.is_open() { parent = Some(form.frame.clone()); }
+            if form.is_open() { parent = Some(form.frame.clone()); }
         }
     }
     if reload { window::reload(g); }

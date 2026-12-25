@@ -1,5 +1,5 @@
 import { Button, CheckBox, LineEdit, TextEdit, ScrollView } from "std-widgets.slint";
-import { AppWindow, DimLabel, Frame, Line, Theme, ToolButton, Icons } from "../common/widgets.slint";
+import { AppWindow, DimLabel, Line, Theme, ToolButton, Icons } from "../common/widgets.slint";
 import { AddressField, AddressList } from "../common/address-field.slint";
 import { Caption, Choice, Date, DateField, DimNote, Expander, LinkButton, Note, SelectableNote, TopCaption, TimeField, ZoneField } from "editor-fields.slint";
 
@@ -78,7 +78,7 @@ component NotesEdit inherits TextEdit {
     accessible-label: "Notes";
 }
 
-export component EventEditor inherits AppWindow {
+export global EventData {
     in property <bool> is-new;
     in property <bool> read-only;
     /// A save is running.
@@ -152,20 +152,17 @@ export component EventEditor inherits AppWindow {
     callback propose;
     callback pass-on;
 
-    property <bool> editable: !read-only && !busy;
-    property <bool> has-calls: call-details != "" || links.length > 0;
+    out property <bool> editable: !read-only && !busy;
+    out property <bool> has-calls: call-details != "" || links.length > 0;
 
-    title: is-new ? "New Event" : summary == "" ? "Event" : summary;
-    preferred-width: 600px;
-    preferred-height: 660px;
-    min-width: 440px;
-    min-height: 480px;
-
-    public function focus-title() { summary-edit.focus(); }
-    /// Raise it to focus the guest field.
+    in property <bool> attached;
     in property <int> guest-focus;
-    property <bool> want-guests;
+    callback dismiss;
+}
 
+export component EventPanel inherits Rectangle {
+    property <bool> want-guests;
+    public function focus-title() { summary-edit.focus(); }
     VerticalLayout {
         padding: 12px;
         spacing: 10px;
@@ -181,51 +178,51 @@ export component EventEditor inherits AppWindow {
                 spacing: 8px;
                 alignment: start;
                 summary-edit := LineEdit {
-                    text <=> root.summary;
+                    text <=> EventData.summary;
                     font-size: Theme.large;
                     placeholder-text: "New Event";
                     accessible-label: "Title";
-                    enabled: root.editable;
-                    accepted => { if (root.editable) { root.save(); } }
+                    enabled: EventData.editable;
+                    accepted => { if (EventData.editable) { EventData.save(); } }
                 }
                 LineEdit {
-                    text <=> root.location;
+                    text <=> EventData.location;
                     font-size: Theme.font;
                     placeholder-text: "Add Location";
                     accessible-label: "Location";
-                    enabled: root.editable;
+                    enabled: EventData.editable;
                 }
                 Line { }
-                for copy[i] in root.copies: VerticalLayout {
+                for copy[i] in EventData.copies: VerticalLayout {
                     spacing: 6px;
                     Note { text: "Showing the Microsoft 365 meeting. Hidden imported copy: " + copy.title; }
                     if copy.removable: HorizontalLayout {
                         alignment: start;
-                        Button { text: "Remove Imported Copy…"; enabled: !root.busy; clicked => { root.remove-copy(i); } }
+                        Button { text: "Remove Imported Copy…"; enabled: !EventData.busy; clicked => { EventData.remove-copy(i); } }
                     }
                 }
-                if root.join-link != "": LinkButton { text: "Join meeting"; clicked => { root.open-link(root.join-link, "Join meeting"); } }
-                if root.has-calls: calls := VerticalLayout {
+                if EventData.join-link != "": LinkButton { text: "Join meeting"; clicked => { EventData.open-link(EventData.join-link, "Join meeting"); } }
+                if EventData.has-calls: calls := VerticalLayout {
                     property <bool> open;
                     Expander { text: "Call details and links"; open <=> calls.open; }
                     if calls.open: VerticalLayout {
                         padding-left: 22px;
-                        if root.call-details != "": SelectableNote { text: root.call-details; }
-                        for link in root.links: LinkButton { text: link.label; clicked => { root.open-link(link.url, link.label); } }
+                        if EventData.call-details != "": SelectableNote { text: EventData.call-details; }
+                        for link in EventData.links: LinkButton { text: link.label; clicked => { EventData.open-link(link.url, link.label); } }
                     }
                 }
-                if root.exchange-files != "": VerticalLayout {
+                if EventData.exchange-files != "": VerticalLayout {
                     spacing: 4px;
                     Note { text: "Event attachments · Download on demand"; }
-                    if !root.exchange-loaded: SelectableNote { text: root.exchange-files; }
-                    if root.exchange-loadable && !root.exchange-loaded: HorizontalLayout {
+                    if !EventData.exchange-loaded: SelectableNote { text: EventData.exchange-files; }
+                    if EventData.exchange-loadable && !EventData.exchange-loaded: HorizontalLayout {
                         alignment: start;
-                        Button { text: "Load attachments"; enabled: !root.exchange-loading; clicked => { root.load-files(); } }
+                        Button { text: "Load attachments"; enabled: !EventData.exchange-loading; clicked => { EventData.load-files(); } }
                     }
-                    if root.exchange-loaded && root.exchange-rows.length == 0: Note { text: "No attachments"; }
-                    if root.exchange-loaded: VerticalLayout {
+                    if EventData.exchange-loaded && EventData.exchange-rows.length == 0: Note { text: "No attachments"; }
+                    if EventData.exchange-loaded: VerticalLayout {
                         spacing: 4px;
-                        for file[i] in root.exchange-rows: HorizontalLayout {
+                        for file[i] in EventData.exchange-rows: HorizontalLayout {
                             spacing: Theme.gap;
                             Note {
                                 text: file.name;
@@ -236,11 +233,11 @@ export component EventEditor inherits AppWindow {
                                 text: "Save only";
                                 Tooltip { text: @markdown("This file type cannot be opened directly from Thurn."); }
                             }
-                            if file.file && !file.save-only: Button { text: "Open"; enabled: !file.busy; clicked => { root.access-file(i, false); } }
-                            if file.file: Button { text: "Save As…"; enabled: !file.busy; clicked => { root.access-file(i, true); } }
+                            if file.file && !file.save-only: Button { text: "Open"; enabled: !file.busy; clicked => { EventData.access-file(i, false); } }
+                            if file.file: Button { text: "Save As…"; enabled: !file.busy; clicked => { EventData.access-file(i, true); } }
                         }
                     }
-                    if root.has-outlook: LinkButton { text: "View attachments in Outlook"; clicked => { root.open-outlook(); } }
+                    if EventData.has-outlook: LinkButton { text: "View attachments in Outlook"; clicked => { EventData.open-outlook(); } }
                 }
                 GridLayout {
                     spacing-horizontal: 12px;
@@ -251,9 +248,9 @@ export component EventEditor inherits AppWindow {
                             alignment: start;
                             CheckBox {
                                 accessible-label: "all-day";
-                                enabled: root.editable;
-                                checked <=> root.all-day;
-                                toggled => { root.pattern-changed(); }
+                                enabled: EventData.editable;
+                                checked <=> EventData.all-day;
+                                toggled => { EventData.pattern-changed(); }
                             }
                         }
                     }
@@ -262,8 +259,8 @@ export component EventEditor inherits AppWindow {
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
-                            DateField { label: "Start date"; enabled: root.editable; date <=> root.start-date; edited => { root.pattern-changed(); } }
-                            TimeField { label: "Start time"; enabled: root.editable && !root.all-day; text <=> root.start-time; edited => { root.pattern-changed(); } }
+                            DateField { label: "Start date"; enabled: EventData.editable; date <=> EventData.start-date; edited => { EventData.pattern-changed(); } }
+                            TimeField { label: "Start time"; enabled: EventData.editable && !EventData.all-day; text <=> EventData.start-time; edited => { EventData.pattern-changed(); } }
                         }
                     }
                     Row {
@@ -271,8 +268,8 @@ export component EventEditor inherits AppWindow {
                         HorizontalLayout {
                             spacing: 6px;
                             alignment: start;
-                            DateField { label: "End date"; enabled: root.editable; date <=> root.end-date; }
-                            TimeField { label: "End time"; enabled: root.editable && !root.all-day; text <=> root.end-time; }
+                            DateField { label: "End date"; enabled: EventData.editable; date <=> EventData.end-date; }
+                            TimeField { label: "End time"; enabled: EventData.editable && !EventData.all-day; text <=> EventData.end-time; }
                         }
                     }
                     Row {
@@ -280,9 +277,9 @@ export component EventEditor inherits AppWindow {
                         Choice {
                             label: "calendar";
                             tip: "Move the event to another calendar, including all occurrences";
-                            enabled: root.editable;
-                            model: root.calendars;
-                            current-index <=> root.calendar;
+                            enabled: EventData.editable;
+                            model: EventData.calendars;
+                            current-index <=> EventData.calendar;
                         }
                     }
                     Row {
@@ -290,9 +287,9 @@ export component EventEditor inherits AppWindow {
                         ZoneField {
                             label: "time zone";
                             tip: "Time zone for this event";
-                            enabled: root.editable && !root.all-day;
-                            zone <=> root.zone;
-                            edited => { root.pattern-changed(); }
+                            enabled: EventData.editable && !EventData.all-day;
+                            zone <=> EventData.zone;
+                            edited => { EventData.pattern-changed(); }
                         }
                     }
                     Row {
@@ -301,84 +298,84 @@ export component EventEditor inherits AppWindow {
                             spacing: 6px;
                             Choice {
                                 label: "repeat";
-                                enabled: root.editable;
+                                enabled: EventData.editable;
                                 model: ["None", "Every Day", "Every Week", "Every Month", "Every Year", "Custom…"];
-                                current-index <=> root.repeat;
-                                selected => { root.repeat-picked(self.current-index); }
+                                current-index <=> EventData.repeat;
+                                selected => { EventData.repeat-picked(self.current-index); }
                             }
-                            if root.repeat == 5: Button {
+                            if EventData.repeat == 5: Button {
                                 text: "Edit…";
-                                enabled: root.editable;
-                                clicked => { root.edit-repeat(); }
+                                enabled: EventData.editable;
+                                clicked => { EventData.edit-repeat(); }
                                 Tooltip { text: @markdown("Edit custom repeat"); }
                             }
                         }
                     }
                 }
-                if root.repeat-note != "": DimNote {
-                    text: root.repeat-note;
+                if EventData.repeat-note != "": DimNote {
+                    text: EventData.repeat-note;
                     font-size: Theme.small;
-                    if root.repeat-note != "Uses the existing series dates.": Tooltip {
+                    if EventData.repeat-note != "Uses the existing series dates.": Tooltip {
                         text: @markdown("Regular dates only. Individual changes and skipped dates appear in the calendar.");
                     }
                 }
-                if !root.invited && !root.show-guests && !root.read-only: HorizontalLayout {
+                if !EventData.invited && !EventData.show-guests && !EventData.read-only: HorizontalLayout {
                     alignment: start;
                     Button {
                         text: "Add Guests";
-                        enabled: root.editable;
-                        clicked => { root.want-guests = true; root.show-guests = true; }
+                        enabled: EventData.editable;
+                        clicked => { root.want-guests = true; EventData.show-guests = true; }
                     }
                 }
-                if root.invited: ReplySection {
-                    reply: root.reply;
-                    comment <=> root.reply-comment;
-                    notify <=> root.reply-notify;
-                    answer(i) => { root.answer(i); }
-                    propose => { root.propose(); }
-                    pass-on => { root.pass-on(); }
+                if EventData.invited: ReplySection {
+                    reply: EventData.reply;
+                    comment <=> EventData.reply-comment;
+                    notify <=> EventData.reply-notify;
+                    answer(i) => { EventData.answer(i); }
+                    propose => { EventData.propose(); }
+                    pass-on => { EventData.pass-on(); }
                 }
-                if !root.invited && root.show-guests: VerticalLayout {
+                if !EventData.invited && EventData.show-guests: VerticalLayout {
                     spacing: 6px;
                     AddressField {
-                        text <=> root.guests;
+                        text <=> EventData.guests;
                         label: "Guests";
                         placeholder: "Add Invitees (addresses, comma separated)";
-                        enabled: root.editable && root.identities.length > 0;
-                        property <int> asked: root.guest-focus;
+                        enabled: EventData.editable && EventData.identities.length > 0;
+                        property <int> asked: EventData.guest-focus;
                         changed asked => { self.grab(); }
                         init => { if (root.want-guests) { root.want-guests = false; self.grab(); } }
                     }
-                    if root.guest-status != "": DimNote { text: root.guest-status; font-size: Theme.small; }
-                    if root.identities.length == 0: Note { text: "Add a sending identity in Settings to invite guests."; }
+                    if EventData.guest-status != "": DimNote { text: EventData.guest-status; font-size: Theme.small; }
+                    if EventData.identities.length == 0: Note { text: "Add a sending identity in Settings to invite guests."; }
                     HorizontalLayout {
                         spacing: 6px;
                         Caption { text: "from"; }
                         Choice {
                             label: "from";
                             tip: "Invitations and updates are sent from this address";
-                            enabled: root.editable && root.identities.length > 0;
-                            model: root.identities;
-                            current-index <=> root.identity;
+                            enabled: EventData.editable && EventData.identities.length > 0;
+                            model: EventData.identities;
+                            current-index <=> EventData.identity;
                         }
                     }
                 }
-                Expander { text: "More Options"; open <=> root.more; }
-                if root.more: VerticalLayout {
+                Expander { text: "More Options"; open <=> EventData.more; }
+                if EventData.more: VerticalLayout {
                     spacing: 8px;
                     GridLayout {
                         spacing-horizontal: 12px;
                         spacing-vertical: 8px;
                         Row {
                             Caption { text: "alert"; }
-                            Choice { label: "alert"; enabled: root.editable; model: root.alerts; current-index <=> root.alert; }
+                            Choice { label: "alert"; enabled: EventData.editable; model: EventData.alerts; current-index <=> EventData.alert; }
                         }
                         Row {
                             Caption { text: "show as"; }
                             HorizontalLayout {
                                 spacing: 10px;
-                                Choice { label: "show as"; enabled: root.editable; model: ["Busy", "Free"]; current-index <=> root.show-as; }
-                                CheckBox { text: "Private"; enabled: root.editable; checked <=> root.private; }
+                                Choice { label: "show as"; enabled: EventData.editable; model: ["Busy", "Free"]; current-index <=> EventData.show-as; }
+                                CheckBox { text: "Private"; enabled: EventData.editable; checked <=> EventData.private; }
                             }
                         }
                         Row {
@@ -387,58 +384,68 @@ export component EventEditor inherits AppWindow {
                                 font-size: Theme.font;
                                 placeholder-text: "Add URL";
                                 accessible-label: "URL";
-                                enabled: root.editable;
-                                text <=> root.url;
+                                enabled: EventData.editable;
+                                text <=> EventData.url;
                                 Tooltip { text: @markdown("Event URL"); }
                             }
                         }
-                        if root.exchange-files == "": Row {
+                        if EventData.exchange-files == "": Row {
                             Caption { text: "files"; }
                             HorizontalLayout {
                                 spacing: 6px;
                                 DimLabel {
-                                    text: root.files;
+                                    text: EventData.files;
                                     horizontal-stretch: 1;
                                     min-width: 40px;
                                     accessible-role: AccessibleRole.text;
-                                    Tooltip { text: @markdown("\{root.files-tip}"); }
+                                    Tooltip { text: @markdown("\{EventData.files-tip}"); }
                                 }
-                                Button { text: "Attach…"; enabled: root.editable; clicked => { root.attach(); } }
-                                ToolButton { icon: Icons.edit-clear; tip: "Remove all attachments"; enabled: root.editable; clicked => { root.clear-files(); } }
+                                Button { text: "Attach…"; enabled: EventData.editable; clicked => { EventData.attach(); } }
+                                ToolButton { icon: Icons.edit-clear; tip: "Remove all attachments"; enabled: EventData.editable; clicked => { EventData.clear-files(); } }
                             }
                         }
-                        if !root.notes-first: Row {
+                        if !EventData.notes-first: Row {
                             TopCaption { text: "notes"; }
-                            NotesEdit { text <=> root.description; read-only: !root.editable; }
+                            NotesEdit { text <=> EventData.description; read-only: !EventData.editable; }
                         }
                     }
-                    if root.can-overwrite: CheckBox {
+                    if EventData.can-overwrite: CheckBox {
                         text: "Overwrite the server version even if it has changed";
-                        enabled: root.editable;
-                        checked <=> root.overwrite;
+                        enabled: EventData.editable;
+                        checked <=> EventData.overwrite;
                     }
                 }
-                if root.notes-first: NotesEdit { text <=> root.description; read-only: !root.editable; }
-                if root.note != "": DimNote { text: root.note; font-size: Theme.small; }
+                if EventData.notes-first: NotesEdit { text <=> EventData.description; read-only: !EventData.editable; }
+                if EventData.note != "": DimNote { text: EventData.note; font-size: Theme.small; }
             }
         }
-        if root.status != "": Note { text: root.status; }
+        if EventData.status != "": Note { text: EventData.status; }
         HorizontalLayout {
             spacing: Theme.gap;
-            if root.can-delete: Button {
-                text: root.invited ? "Remove from Calendar…" : "Delete";
-                enabled: !root.busy;
-                clicked => { root.delete(); }
+            if EventData.can-delete: Button {
+                text: EventData.invited ? "Remove from Calendar…" : "Delete";
+                enabled: !EventData.busy;
+                clicked => { EventData.delete(); }
             }
             Button {
-                text: root.read-only ? "Close" : "Cancel";
-                enabled: !root.busy;
-                clicked => { Frame.close(); }
+                text: EventData.read-only ? "Close" : "Cancel";
+                enabled: !EventData.busy;
+                clicked => { EventData.dismiss(); }
                 Tooltip { text: @markdown("Close without saving (Escape)"); }
             }
             Rectangle { }
-            if !root.read-only: Button { text: root.is-new ? "Add" : "Save"; primary: true; enabled: !root.busy; clicked => { root.save(); } }
+            if !EventData.read-only: Button { text: EventData.is-new ? "Add" : "Save"; primary: true; enabled: !EventData.busy; clicked => { EventData.save(); } }
         }
     }
+}
+
+export component EventEditor inherits AppWindow {
+    title: EventData.is-new ? "New Event" : EventData.summary == "" ? "Event" : EventData.summary;
+    preferred-width: 600px;
+    preferred-height: 660px;
+    min-width: 440px;
+    min-height: 480px;
+    public function focus-title() { panel.focus-title(); }
+    panel := EventPanel { }
     AddressList { }
 }

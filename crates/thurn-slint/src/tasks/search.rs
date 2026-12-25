@@ -2,7 +2,7 @@
 use super::*;
 use thurn_app::tasks::search::term;
 
-const FIELDS: [&str; 8] = ["is", "has", "tag", "list", "project", "priority", "due", "planned"];
+const FIELDS: [&str; 9] = ["is", "has", "tag", "list", "project", "priority", "due", "planned", "person"];
 
 impl TaskWindow {
     pub(super) fn connect_search(self: &Rc<Self>) {

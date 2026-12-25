@@ -14,6 +14,32 @@ pub fn agenda(objects: &[Object], calendars: &[Calendar], cfg: &Config, from: Ca
     })
 }
 
+/// Locate a linked event by identity, even when an exception moved outside
+/// the original week. A missing, ambiguous or cancelled meeting leaves the task alone.
+pub fn linked_start(objects: &[Object], link: &MeetingDeadline, cfg: &Config, c: &Calendar) -> Option<Timestamp> {
+    if c.id != link.calendar || link.uid.is_empty() { return None; }
+    let mut candidates = objects.iter().filter(|o| o.calendar == c.id)
+        .flat_map(|o| o.ical.children_named("VEVENT").map(move |e| (o, e)))
+        .filter(|(_, e)| e.text("UID") == link.uid && match e.get("RECURRENCE-ID") {
+            Some(prop) => when(prop).is_some_and(|v| Some(key(v)) == link.instance),
+            None => link.instance.is_none(),
+        });
+    if let Some((o, e)) = candidates.next() {
+        if candidates.next().is_some() || !attending(cfg, &c.account, e, o.ical.master(Some(&link.uid))) { return None; }
+        let (start, len) = span(e)?;
+        let occ = occurrence(o, e, start, len, Tz::LOCAL, link.instance.is_some())?;
+        return (!link.timed || !occ.all_day).then_some(occ.start.instant);
+    }
+    // A previously moved exception can be restored to the original occurrence.
+    let at = Timestamp::from_second(link.instance?).ok()?;
+    let from = Tz::LOCAL.display(at.checked_sub(48.hours()).ok()?);
+    let to = Tz::LOCAL.display(at.checked_add(48.hours()).ok()?);
+    let mut matches = agenda(objects, std::slice::from_ref(c), cfg, from, to).into_iter()
+        .filter(|o| o.uid == link.uid && o.instance == link.instance && (!link.timed || !o.all_day));
+    let occ = matches.next()?;
+    matches.next().is_none().then_some(occ.start.instant)
+}
+
 fn attending(cfg: &Config, account: &str, event: &Component, master: Option<&Component>) -> bool {
     let status = event.get("STATUS").or_else(|| master?.get("STATUS"));
     if status.is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")) { return false; }

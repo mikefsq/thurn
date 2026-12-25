@@ -11,6 +11,8 @@ use thurn_store::store::Row;
 mod capture;
 mod changes;
 mod controls;
+mod deadline;
+mod meetings;
 mod dragging;
 mod editor;
 #[cfg(test)]
@@ -33,7 +35,11 @@ mod window;
 crate::screen!(crate::ui::tasks => TasksWindow);
 
 #[derive(Default)]
-pub struct State { window: RefCell<Option<Rc<TaskWindow>>> }
+pub struct State {
+    window: RefCell<Option<Rc<TaskWindow>>>,
+    checking: Cell<bool>,
+    check_again: Cell<bool>,
+}
 
 pub struct TaskWindow {
     gui: Weak<Gui>,
@@ -78,7 +84,11 @@ pub struct TaskWindow {
 
 pub fn install(gui: &Rc<Gui>) {
     gui.commands.add("tasks", |g, _| show(g));
-    gui.commands.add("new-task", |g, _| if let Some(w) = host(g, true) { w.capture(false, None, None) });
+    gui.commands.add("new-task", |g, _| capture_inbox(g, None));
+}
+
+pub fn capture_inbox(gui: &Gui, list: Option<cal::TaskListId>) {
+    if let Some(w) = host(gui, true) { w.capture(false, None, Some(capture::Origin::Inbox(list))); }
 }
 
 fn open_window(gui: &Gui) -> Option<Rc<TaskWindow>> { gui.tasks.window.borrow().clone() }
@@ -98,6 +108,8 @@ fn host(gui: &Gui, present: bool) -> Option<Rc<TaskWindow>> {
 pub use capture::from_message;
 
 pub fn synced(gui: &Gui, status: &str) {
+    #[cfg(not(feature = "calendar"))]
+    meetings::check(gui);
     if let Some(w) = open_window(gui) {
         w.window.global::<TaskShell>().set_sync(status.into());
         // calendar_synced calls calendar::reload first, which refreshes tasks
@@ -114,6 +126,9 @@ pub fn icons_changed(gui: &Gui) {
 
 /// Lists, accounts or tasks changed outside this window.
 pub fn refresh(gui: &Gui) {
+    meetings::check(gui);
+    #[cfg(feature = "mail")]
+    crate::mail::reader::tasks_changed(gui);
     if let Some(w) = open_window(gui) { w.refresh(); }
 }
 

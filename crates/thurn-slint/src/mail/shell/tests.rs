@@ -38,7 +38,13 @@ fn both_menu_bars_are_equal() {
     let items = |text: &str| -> Vec<String> {
         text.lines().filter(|l| l.contains("title:") && !l.starts_with("            title:") || l.contains("MenuSeparator") || l.trim().starts_with("for ") || l.trim().starts_with("if "))
             .filter(|l| !l.contains("ToolButton")).map(|l| {
-                let parts: Vec<_> = l.trim().split("; ").filter(|p| !p.starts_with("shortcut:") && !p.starts_with("role:")).collect();
+                // The in-window menus can display a key but only the menu bar can bind it.
+                let mut parts: Vec<_> = l.trim().split("; ").filter(|p| !p.starts_with("role:")).collect();
+                if let Some(key) = parts.get(1).and_then(|p| p.strip_prefix("shortcut: ")) {
+                    let title = format!(r#"{} + Cmd.menu-key(({key}).to-string())"#, parts[0]);
+                    parts.drain(..2);
+                    return format!("{title}; {}", parts.join("; "));
+                }
                 parts.join("; ")
             }).collect()
     };
@@ -102,10 +108,40 @@ fn dividers_move_with_the_keyboard() -> anyhow::Result<()> {
 fn narrow_toolbar_moves_buttons_into_more() -> anyhow::Result<()> {
     let s = Session::new(1)?;
     size(&s, 1440., 900.);
-    assert!(has(&s, "Forward") && !has(&s, "More"));
+    assert!(has(&s, "Forward") && has(&s, "Create Task") && !has(&s, "More"));
     size(&s, 760., 700.);
     s.shot(&s.gui.main_window(), "main-narrow");
     assert!(has(&s, "More") && !has(&s, "Forward"));
+    Ok(())
+}
+
+#[cfg(feature = "tasks")]
+#[test]
+fn toolbar_and_sidebar_capture_the_selected_message() -> anyhow::Result<()> {
+    use crate::ui::tasks::{CaptureWindow, TaskEditor};
+    let s = Session::new(1)?;
+    let w = s.gui.main_window();
+    size(&s, 1300., 820.);
+    let bar = w.global::<Side>();
+    assert!(!bar.get_single_message());
+    let row = s.db.list(&[s.first])?.remove(0);
+    s.wait(|| crate::mail::list::contains(&s.gui, row.id));
+    crate::mail::list::go_to(&s.gui, row.id);
+    s.settle();
+    assert!(bar.get_single_message());
+    for label in ["Create Task", "Create Task from Message…"] {
+        if label != "Create Task" {
+            side(&s, "tasks");
+            s.shot(&w, "selected-mail-tasks");
+        }
+        s.click(&w, label);
+        let q = s.window::<CaptureWindow>();
+        let e = q.global::<TaskEditor>();
+        assert!(e.get_form().mail && e.get_form().inbox);
+        assert_eq!(e.get_title().as_str(), row.subject);
+        e.invoke_cancel();
+        s.settle();
+    }
     Ok(())
 }
 
@@ -323,6 +359,10 @@ fn shortcuts_run_their_commands() -> anyhow::Result<()> {
     let table: &[(&str, &[Key], &str)] = &[
         ("n", &[Control], "compose"), ("r", &[Control], "reply"), ("R", &[Control, Shift], "reply-all"), ("L", &[Control, Shift], "reply-list"),
         ("l", &[Control], "forward"), ("e", &[Control], "edit-new"), ("j", &[Control], "toggle-flag"), ("M", &[Control, Shift], "move"),
+        #[cfg(target_os = "macos")]
+        ("U", &[Control, Shift], "toggle-read"),
+        #[cfg(not(target_os = "macos"))]
+        ("m", &[Control], "toggle-read"),
         ("m", &[Control, Alt], "move-again"), ("u", &[Control], "source"), ("s", &[Control], "save-messages"), ("p", &[Control], "print"),
         ("k", &[Control], "find"), ("F", &[Control, Shift], "find"), ("f", &[Control], "find-message"),
         ("g", &[Control], "find-next"), ("G", &[Control, Shift], "find-prev"), ("[", &[Control], "folder-prev"), ("]", &[Control], "folder-next"),
@@ -330,7 +370,7 @@ fn shortcuts_run_their_commands() -> anyhow::Result<()> {
         (",", &[Control], "settings"), ("o", &[Control], "open-file"), ("w", &[Control], "close-window"), ("q", &[Control], "quit"),
         ("+", &[Control, Shift], "zoom-in"), ("+", &[Control], "zoom-in"), ("=", &[Control], "zoom-in"), ("-", &[Control], "zoom-out"), ("0", &[Control], "zoom-reset"),
         ("i", &[Control], "new-event"), ("d", &[Control], "new-task"), ("B", &[Control, Shift], "address-book"), ("C", &[Control, Shift], "calendar"),
-        ("?", &[Control, Shift], "shortcuts"), ("?", &[Control], "shortcuts"),
+        ("T", &[Control, Shift], "tasks"), ("?", &[Control, Shift], "shortcuts"), ("?", &[Control], "shortcuts"),
         ("n", &[], "go-next-unread"), ("p", &[], "go-prev-unread"), ("f", &[], "go-next"), ("]", &[], "go-next"), ("b", &[], "go-prev"), ("[", &[], "go-prev"),
         ("1", &[], "tag-1"), ("0", &[], "tag-0"),
     ];
@@ -353,13 +393,11 @@ fn shortcuts_run_their_commands() -> anyhow::Result<()> {
         s.key(&w, text.clone(), held);
         if *ran.borrow() != [*name] { wrong.push((text.clone(), *name, ran.borrow().clone())); }
     }
-    if cfg!(target_os = "macos") {
-        // Command+M minimizes, Control+M marks read. macos.m turns other Control keys into Command keys.
-        let seen = ran.clone();
-        g.commands.add("toggle-read", move |_, _| seen.borrow_mut().push("toggle-read".into()));
+    // Slint maps Meta to physical Control on macOS and Super on Linux.
+    for text in ["n", "m", "r", "s"] {
         ran.borrow_mut().clear();
-        s.key(&w, "m", &[Key::Meta]);
-        if *ran.borrow() != ["toggle-read"] { wrong.push(("m".into(), "toggle-read", ran.borrow().clone())); }
+        s.key(&w, text, &[Key::Meta]);
+        assert!(ran.borrow().is_empty(), "unexpected alternate shortcut for {text}");
     }
     assert!(wrong.is_empty(), "{wrong:?}");
     // A text field gets the letters, not the commands.
@@ -390,6 +428,9 @@ fn menu_bar_in_the_window_can_be_hidden() -> anyhow::Result<()> {
     s.settle();
     open_title(&s.gui, 5);
     assert_eq!(opened.get(), (10, 5));
+    s.settle();
+    s.shot(&w, "message-menu-shortcuts");
+    assert!(has(&s, "Reply\u{2063}    ⌘R") && has(&s, "Reply All\u{2063}    ⇧⌘R"));
     w.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: Key::Escape.into() });
     s.settle();
     s.gui.state.borrow_mut().hide_menu_bar = true;

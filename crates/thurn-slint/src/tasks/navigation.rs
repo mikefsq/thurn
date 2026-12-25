@@ -2,7 +2,11 @@
 use super::*;
 use slint::Model as _;
 use std::collections::HashMap;
-use thurn_app::tasks::outline::{Count, Counts};
+use thurn_app::tasks::{organize::Catalogue, outline::{Count, Counts}};
+
+pub(super) const STORAGE: &str = "storage-locations";
+const PROJECTS: &str = "project-shortcuts";
+const TAGS: &str = "tag-shortcuts";
 
 /// What a side bar row does.
 #[derive(Clone, Default)]
@@ -29,7 +33,8 @@ impl Builder<'_> {
         let w = self.w;
         row.text = text.into();
         row.total = count.total as i32;
-        row.late = count.late as i32;
+        // Show a single overdue count alongside the daily plan.
+        if view == "Today" && entry.saved.is_none() { row.late = count.late as i32; }
         row.selected = entry.saved == w.saved_view.get() && w.prefs.borrow().view == view
             || view.strip_prefix("review:").is_some_and(|s| w.reviewing.borrow().as_deref() == Some(s));
         let fixed = view.starts_with("review:") || entry.saved.is_some()
@@ -133,7 +138,12 @@ impl TaskWindow {
         };
         if view == "Review" && !leaving_review { self.set_search(""); }
         if let Some((day, _)) = planner::range(&view) { self.month.set(day.first_of_month()); }
-        self.prefs.borrow_mut().view = view;
+        {
+            let mut p = self.prefs.borrow_mut();
+            if view == "Projects" { p.nav_closed.remove(PROJECTS); }
+            if view == "Tags" { p.nav_closed.remove(TAGS); }
+            p.view = view;
+        }
         if let Some(s) = saved {
             self.set_search(&s.query);
             self.set_sort(s.sort as usize);
@@ -214,12 +224,37 @@ impl TaskWindow {
         let mut b = Builder { w: self, rows: vec![], entries: vec![] };
         let view_icons = [
             icons.get_mail_unread(), icons.get_weather_clear(), icons.get_x_office_calendar(), icons.get_media_playback_start(),
-            icons.get_view_list(), folder.clone(), icons.get_view_refresh(), icons.get_object_select(),
-            icons.get_document_open_recent(), icons.get_starred(), icons.get_bookmark_new(), icons.get_edit_clear(),
+            icons.get_starred(), icons.get_system_users(), icons.get_view_list(), folder.clone(), icons.get_bookmark_new(), icons.get_edit_clear(),
+            icons.get_view_refresh(), icons.get_object_select(), icons.get_document_open_recent(),
         ];
         let view = self.prefs.borrow().view.clone();
+        let project_view = view == "Projects" || view.starts_with("folder:") || view.starts_with("project:");
+        let tag_view = view == "Tags" || view == "Untagged" || view.starts_with("tag:");
+        self.positions.workspace.set(project_view || tag_view);
+        let cat = self.prefs.borrow().organize.clone();
+        let closed = |key: &str| self.prefs.borrow().nav_closed.contains(key);
         for ((name, icon), count) in VIEWS.into_iter().zip(view_icons).zip(views) {
-            b.add(NavRow { icon, ..Default::default() }, name, name, count, Entry::default());
+            match name {
+                "All Tasks" => b.heading(NavRow::default(), "Organize", None),
+                "Completed" => b.heading(NavRow::default(), "History", None),
+                _ => {}
+            }
+            let mut row = NavRow { icon, ..Default::default() };
+            let section = match name {
+                "Projects" if !projects.is_empty() || !cat.folders.is_empty() => Some(PROJECTS),
+                "Tags" if !cat.tags.is_empty() => Some(TAGS),
+                _ => None,
+            };
+            let fold = section.map(|key| {
+                Builder::fold(&mut row, !closed(key));
+                (key.to_owned(), true)
+            });
+            b.add(row, name, name, count, Entry { fold, ..Default::default() });
+            match section {
+                Some(PROJECTS) if !closed(PROJECTS) => self.project_tree(&mut b, &m, &cat, project_view),
+                Some(TAGS) if !closed(TAGS) => self.tag_tree(&mut b, &m, &cat, tag_view),
+                _ => {}
+            }
             if name == "Review" && view == "Review" {
                 for i in self.review_queue(today) {
                     let row = NavRow { icon: folder.clone(), indent: 16, ..Default::default() };
@@ -232,65 +267,29 @@ impl TaskWindow {
         for (i, (name, scope, count)) in saved.into_iter().enumerate() {
             b.add(NavRow { icon: icons.get_system_search(), ..Default::default() }, &name, &scope, count, Entry { saved: Some(i), ..Default::default() });
         }
-        let project_view = view == "Projects" || view.starts_with("folder:") || view.starts_with("project:");
-        let tag_view = view == "Tags" || view == "Untagged" || view.starts_with("tag:");
-        self.positions.workspace.set(project_view || tag_view);
-        let cat = self.prefs.borrow().organize.clone();
-        let closed = |key: &str| self.prefs.borrow().nav_closed.contains(key);
-        let project_count = |i: usize| Count { total: m.context[i].end - i - 1 - m.context[i].completed, late: 0 };
-        if tag_view {
-            self.tag_tree(&mut b, &m, true);
-            if !cat.tags.is_empty() { b.heading(NavRow::default(), "Task lists", None); }
-        }
-        if project_view {
-            if !cat.folders.is_empty() { b.heading(NavRow::default(), "Project folders", None); }
-            for (key, name) in &cat.folders {
-                let target = format!("folder:{key}");
-                let open = !closed(&target);
-                let mut row = NavRow { icon: folder.clone(), ..Default::default() };
-                Builder::fold(&mut row, open);
-                b.add(row, name, &target, Count::default(), Entry { fold: Some((target.clone(), true)), ..Default::default() });
-                if !open { continue; }
-                for (i, r) in m.items.iter().enumerate().filter(|(_, r)| r.workflow.project && cat.filing.get(&r.id()) == Some(key)) {
-                    let mut row = NavRow { icon: folder.clone(), ..Default::default() };
-                    let check = b.check(&mut row, &r.id(), true);
-                    b.add(row, &r.task.summary, &format!("project:{}", r.id()), project_count(i), Entry { check, ..Default::default() });
+        // Storage is independent of project folders and tag groups.
+        if !m.lists.is_empty() {
+            let expanded = self.prefs.borrow().nav_open.contains(STORAGE);
+            let mut heading = NavRow::default();
+            Builder::fold(&mut heading, expanded);
+            b.heading(heading, "Storage Locations", Some((STORAGE.to_owned(), false)));
+            if expanded {
+                let mut seen = HashSet::new();
+                for c in &m.lists {
+                    if !seen.insert(&c.account) { continue; }
+                    let open = !closed(&c.account);
+                    let mut row = NavRow { stripe: rows::color(&cfg.account_color(&c.account)), ..Default::default() };
+                    Builder::fold(&mut row, open);
+                    b.heading(row, if c.is_local() { "On this computer" } else { cfg.account_label(&c.account) }, Some((c.account.clone(), true)));
+                    if !open { continue; }
+                    for list in m.lists.iter().filter(|l| l.account == c.account) {
+                        let key = list.task_list_id().id.to_string();
+                        let row = NavRow { lock: !list.can_create_task(), indent: 26, ..Default::default() };
+                        b.add(row, &list.display_label(), &key, lists.get(&list.id).copied().unwrap_or_default(), Entry::default());
+                    }
                 }
             }
         }
-        let mut seen = HashSet::new();
-        for c in &m.lists {
-            if !seen.insert(&c.account) { continue; }
-            let open = !closed(&c.account);
-            let mut row = NavRow { stripe: rows::color(&cfg.account_color(&c.account)), ..Default::default() };
-            Builder::fold(&mut row, open);
-            b.heading(row, if c.is_local() { "On this computer" } else { cfg.account_label(&c.account) }, Some((c.account.clone(), true)));
-            if !open { continue; }
-            for list in m.lists.iter().filter(|l| l.account == c.account) {
-                let key = list.task_list_id().id.to_string();
-                let open = if project_view { !closed(&key) } else { self.prefs.borrow().nav_open.contains(&key) };
-                let mut row = NavRow { lock: !list.can_create_task(), ..Default::default() };
-                Builder::fold(&mut row, open);
-                if !projects.contains_key(&list.id) { row.fold = 3; }
-                b.add(row, &list.display_label(), &key, lists.get(&list.id).copied().unwrap_or_default(), Entry { fold: Some((key.clone(), project_view)), ..Default::default() });
-                if !open { continue; }
-                for &i in projects.get(&list.id).into_iter().flatten() {
-                    let item = &m.items[i];
-                    let filed = cat.filing.get(&item.id()).and_then(|key| cat.folders.get(key));
-                    if project_view && filed.is_some() { continue; }
-                    let mut row = NavRow {
-                        icon: folder.clone(),
-                        indent: 22 + item.task.depth.min(5) as i32 * 10,
-                        dim: item.workflow.paused || item.finished(),
-                        ..Default::default()
-                    };
-                    let check = if project_view { b.check(&mut row, &item.id(), true) } else { None };
-                    let name = filed.map_or_else(|| item.task.summary.clone(), |f| format!("{f} › {}", item.task.summary));
-                    b.add(row, &name, &format!("project:{}", item.id()), project_count(i), Entry { check, ..Default::default() });
-                }
-            }
-        }
-        if !tag_view { self.tag_tree(&mut b, &m, false); }
         let Builder { rows, entries, .. } = b;
         let ui = self.window.global::<TaskNav>();
         let current = rows.iter().rposition(|r| r.selected);
@@ -305,18 +304,55 @@ impl TaskWindow {
         ui.set_cursor(current.map_or(-1, |n| n as i32));
     }
 
-    /// `active` shows checkboxes and nests names under their parent.
-    fn tag_tree(self: &Rc<Self>, b: &mut Builder<'_>, m: &Model, active: bool) {
+    /// Group by user-defined folder, regardless of which list owns the project.
+    fn project_tree(self: &Rc<Self>, b: &mut Builder<'_>, m: &Model, cat: &Catalogue, active: bool) {
+        let icon = self.window.global::<Icons>().get_folder();
+        let mut groups = HashMap::<Option<&str>, Vec<usize>>::new();
+        for (i, r) in m.items.iter().enumerate() {
+            if !r.workflow.project || r.finished() && !active { continue; }
+            let folder = cat.filing.get(&r.id()).filter(|id| cat.folders.contains_key(*id));
+            groups.entry(folder.map(String::as_str)).or_default().push(i);
+        }
+        let mut folders: Vec<_> = cat.folders.iter().collect();
+        folders.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        for group in folders.into_iter().map(Some).chain([None]) {
+            if let Some((key, name)) = group {
+                let target = format!("folder:{key}");
+                let open = !self.prefs.borrow().nav_closed.contains(&target);
+                let mut row = NavRow { icon: icon.clone(), indent: 20, ..Default::default() };
+                Builder::fold(&mut row, open);
+                b.add(row, name, &target, Count::default(), Entry { fold: Some((target.clone(), true)), ..Default::default() });
+                if !open { continue; }
+            }
+            let Some(items) = groups.get_mut(&group.map(|(id, _)| id.as_str())) else { continue };
+            items.sort_by_cached_key(|&i| m.items[i].task.summary.to_lowercase());
+            let mut names = HashMap::new();
+            for &i in items.iter() { *names.entry(m.items[i].task.summary.to_lowercase()).or_insert(0) += 1; }
+            for &i in items.iter() {
+                let item = &m.items[i];
+                let name = &item.task.summary;
+                let mut row = NavRow {
+                    icon: icon.clone(), indent: if group.is_some() { 40 } else { 20 },
+                    detail: if names[&name.to_lowercase()] > 1 {
+                        m.labels[m.index(item.task.calendar)].as_str().into()
+                    } else { SharedString::new() },
+                    dim: item.workflow.paused || item.finished(), ..Default::default()
+                };
+                let check = if active { b.check(&mut row, &item.id(), true) } else { None };
+                let count = Count { total: m.context[i].end - i - 1 - m.context[i].completed, late: 0 };
+                b.add(row, name, &format!("project:{}", item.id()), count, Entry { check, ..Default::default() });
+            }
+        }
+    }
+
+    fn tag_tree(self: &Rc<Self>, b: &mut Builder<'_>, m: &Model, cat: &Catalogue, active: bool) {
         let today = jiff::Zoned::now().date();
-        let cat = self.prefs.borrow().organize.clone();
-        if cat.tags.is_empty() { return; }
         let mut counts = HashMap::<String, Count>::new();
         for (i, r) in m.items.iter().enumerate().filter(|(_, r)| !r.finished()) {
             for tag in &r.task.categories {
                 counts.entry(tag.to_lowercase()).or_default().add(m.context[i].dates.due().is_some_and(|d| d.date() < today));
             }
         }
-        b.heading(NavRow::default(), "Tags", None);
         let closed = |id: &str| self.prefs.borrow().nav_closed.contains(&format!("tag-group:{id}"));
         let parents: HashSet<_> = cat.tags.values().map(|t| t.parent.as_str()).collect();
         for id in cat.ordered() {
@@ -338,8 +374,8 @@ impl TaskWindow {
                 Builder::fold(&mut row, !closed(&id));
                 fold = Some((format!("tag-group:{id}"), true));
             }
-            if active { row.indent = depth.min(8) as i32 * 10; }
-            let path = if active { tag.name.clone() } else { cat.path(&id) };
+            row.indent = 20 + depth.min(8) as i32 * 10;
+            let path = tag.name.clone();
             let title = if tag.dropped { format!("{path} · dropped") } else { path };
             let count = counts.get(&tag.name.to_lowercase()).copied().unwrap_or_default();
             b.add(row, &title, &format!("tag:{}", tag.name), count, Entry { fold, check, ..Default::default() });

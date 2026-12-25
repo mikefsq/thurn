@@ -1,10 +1,11 @@
 import { ListView, CheckBox } from "std-widgets.slint";
-import { Theme, Label } from "../common/widgets.slint";
+import { Theme, Label, Title, DimLabel, ToolButton } from "../common/widgets.slint";
 import { Outline, OutlineRow, RowKind } from "rows.slint";
 import { TaskDrag, AutoScroll } from "outline-drag.slint";
 
 export component OutlineList inherits Rectangle {
     forward-focus: scope;
+    callback new-task(project: bool);
     out property <bool> has-focus: scope.has-focus;
     public function grab() { scope.focus(); }
     public function show-row(row: int) { list.ensure-row-visible(row, ScrollBehavior.instant); }
@@ -19,11 +20,12 @@ export component OutlineList inherits Rectangle {
     menu := ContextMenuArea {
         enabled: false;
         Menu {
-            for title[i] in Outline.menu: MenuItem { title: title; activated => { Outline.menu-run(i); } }
+            for title[i] in Outline.menu: MenuItem { title: Outline.menu-title(title); activated => { Outline.menu-run(i); } }
         }
     }
     scope := FocusScope {
         key-pressed(event) => {
+            if (event.modifiers.meta) { return reject; }
             Outline.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) ? accept : reject
         }
         probe := TouchArea {
@@ -55,7 +57,34 @@ export component OutlineList inherits Rectangle {
     AutoScroll {
         scroll(by) => { list.content-y = clamp(list.content-y - by, min(0px, list.visible-height - list.content-height), 0px); }
     }
-    if Outline.rows.length == 0 && Outline.empty != "": Label {
+    property <bool> offer-capture: Outline.inbox-clear || Outline.waiting-clear || Outline.projects-clear;
+    if offer-capture && Outline.rows.length == 0: VerticalLayout {
+        width: max(0px, min(parent.width - 24px, 340px));
+        height: parent.height;
+        x: (parent.width - self.width) / 2;
+        spacing: 10px;
+        alignment: center;
+        Title { text: Outline.empty; horizontal-alignment: center; accessible-role: text; }
+        DimLabel {
+            text: Outline.projects-clear
+                ? "Group related tasks in a project to see what’s next, how much is left and which deadlines are coming up."
+                : Outline.waiting-clear
+                ? "Track a new follow-up here, or change Owner in task details to delegate an existing task."
+                : "Capture a new task here, or select an email in Mail and choose Create Task.";
+            wrap: word-wrap;
+            overflow: clip;
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            alignment: center;
+            ToolButton {
+                text: Outline.projects-clear ? "New Project…" : Outline.waiting-clear ? "New Follow-Up…" : "Add to Inbox";
+                primary: true;
+                clicked => { root.new-task(Outline.projects-clear); }
+            }
+        }
+    }
+    if !offer-capture && Outline.rows.length == 0 && Outline.empty != "": Label {
         x: 12px;
         y: 12px;
         width: parent.width - 24px;

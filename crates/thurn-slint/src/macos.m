@@ -1,4 +1,3 @@
-#import <Carbon/Carbon.h>
 #import <AppKit/AppKit.h>
 #import <Network/Network.h>
 #import <PDFKit/PDFKit.h>
@@ -34,6 +33,43 @@ static NSMenu *applicationDockMenu(id self, SEL _cmd, NSApplication *app) {
     return dockMenu;
 }
 
+// Cmd.menu-key marks Slint popup shortcuts. Let AppKit lay out the key column
+// before it measures the menu. Leave ordinary titles and existing shortcuts alone.
+static void menuKey(NSMenuItem *item) {
+    if (item.keyEquivalent.length) return;
+    NSString *title = item.title;
+    NSRange split = [title rangeOfString:@"\u2063    " options:NSLiteralSearch];
+    if (split.location == NSNotFound) return;
+    NSString *hint = [title substringFromIndex:NSMaxRange(split)];
+    NSEventModifierFlags flags = 0;
+    NSUInteger i = 0;
+    for (; i < hint.length; i++) {
+        unichar c = [hint characterAtIndex:i];
+        if (c == u'⌘') flags |= NSEventModifierFlagCommand;
+        else if (c == u'⇧') flags |= NSEventModifierFlagShift;
+        else if (c == u'⌥') flags |= NSEventModifierFlagOption;
+        else break;
+    }
+    NSString *key = [hint substringFromIndex:i];
+    if (key.length == 1) key = key.lowercaseString;
+    else if ([key isEqual:@"Return"]) key = @"\r";
+    else {
+        unichar code;
+        if ([key isEqual:@"LeftArrow"]) code = NSLeftArrowFunctionKey;
+        else if ([key isEqual:@"RightArrow"]) code = NSRightArrowFunctionKey;
+        else if ([key isEqual:@"UpArrow"]) code = NSUpArrowFunctionKey;
+        else if ([key isEqual:@"DownArrow"]) code = NSDownArrowFunctionKey;
+        else if ([key isEqual:@"Delete"]) code = NSDeleteFunctionKey;
+        else if ([key isEqual:@"F2"]) code = NSF2FunctionKey;
+        else if ([key isEqual:@"F5"]) code = NSF5FunctionKey;
+        else return;
+        key = [NSString stringWithCharacters:&code length:1];
+    }
+    item.title = [title substringToIndex:split.location];
+    item.keyEquivalent = key;
+    item.keyEquivalentModifierMask = flags;
+}
+
 // Call after winit set its delegate and before the event loop runs.
 void thurn_app_init(void (*open)(const char *), void (*activate)(void), void (*quit)(void)) {
     id<NSApplicationDelegate> delegate = NSApp.delegate;
@@ -48,6 +84,10 @@ void thurn_app_init(void (*open)(const char *), void (*activate)(void), void (*q
     class_addMethod(class, @selector(applicationDockMenu:), (IMP)applicationDockMenu, "@@:@");
     Method show = class_getInstanceMethod([NSApp class], @selector(setMainMenu:));
     showMenu = (void (*)(NSApplication *, SEL, NSMenu *))method_setImplementation(show, (IMP)setMainMenu);
+    [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidAddItemNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        NSMenu *menu = note.object;
+        menuKey([menu itemAtIndex:[note.userInfo[@"NSMenuItemIndex"] integerValue]]);
+    }];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *event) { return routeKey(event); }];
     // AppKit asks a delegate for its methods only when it is set.
     NSApp.delegate = nil;
@@ -341,36 +381,13 @@ static void setMainMenu(NSApplication *app, SEL command, NSMenu *menu) {
     showMenu(app, command, menu);
 }
 
-static NSEvent *keyEvent(NSEventType type, NSUInteger flags, unsigned short code, NSString *text, NSEvent *from) {
-    return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags timestamp:from.timestamp
-        windowNumber:from.windowNumber context:nil characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
-}
-
-// The Control key works like Command. Slint counts modifier keys, so they must change too.
-static void sendAsCommand(NSEvent *event) {
-    NSUInteger control = event.modifierFlags, none = control & ~NSEventModifierFlagControl, command = none | NSEventModifierFlagCommand;
-    [NSApp sendEvent:keyEvent(NSEventTypeFlagsChanged, none, kVK_Control, @"", event)];
-    [NSApp sendEvent:keyEvent(NSEventTypeFlagsChanged, command, kVK_Command, @"", event)];
-    NSString *text = event.charactersIgnoringModifiers;
-    [NSApp sendEvent:keyEvent(NSEventTypeKeyDown, command, event.keyCode, text, event)];
-    [NSApp sendEvent:keyEvent(NSEventTypeKeyUp, command, event.keyCode, text, event)];
-    [NSApp sendEvent:keyEvent(NSEventTypeFlagsChanged, none, kVK_Command, @"", event)];
-    [NSApp sendEvent:keyEvent(NSEventTypeFlagsChanged, control, kVK_Control, @"", event)];
-}
-
 // Command keys belong to the front window. The menu bar would take them first.
 static NSEvent *routeKey(NSEvent *event) {
+    if (!(event.modifierFlags & NSEventModifierFlagCommand)) return event;
     NSWindow *window = NSApp.keyWindow;
     if (!window) return event;
     NSString *key = event.charactersIgnoringModifiers.lowercaseString;
     BOOL ours = [window.contentView isKindOfClass:NSClassFromString(@"WinitView")];
-    if (!(event.modifierFlags & NSEventModifierFlagCommand)) {
-        // Control+M marks read. Hide and next window belong to Command alone.
-        if (!ours || !(event.modifierFlags & NSEventModifierFlagControl) || key.length != 1
-            || [key characterAtIndex:0] <= ' ' || [key characterAtIndex:0] > '~' || [@"mh`" containsString:key]) return event;
-        sendAsCommand(event);
-        return nil;
-    }
     if (!ours) {
         // Text fields of system dialogs. The Edit menu acts on the main window.
         BOOL shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;

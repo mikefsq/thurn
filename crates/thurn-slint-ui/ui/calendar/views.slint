@@ -2,6 +2,9 @@ import { Theme, Label } from "../common/widgets.slint";
 
 export enum View { day, week, month, year }
 
+/// Visible event rectangle in calendar content coordinates.
+export struct EventBounds { x: length, y: length, width: length, height: length }
+
 /// One event as a line of text, in a month cell or the all-day row. `id` is its place in Rust's list.
 export struct Chip {
     id: int, title: string, time: string, tip: string, colour: color,
@@ -15,7 +18,7 @@ export struct DayInfo { label: string, today: bool, weekend: bool, other: bool, 
 export struct Timed {
     id: int, day: int, start: int, end: int, lane: int, lanes: int,
     title: string, time: string, place: string, tip: string, colour: color,
-    can-move: bool, can-add: bool,
+    can-move: bool, can-add: bool, conflict: bool,
 }
 
 /// Where a drag would put an event. `id` is -1 for a new one.
@@ -48,6 +51,8 @@ export global Cal {
     /// Scroll position of the hours grid. Outlives the view.
     in-out property <length> scroll;
 
+    in property <int> editing: -1;
+    in-out property <EventBounds> anchor;
     callback open(id: int);
     callback copy(id: int);
     callback duplicate(id: int);
@@ -67,15 +72,30 @@ export global Cal {
     pure callback takes(data: data-transfer, day: int) -> bool;
     callback dropped(data: data-transfer, day: int);
     callback clock();
+    in-out property <EventBounds> grid;
+    callback plan(id: string, day: int, minute: int, commit: bool);
 }
 
 /// Right-click menu of an event.
 export component EventArea inherits Rectangle {
     in property <int> event;
+    in property <length> clip-top: 0px;
+    in property <length> clip-bottom: self.absolute-position.y + self.height;
+    out property <bool> editing: event == Cal.editing;
+    property <length> top: max(clip-top, self.absolute-position.y);
+    property <EventBounds> anchor: editing ? {
+        x: self.absolute-position.x, y: top, width: self.width,
+        height: min(clip-bottom, self.absolute-position.y + self.height) - top,
+    } : { x: 0px, y: 0px, width: 0px, height: 0px };
+    function follow() {
+        if (editing) { Cal.anchor = anchor; }
+    }
+    init => { follow(); }
+    changed anchor => { follow(); }
     in property <bool> can-add;
     ContextMenuArea {
         Menu {
-            MenuItem { title: "Copy"; activated => { Cal.copy(root.event); } }
+            if root.event >= 0: MenuItem { title: "Copy"; activated => { Cal.copy(root.event); } }
             if root.can-add: MenuItem { title: "Duplicate"; activated => { Cal.duplicate(root.event); } }
             MenuItem { title: "Open…"; activated => { Cal.open(root.event); } }
         }
@@ -112,9 +132,9 @@ export component ChipView inherits EventArea {
     horizontal-stretch: 1;
     min-width: 0px;
     border-radius: 3px;
-    border-width: keys.has-focus ? 1px : 0px;
-    border-color: Theme.accent;
-    background: touch.has-hover ? Theme.hover : chip.all-day ? Theme.ink.with-alpha(0.08) : transparent;
+    border-width: self.editing || keys.has-focus ? 1px : 0px;
+    border-color: self.editing ? chip.colour : Theme.accent;
+    background: self.editing ? chip.colour.with-alpha(0.25) : touch.has-hover ? Theme.hover : chip.all-day ? Theme.ink.with-alpha(0.08) : transparent;
     accessible-role: button;
     accessible-label: chip.title;
     accessible-description: chip.tip;

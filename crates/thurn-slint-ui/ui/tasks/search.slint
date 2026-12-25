@@ -18,13 +18,13 @@ export global TaskSearch {
 component FilterPanel inherits VerticalBox {
     callback done();
     property <[string]> presets: field.current-index == 0
-        ? ["open", "done", "cancelled", "available", "first", "blocked", "overdue", "flagged", "project", "paused"]
+        ? ["open", "done", "cancelled", "available", "first", "blocked", "overdue", "flagged", "project", "paused", "delegated", "waiting"]
         : field.current-index == 1 ? ["mail", "notes", "tag"]
         : field.current-index == 5 ? ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"] : [];
     Title { text: "Narrow this view"; }
     field := ComboBox {
         accessible-label: "Filter by";
-        model: ["Status", "Has", "Tag", "List or account", "Project", "Priority", "Deadline", "Planned"];
+        model: ["Status", "Has", "Tag", "List or account", "Project", "Priority", "Deadline", "Planned", "Person"];
         selected => { value.text = ""; preset.current-index = 0; }
     }
     // Hidden controls keep their place in the tree, so `Add filter` can reach both.
@@ -39,7 +39,7 @@ component FilterPanel inherits VerticalBox {
         height: self.visible ? max(self.min-height, self.preferred-height) : 0px;
         accessible-label: "Filter text";
         placeholder-text: field.current-index == 2 ? "Tag name" : field.current-index == 3 ? "List or account name"
-            : field.current-index == 4 ? "Project name" : "today, week, YYYY-MM-DD…";
+            : field.current-index == 4 ? "Project name" : field.current-index == 8 ? "Name or email" : "today, week, YYYY-MM-DD…";
         accepted => { root.add(); }
     }
     HorizontalLayout {

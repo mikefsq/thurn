@@ -9,7 +9,7 @@ use thurn_pim::{calendar::Object, graph_calendar::{self, EventAttachment}};
 use thurn_store::attachments::save_only;
 
 /// Imported duplicates of a Microsoft 365 meeting, listed in the editor.
-pub fn copies(g: &Gui, w: &ui::EventEditor, native: &Object) -> Vec<(Object, String, bool)> {
+pub fn copies(g: &Gui, w: &ui::EventData<'_>, native: &Object) -> Vec<(Object, String, bool)> {
     let Some(calendar) = feed::calendar(g, native.calendar).filter(graph_calendar::is_graph) else { return vec![] };
     let found = match graph_calendar::imported_copies(&g.store, native) {
         Ok(found) => found,
@@ -46,7 +46,7 @@ pub fn remove_copy(form: &Rc<Form>, i: usize) {
 /// Names of the server's files. Their IDs may need a request first.
 pub fn fill(g: &Gui, form: &Form) {
     let Some((_, o)) = &form.existing else { return };
-    let w = &form.window;
+    let w = form.data();
     w.set_exchange_files((&o.exchange_files).into());
     w.set_has_outlook(o.outlook_url.starts_with("https://"));
     if o.exchange_event_id.is_empty() || !feed::calendar(g, o.calendar).is_some_and(|c| graph_calendar::is_graph(&c)) { return; }
@@ -57,7 +57,7 @@ pub fn fill(g: &Gui, form: &Form) {
 }
 
 fn show(form: &Form, files: Vec<EventAttachment>) {
-    form.window.set_exchange_rows(ModelRc::new(VecModel::from_iter(files.iter().map(|f| {
+    form.data().set_exchange_rows(ModelRc::new(VecModel::from_iter(files.iter().map(|f| {
         let name = f.filename();
         ui::EventFile {
             save_only: save_only(&name, f.content_type.as_deref().unwrap_or("")),
@@ -68,7 +68,7 @@ fn show(form: &Form, files: Vec<EventAttachment>) {
         }
     }))));
     form.exchange.replace(files);
-    form.window.set_exchange_loaded(true);
+    form.data().set_exchange_loaded(true);
 }
 
 /// Calendar account and event ID.
@@ -81,14 +81,14 @@ pub fn load(form: &Rc<Form>) {
     let Some(g) = form.gui() else { return };
     let Some((account, event)) = source(&g, form) else { return };
     let (cfg, paths, form) = (g.cfg(), g.paths.clone(), Rc::downgrade(form));
-    if let Some(form) = form.upgrade() { form.window.set_exchange_loading(true); }
+    if let Some(form) = form.upgrade() { form.data().set_exchange_loading(true); }
     runtime::spawn(async move {
         let result = jobs::work("attachments", move || {
             let account = cfg.pim_account(&account)?;
             block_on(graph_calendar::event_attachments(&account, &paths, &event))
         }).await;
-        let Some(form) = form.upgrade() else { return };
-        form.window.set_exchange_loading(false);
+        let Some(form) = form.upgrade().filter(|form| form.is_open()) else { return };
+        form.data().set_exchange_loading(false);
         match result {
             Ok(Ok(files)) => show(&form, files),
             Ok(Err(e)) => form.say(&format!("Loading attachments: {e:#}")),
@@ -102,25 +102,25 @@ pub fn access(form: &Rc<Form>, i: usize, save: bool) {
     let (Some(file), Some((account, event))) = (form.exchange.borrow().get(i).cloned(), source(&g, form)) else { return };
     let form = form.clone();
     let busy = move |form: &Form, on| {
-        let rows = form.window.get_exchange_rows();
+        let rows = form.data().get_exchange_rows();
         if let Some(mut row) = rows.row_data(i) { row.busy = on; rows.set_row_data(i, row); }
     };
     busy(&form, true);
     runtime::spawn(async move {
         fetch(&g, &form, account, event, file, save).await;
-        busy(&form, false);
+        if form.is_open() { busy(&form, false); }
     });
 }
 
 /// True while the user may still answer here. The editor or the calendar can close at any time.
 fn parent(g: &Gui, form: &Form) -> Option<Rc<Frame>> {
-    if form.frame.is_open() { Some(form.frame.clone()) } else { g.calendar.frame.borrow().clone() }
+    if form.is_open() { Some(form.frame.clone()) } else { g.calendar.frame.borrow().clone() }
 }
 
 async fn fetch(g: &Rc<Gui>, form: &Form, account: String, event: String, file: EventAttachment, save: bool) {
     let name = file.filename();
     let say = |text: &str, error: bool| {
-        if form.frame.is_open() { form.say(text); }
+        if form.is_open() { form.say(text); }
         else if parent(g, form).is_some() { window::status(g, text); }
         else { g.set_status(text, error); }
     };

@@ -51,12 +51,13 @@ impl TaskWindow {
                 if w.ready() { w.complete(&[i], done, false) } else { w.repaint_row(row as usize) }
             }
         });
+        with!(on_project_action, |w, row, deadline| w.project_action(row as usize, deadline));
         with!(on_toggle_children, |w, row| w.toggle_children(row as usize));
         with!(on_tag, |w, _row, tag| if w.ready() { w.set_search(&thurn_app::tasks::search::term("tag", &tag)) });
         with!(on_mail, |w, row| if let Some(link) = w.task_at(row as usize).and_then(|i| w.model().items[i].workflow.source.clone()) {
             w.open_source(&link)
         });
-        with!(on_date, |w, row, planned, x, y| if let Some(i) = w.task_at(row as usize) && w.ready() {
+        with!(on_date, |w, row, planned, x, y| if let Some(i) = w.task_at(row as usize) {
             w.date_popup(vec![i], Point::new(x, y), planned)
         });
         with!(on_flag, |w, row| if let Some(i) = w.task_at(row as usize) && w.ready() { w.toggle_flag(i) });
@@ -77,6 +78,26 @@ impl TaskWindow {
     /// A refused checkbox click falls back to the model.
     fn repaint_row(&self, row: usize) {
         if let Some(data) = self.rows.row_data(row) { self.rows.set_row_data(row, data); }
+    }
+
+    /// Follow the visible order, skipping ancestor rows and search misses.
+    pub(super) fn inbox_rows(&self) -> Vec<usize> {
+        if self.window.global::<Outline>().get_inbox_count() == 0 { return vec![]; }
+        self.shown.borrow().iter().enumerate().filter_map(|(n, row)| {
+            matches!(row, Some(planner::Row::Task(_, true))).then_some(n)
+        }).collect()
+    }
+
+    pub(super) fn browse_inbox(self: &Rc<Self>, step: i32) {
+        if !self.ready() { return; }
+        let rows = self.inbox_rows();
+        let current = self.positions.selected.borrow().first().copied()
+            .and_then(|row| rows.iter().position(|&n| n == row));
+        let Some(index) = current.unwrap_or_default().checked_add_signed(step as isize) else { return };
+        let Some(&row) = rows.get(index) else { return };
+        self.select_row(row);
+        self.show_details();
+        if !self.narrow.get() { self.focus_selection(); }
     }
 
     fn click_row(self: &Rc<Self>, row: usize, control: bool, shift: bool) {
@@ -161,13 +182,56 @@ impl TaskWindow {
             "f" => self.toggle_flags(),
             "p" | "t" => self.quick_pick(text == "p"),
             _ if enter && !ctrl => self.add_row(shift, None),
-            _ => {
-                let ids = self.selected();
-                let m = self.model();
-                self.complete_by_key(&ids, ids.iter().any(|&j| !m.items[j].finished()));
-            }
+            _ => self.complete_by_key(),
         }
         true
+    }
+
+    fn project_action(self: &Rc<Self>, row: usize, deadline: bool) {
+        if !self.ready() { return; }
+        let Some(i) = self.task_at(row) else { return };
+        let m = self.model();
+        let ctx = &m.context[i];
+        if !m.items[i].workflow.project { return; }
+        if let Some(target) = if deadline { ctx.next_due } else { ctx.next_action } {
+            // Reveal only the branch leading to the task, preserving the current workspace.
+            let mut p = self.prefs.borrow_mut();
+            let mut parent = m.context[target].parent;
+            while let Some(j) = parent {
+                p.collapsed.remove(&m.items[j].id());
+                if j == i { break; }
+                parent = m.context[j].parent;
+            }
+            drop(p);
+            self.reveal(&m.items[target].id());
+        } else if !deadline && ctx.end == i + 1 && self.select_rows([row]) {
+            self.add_row(true, None);
+        }
+    }
+
+    pub(super) fn fold_projects(self: &Rc<Self>, collapse: bool) {
+        if !self.ready() { return; }
+        let m = self.model();
+        let mut p = self.prefs.borrow_mut();
+        let mut branch = 0..0;
+        for i in self.visible.borrow().iter().flatten().copied() {
+            if !m.items[i].workflow.project || m.context[i].end == i + 1 { continue; }
+            if branch.contains(&i) { continue; }
+            branch = i..m.context[i].end;
+            let id = m.items[i].id();
+            if collapse { p.collapsed.insert(id); } else { p.collapsed.remove(&id); }
+        }
+        let selected: Vec<_> = self.selected().into_iter().map(|i| {
+            let mut target = i;
+            let mut parent = m.context[i].parent;
+            while let Some(j) = parent {
+                if p.collapsed.contains(&m.items[j].id()) { target = j; }
+                parent = m.context[j].parent;
+            }
+            m.items[target].id()
+        }).collect();
+        drop(p);
+        self.redraw(&selected);
     }
 
     fn toggle_children(self: &Rc<Self>, row: usize) {
@@ -232,8 +296,7 @@ impl TaskWindow {
                     add("Add Subtask".into(), Rc::new(|w| w.add_row(true, None)));
                 }
             }
-            if ids.iter().all(|&j| !m.items[j].task.cancelled) {
-                let done = ids.iter().any(|&j| !m.items[j].finished());
+            if ids.iter().all(|&j| !m.items[j].task.cancelled) && let Some(done) = Self::completion_target(&m, &ids) {
                 add(if done { "Complete" } else { "Reopen" }.into(), Rc::new(move |w| w.complete(&w.selected(), done, false)));
             }
             let flagged = ids.iter().all(|&j| m.items[j].workflow.flagged);
@@ -329,19 +392,22 @@ impl TaskWindow {
         let Some(i) = m.items.iter().position(|r| r.id() == id) else {
             return self.say("Task unavailable. Check list visibility and refresh.");
         };
-        self.saved_view.set(None);
-        {
-            let mut p = self.prefs.borrow_mut();
-            p.view = m.items[i].task.binding.list.id.to_string();
-            let mut parent = m.context[i].parent;
-            while let Some(j) = parent {
-                p.collapsed.remove(&m.items[j].id());
-                parent = m.context[j].parent;
-            }
+        // Keep the current view if the task is visible. A filtered or collapsed
+        // task opens in its workspace, without making storage the default view.
+        self.redraw(&[id.to_owned()]);
+        if !self.selected_ids().iter().any(|key| key == id) {
+            let item = &m.items[i];
+            let view = if item.workflow.inbox && !item.finished() {
+                "Inbox".to_owned()
+            } else if let Some(p) = m.project_of(i) {
+                format!("project:{}", m.items[p].id())
+            } else if self.prefs.borrow().includes("All Tasks", item) {
+                "All Tasks".to_owned()
+            } else {
+                item.task.binding.list.id.to_string()
+            };
+            self.jump(view, id);
         }
-        self.set_search("");
-        self.navigation();
-        self.redraw(&[id.to_string()]);
         self.focus_selection();
         self.show_details();
     }
@@ -455,6 +521,12 @@ impl TaskWindow {
                 ""
             };
             format!("{} · {count}{suffix}", v.name)
+        } else if query.is_empty() && (view == "Projects" || view.starts_with("folder:")) {
+            // Count projects in scope even when a collapsed parent hides a subproject.
+            let prefs = self.prefs.borrow();
+            let matches = scope(&m, &view, &prefs, day, "");
+            let projects = m.items.iter().enumerate().filter(|(i, r)| r.workflow.project && matches(*i)).count();
+            format!("{name}   ·   {projects}")
         } else if review && let Some(i) = project {
             format!("Review · {}", m.items[i].task.summary)
         } else {
@@ -483,6 +555,12 @@ impl TaskWindow {
             shown.into_iter().map(|(i, hit)| planner::Row::Task(i, hit)).collect()
         };
         if saved.is_none() { self.organization_bar(&view); }
+        ui.set_inbox_count(if view == "Inbox" && saved.is_none() { count as i32 } else { 0 });
+        let clear = shown.is_empty() && saved.is_none() && query.is_empty() && !m.lists.is_empty();
+        ui.set_inbox_clear(clear && view == "Inbox");
+        ui.set_waiting_clear(clear && view == "Waiting For");
+        ui.set_projects_clear(clear && view == "Projects" && self.prefs.borrow().organize.projects.is_empty()
+            && m.lists.iter().any(|list| list.can_create_task()));
         ui.set_empty(if !shown.is_empty() {
             "".into()
         } else if let Some(tag) = view.strip_prefix("tag:").filter(|_| query.is_empty()) {
@@ -494,7 +572,25 @@ impl TaskWindow {
         } else if m.lists.is_empty() {
             "No task lists. Open Manage Lists to create or enable one.".into()
         } else {
-            "No matching tasks".to_owned()
+            if saved.is_some() || !text.trim().is_empty() {
+                "No matching tasks. Try a different search or filter."
+            } else {
+                match view.as_str() {
+                    "Inbox" => "Inbox clear",
+                    "Today" => "Nothing planned or due today.",
+                    "Upcoming" => "Nothing coming up. Set a planned date or deadline on a task to see it here.",
+                    "Tags" if !self.prefs.borrow().organize.selected.is_empty() => "No tasks match these tags. Choose All Tags to clear the selection.",
+                    "Tags" => "No tagged tasks. Select a task in All Tasks and press T to assign tags.",
+                    "Untagged" => "All open tasks have tags.",
+                    "Completed" => "Tasks you finish will appear here.",
+                    "Projects" if ui.get_projects_clear() => "No projects yet",
+                    "Projects" if self.prefs.borrow().organize.projects.is_empty() => "No projects. Choose a writable list to create one.",
+                    "Projects" => "No matching projects. Choose All Projects to clear your selection.",
+                    "Waiting For" => "No pending follow-ups",
+                    "Flagged" => "Flag a task to keep it here for quick access.",
+                    _ => "No tasks to show."
+                }
+            }.to_owned()
         }.into());
         let mut group = String::new();
         let mut places = vec![];
@@ -541,6 +637,12 @@ impl TaskWindow {
                 ..Default::default()
             },
         }).collect();
+        if saved.is_none() && (view == "Projects" || view.starts_with("folder:")) {
+            let mut projects = rows.iter().filter(|r| r.project && r.children && r.can_collapse).peekable();
+            let planner = self.window.global::<TaskPlanner>();
+            planner.set_can_fold_projects(projects.peek().is_some());
+            planner.set_projects_expanded(projects.any(|r| !r.collapsed));
+        }
         ui.set_compact(layout.compact);
         self.visible.replace(shown.iter().map(|r| match r { planner::Row::Task(i, _) => Some(*i), _ => None }).collect());
         self.shown.replace(shown.into_iter().map(Some).collect());

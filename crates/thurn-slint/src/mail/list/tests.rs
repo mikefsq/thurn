@@ -396,7 +396,7 @@ fn context_menu_follows_the_row() -> anyhow::Result<()> {
     assert_eq!((menu().read.as_str(), menu().unread.as_str(), menu().vip.as_str()), ("", "Mark Unread", "Add Sender to VIP"));
     assert!(menu().known);
     assert!(menu().scan == area::ScanMenu::None);
-    assert!(menu().tags.row_data(0).unwrap().ends_with("   (1)"));
+    assert_eq!(menu().tags.row_data(0).unwrap().as_str(), g.cfg().tags()[0].name);
     s.key(&w, Key::Escape, &[]);
     super::commands::select_all(g);
     assert!(open(0));

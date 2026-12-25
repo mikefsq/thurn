@@ -1,4 +1,4 @@
-import { Theme, DimLabel, Line } from "../common/widgets.slint";
+import { Theme, DimLabel, Line, Label, Icons, ToolButton } from "../common/widgets.slint";
 import { Button, ScrollView } from "std-widgets.slint";
 import { Reader } from "reader/state.slint";
 import { Header, Banners, InviteBar, RelatedList } from "reader/header.slint";
@@ -38,6 +38,28 @@ export component ReaderPane inherits Rectangle {
         rows := VerticalLayout {
             Header { standalone: root.standalone; wide: root.width >= Theme.font * 50; vertical-stretch: 0; }
             Banners { vertical-stretch: 0; }
+            for task in Reader.tasks: Rectangle {
+                background: (task.reply ? Theme.warning : Theme.accent).with-alpha(0.08);
+                vertical-stretch: 0;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Label { text: task.status; color: task.reply ? Theme.warning : Theme.dim; font-size: Theme.small; min-width: 0px; accessible-role: text; }
+                        Label { text: task.title; font-weight: 600; min-width: 0px; accessible-role: text; }
+                    }
+                    ToolButton {
+                        icon: Icons.checkbox-checked;
+                        text: task.reply ? "Review Task" : "Open Task";
+                        tip: task.title;
+                        tint: Theme.accent;
+                        clicked => { Reader.open-task(task.id); }
+                    }
+                }
+            }
             if Reader.invited: InviteBar { }
             if Reader.related-open && Reader.related-count > 1: RelatedList { }
             Tools { vertical-stretch: 0; }

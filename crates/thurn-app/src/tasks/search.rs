@@ -67,6 +67,7 @@ pub fn matches(m: &Model, i: usize, words: &[String], today: Date) -> bool {
         let word = if exclude { &word[1..] } else { word };
         let found = match word.split_once(':') {
             Some(("tag", v)) => t.categories.iter().any(|s| s.to_lowercase() == v),
+            Some(("person", v)) => r.workflow.assignment.person().is_some_and(|p| p.to_lowercase().contains(v)),
             Some(("list", v)) => list().contains(v),
             Some(("project", v)) => {
                 let mut root = Some(i);
@@ -89,6 +90,8 @@ pub fn matches(m: &Model, i: usize, words: &[String], today: Date) -> bool {
                 r.workflow.repeat_days > 0 || t.repeat_rule.is_some() || !t.exceptions.is_empty()
             }
             Some(("is", "flagged")) => m.context[i].flag_from.is_some(),
+            Some(("is", "delegated")) => matches!(r.workflow.assignment, cal::Assignment::Delegated(_)),
+            Some(("is", "waiting")) => matches!(r.workflow.assignment, cal::Assignment::Waiting(_)),
             Some(("is", "available")) => m.context[i].available,
             Some(("is", "first")) => m.context[i].first_available,
             Some(("is", "blocked")) => !r.finished() && m.context[i].blocker.is_some(),
@@ -99,7 +102,8 @@ pub fn matches(m: &Model, i: usize, words: &[String], today: Date) -> bool {
             Some(("is", "cancelled")) => t.cancelled,
             _ => hay
                 .get_or_init(|| {
-                    format!("{} {} {} {}", t.summary, t.description, t.categories.join(" "), list()).to_lowercase()
+                    let person = r.workflow.assignment.person().unwrap_or_default();
+                    format!("{} {} {} {} {person}", t.summary, t.description, t.categories.join(" "), list()).to_lowercase()
                 })
                 .contains(word),
         };

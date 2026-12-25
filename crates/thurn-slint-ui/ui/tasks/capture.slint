@@ -9,7 +9,7 @@ export component CaptureWindow inherits AppWindow {
     in property <string> heading: "New Task";
     title: root.heading;
     preferred-width: 500px;
-    preferred-height: 385px;
+    preferred-height: root.heading == "Quick Capture" ? 410px : 465px;
     min-width: 380px;
     min-height: 300px;
     FocusScope {

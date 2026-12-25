@@ -72,6 +72,8 @@ impl Pane {
         files::connect(&pane);
         invite::connect(&pane);
         related::connect(&pane);
+        #[cfg(feature = "tasks")]
+        on!(&pane, on_open_task, |p, id| if p.ready() && let Some(g) = p.gui.upgrade() { g.reveal_task(&id); });
         page::connect(&pane);
         super::find::connect(&pane);
         pane.configure(gui);
@@ -118,6 +120,7 @@ impl Pane {
         self.clear_invite();
         self.clear_files();
         self.clear_related();
+        ui.set_tasks(Default::default());
         self.set_links(vec![]);
         ui.set_text("".into());
         ui.set_images(model([]));
@@ -265,6 +268,8 @@ impl Pane {
         ui.set_subject(ready.subject.into());
         ui.set_shown(true);
         ui.set_held(false);
+        #[cfg(feature = "tasks")]
+        super::tasks::show(g, self);
         if ui.get_find_open() && !ui.get_find_text().is_empty() { self.find_text(); }
         if self.arm_read.replace(false) && row.flags & SEEN == 0 {
             let now = Instant::now();

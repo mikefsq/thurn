@@ -92,7 +92,7 @@ fn toolbar_writes_html() -> anyhow::Result<()> {
     b.key("b", &[Key::Control]);
     assert!(b.state().bold);
     b.type_text("Bold");
-    b.s.click(&b.w, "Bold (Ctrl+B)");
+    b.s.click(&b.w, if cfg!(target_os = "macos") { "Bold (⌘B)" } else { "Bold (Ctrl+B)" });
     b.type_text(" plain");
     b.key(Key::Return, &[]);
     b.type_text("item");

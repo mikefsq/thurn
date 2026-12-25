@@ -9,6 +9,7 @@ export struct SideItem { title: string, lines: [string], tip: string, enabled: b
 export global Side {
     /// calendar, contacts, tasks or files.
     in property <string> tab;
+    in property <bool> single-message;
     /// Goes up each time the search field must take the focus.
     in property <int> focus-search;
     in-out property <string> query;
@@ -210,6 +211,19 @@ export component SideBar inherits Rectangle {
                         if Side.more: Button { text: "Show More"; clicked => { Side.show-more(); } }
                         if Side.note != "": DimLabel { text: Side.note; wrap: word-wrap; overflow: clip; accessible-role: AccessibleRole.text; }
                     }
+                }
+            }
+            if Side.tab == "tasks": HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 6px;
+                vertical-stretch: 0;
+                ToolButton {
+                    text: "Create Task from Message…";
+                    tip: Side.single-message ? "Capture the selected email in your task Inbox" : "Select one email first";
+                    primary: true;
+                    enabled: Side.single-message && Cmd.enabled(Cmd.rev, "task-from-message");
+                    clicked => { Cmd.run("task-from-message", ""); }
                 }
             }
             if Side.tab != "files": HorizontalLayout {

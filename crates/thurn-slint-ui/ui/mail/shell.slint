@@ -76,7 +76,7 @@ export component StatusBar inherits Rectangle {
         if Shell.undo != "": Button {
             text: Shell.undo;
             clicked => { Cmd.run("undo", ""); }
-            Tooltip { text: @markdown("Restore messages to their original folders (Ctrl+Z)"); }
+            Tooltip { text: @markdown("Restore messages to their original folders (\{@keys(Control + Z).to-string()})"); }
         }
         if Shell.offline: Rectangle {
             horizontal-stretch: 0;
@@ -135,17 +135,24 @@ export component Toolbar inherits Rectangle {
                 icon: Icons.mail-send-receive; text: "Get Messages"; tip: Shell.check-tip; cmd: "sync";
                 changed has-hover => { if (self.has-hover) { Shell.refresh-tip(); } }
             }
-            CmdButton { icon: Icons.mail-message-new; text: "Write"; tip: "New message (Ctrl+N)"; primary: true; cmd: "compose"; }
+            CmdButton { icon: Icons.mail-message-new; text: "Write"; tip: "New message (\{@keys(Control + N).to-string()})"; primary: true; cmd: "compose"; }
             VerticalLine { }
-            CmdButton { icon: Icons.mail-reply-sender; text: "Reply"; tip: "Ctrl+R"; cmd: "reply"; }
+            CmdButton { icon: Icons.mail-reply-sender; text: "Reply"; tip: @keys(Control + R).to-string(); cmd: "reply"; }
         }
         Group {
             shown: root.wide;
             full: answer.preferred-width;
             answer := HorizontalLayout {
                 spacing: 2px;
-                CmdButton { icon: Icons.mail-reply-all; text: "Reply All"; tip: "Ctrl+Shift+R"; cmd: "reply-all"; }
-                CmdButton { icon: Icons.mail-forward; text: "Forward"; tip: "Ctrl+L"; cmd: "forward"; }
+                CmdButton { icon: Icons.mail-reply-all; text: "Reply All"; tip: @keys(Control + Shift + R).to-string(); cmd: "reply-all"; }
+                CmdButton { icon: Icons.mail-forward; text: "Forward"; tip: @keys(Control + L).to-string(); cmd: "forward"; }
+                CmdButton {
+                    icon: Icons.list-add;
+                    text: "Create Task";
+                    cmd: "task-from-message";
+                    tip: Side.single-message ? "Create a task from the selected message" : "Select one email first";
+                    enabled: Side.single-message && Cmd.enabled(Cmd.rev, self.cmd);
+                }
             }
         }
         VerticalLine { }
@@ -154,7 +161,7 @@ export component Toolbar inherits Rectangle {
             full: file.preferred-width;
             file := HorizontalLayout {
                 spacing: 2px;
-                CmdButton { icon: Icons.folder-documents; text: "Archive"; tip: "Ctrl+E"; cmd: "archive"; }
+                CmdButton { icon: Icons.folder-documents; text: "Archive"; tip: "A"; cmd: "archive"; }
                 CmdButton { icon: Icons.mail-mark-junk; text: "Spam"; tip: "Move to the Spam folder"; cmd: "junk"; }
                 CmdButton { icon: Icons.user-trash; text: "Delete"; tip: "Delete"; cmd: "delete"; }
             }
@@ -169,12 +176,13 @@ export component Toolbar inherits Rectangle {
                     for c in [
                         { title: "Reply All", cmd: "reply-all" },
                         { title: "Forward", cmd: "forward" },
+                        { title: "Create Task from Message…", cmd: "task-from-message" },
                         { title: "Archive", cmd: "archive" },
                         { title: "Spam", cmd: "junk" },
                         { title: "Delete", cmd: "delete" },
                     ]: MenuItem {
                         title: c.title;
-                        enabled: Cmd.enabled(Cmd.rev, c.cmd);
+                        enabled: Cmd.enabled(Cmd.rev, c.cmd) && (c.cmd != "task-from-message" || Side.single-message);
                         activated => { Cmd.run(c.cmd, ""); }
                     }
                 }

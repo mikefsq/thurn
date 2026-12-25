@@ -67,6 +67,8 @@ impl TaskWindow {
             "new-tag" => self.name_tag(None, String::new()),
             "all-tags" => self.reorganize(|c| c.selected.clear()),
             "new-folder" => self.folder(None),
+            "collapse-projects" => self.fold_projects(true),
+            "expand-projects" => self.fold_projects(false),
             "all-projects" => if self.ready() {
                 self.prefs.borrow_mut().view = "Projects".into();
                 self.reorganize(|c| c.projects.clear());
@@ -120,6 +122,7 @@ impl TaskWindow {
     fn plan_day(&self, day: Date, text: String, today: Date, marked: bool, other: bool) -> PlanDay {
         PlanDay {
             date: day.to_string().into(),
+            number: day.day().to_string().into(),
             text: text.into(),
             tip: format!("{} · Shift-click to extend · Drop tasks to schedule", day.strftime("%A, %B %-d")).into(),
             chosen: range(&self.prefs.borrow().view).is_some_and(|(a, z)| day >= a && day <= z),

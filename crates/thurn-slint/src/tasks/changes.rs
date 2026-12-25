@@ -8,6 +8,10 @@ pub struct Undo {
     today: Vec<(String, bool)>,
 }
 
+pub(super) fn move_target(from: &Calendar, to: &Calendar) -> bool {
+    to.account == from.account && to.can_create_task() && to.details.service == from.details.service && to.id != from.id
+}
+
 impl TaskWindow {
     pub(super) fn ready(&self) -> bool {
         if self.busy.get() {
@@ -58,6 +62,11 @@ impl TaskWindow {
             self.prefs.borrow().view.strip_prefix("folder:").map(str::to_owned)
         } else { None };
         let from_outline = self.outline_focused();
+        // Remember the position among matches, not the absolute row. Filing can
+        // also remove a parent that was shown only to give this task context.
+        let position = self.window.global::<TaskEditor>().get_form().inbox_position;
+        let filing = (position > 0 && matches!(actions.as_slice(), [TaskAction::Edit(row, _, flow)]
+            if row.workflow.inbox && !flow.inbox)).then_some(position);
         let review = self.reviewing.borrow().clone().filter(|id| {
             self.prefs.borrow().view == "Review" && actions.iter().any(|a| {
                 matches!(a, TaskAction::Edit(r, _, flow) if r.id() == *id && r.workflow.review != flow.review)
@@ -81,7 +90,7 @@ impl TaskWindow {
             let Some(w) = weak.upgrade() else { return };
             w.working(false);
             match result {
-                Ok(receipt) => w.saved(receipt, another, folder, review, today, from_outline, after),
+                Ok(receipt) => w.saved(receipt, another, folder, review, today, from_outline, filing, after),
                 Err(error) => w.save_failed(&error, from_outline),
             }
         });
@@ -89,7 +98,7 @@ impl TaskWindow {
 
     #[allow(clippy::too_many_arguments)]
     fn saved(self: &Rc<Self>, receipt: cal::TaskReceipt, another: bool, folder: Option<String>, review: Option<String>,
-        today: Vec<(String, bool)>, from_outline: bool, after: impl FnOnce(&Rc<Self>))
+        today: Vec<(String, bool)>, from_outline: bool, filing: Option<i32>, after: impl FnOnce(&Rc<Self>))
     {
         let Some(g) = self.gui.upgrade() else { return };
         let mail = self.mail_origin.borrow().is_some();
@@ -111,35 +120,51 @@ impl TaskWindow {
             history.push(Undo { receipt, tag: None, review, today });
             if history.len() > 50 { history.remove(0); }
         }
+        self.window.global::<TaskShell>().set_can_undo(true);
         after(self);
         if let (Some(id), Some(folder)) = (&created, folder) {
             self.prefs.borrow_mut().organize.filing.insert(id.clone(), folder);
             self.persist();
         }
         self.updated(&g);
+        if let Some(position) = filing {
+            let rows = self.inbox_rows();
+            if let Some(row) = rows.get(position as usize - 1).or_else(|| rows.first()) {
+                self.select_row(*row);
+                if !self.narrow.get() { self.focus_selection(); }
+            } else if self.narrow.get() {
+                self.back();
+            }
+            return self.say(if remote { "Organized · queued for sync · Undo available" } else { "Organized · Undo available" });
+        }
         if from_outline && created.is_none() { self.focus_selection(); }
-        if mail { return g.status(if remote { "Task saved · queued for sync" } else { "Task saved" }, false); }
+        if mail {
+            let inbox = created.as_ref().is_some_and(|id| self.model().items.iter().any(|r| r.id() == *id && r.workflow.inbox));
+            let message = if inbox { "Added to task Inbox" } else { "Task saved" };
+            return g.status(&format!("{message}{}", if remote { " · queued for sync" } else { "" }), false);
+        }
+        let saved = if remote { "Saved on this device · queued for sync" } else { "Saved" };
         if let Some(id) = created {
-            if add_row { return self.finish_row(&id, another); }
+            if add_row {
+                // The next inline entry may replace this message with its editing hints.
+                self.say(saved);
+                return self.finish_row(&id, another);
+            }
             let m = self.model();
+            self.reveal(&id);
             if another && let Some(i) = m.items.iter().position(|r| r.id() == id) {
                 let parent = m.context[i].parent.map(|p| m.items[p].task.binding.clone());
-                if self.prefs.borrow().view != "Inbox" { self.prefs.borrow_mut().view = m.items[i].task.binding.list.id.to_string(); }
-                self.navigation();
-                self.draw();
-                return self.capture(false, parent, None);
+                let origin = parent.is_none().then_some(capture::Origin::Inbox(Some(m.items[i].task.binding.list)));
+                return self.capture(false, parent, origin);
             }
-            self.reveal(&id);
         }
         if self.narrow.get() { self.back(); }
         self.say(if completing && remote {
             "Updated on this device · queued for sync · Undo available"
         } else if completing {
             "Updated · Undo available"
-        } else if remote {
-            "Saved on this device · queued for sync"
         } else {
-            "Saved"
+            saved
         });
     }
 
@@ -193,14 +218,17 @@ impl TaskWindow {
             match done {
                 Ok((receipt, Ok(reversed))) => {
                     for (account, _) in &receipt.operations { g.calendar_sync.request_for(account.clone()); }
-                    if reversed.is_empty() { return w.say("Change undone"); }
-                    // Coalesced drafts have one confirmed server edit. Its reversal
-                    // also covers earlier receipts for that ID.
-                    w.undo.borrow_mut().retain_mut(|entry| {
-                        entry.receipt.operations.retain(|(_, id)| !reversed.contains(id));
-                        !entry.receipt.is_empty()
-                    });
-                    w.say("Change undone on this device · queued for sync");
+                    if reversed.is_empty() {
+                        w.say("Change undone");
+                    } else {
+                        // Coalesced drafts have one confirmed server edit. Its reversal
+                        // also covers earlier receipts for that ID.
+                        w.undo.borrow_mut().retain_mut(|entry| {
+                            entry.receipt.operations.retain(|(_, id)| !reversed.contains(id));
+                            !entry.receipt.is_empty()
+                        });
+                        w.say("Change undone on this device · queued for sync");
+                    }
                 }
                 Ok((receipt, Err(e))) => {
                     w.undo.borrow_mut().push(Undo { receipt, tag, review, today });
@@ -208,6 +236,7 @@ impl TaskWindow {
                 }
                 Err(e) => w.say(&e),
             }
+            w.window.global::<TaskShell>().set_can_undo(!w.undo.borrow().is_empty());
         });
     }
 
@@ -219,8 +248,17 @@ impl TaskWindow {
         }
     }
 
-    pub(super) fn complete_by_key(self: &Rc<Self>, ids: &[usize], done: bool) {
+    pub(super) fn completion_target(m: &Model, ids: &[usize]) -> Option<bool> {
+        (!ids.is_empty()).then(|| ids.iter().any(|&i| !m.items[i].finished()))
+    }
+
+    pub(super) fn complete_by_key(self: &Rc<Self>) {
         if !self.ready() { return; }
+        let selected = self.selected();
+        let ids = selected.as_slice();
+        let Some(done) = Self::completion_target(&self.model(), ids) else {
+            return self.say("Select tasks to complete or reopen.");
+        };
         if !done || self.prefs.borrow().view != "Today" { return self.complete(ids, done, false); }
         let m = self.model();
         let next = {
@@ -274,7 +312,7 @@ impl TaskWindow {
         let Some(&first) = ids.first() else { return };
         let c = &m.lists[m.index(m.items[first].task.calendar)];
         let (names, lists): (Vec<_>, Vec<_>) = m.lists.iter().enumerate()
-            .filter(|(_, l)| l.account == c.account && l.can_create_task() && l.details.service == c.details.service && l.id != c.id)
+            .filter(|(_, l)| move_target(c, l))
             .map(|(i, l)| (m.labels[i].clone(), l.task_list_id())).unzip();
         if names.is_empty() { return self.say("No other writable list on this account."); }
         self.choose_place("Move to List", "Move selected tasks and their descendants to", names, "Move selected branches", move |w, n| {
@@ -325,6 +363,7 @@ impl TaskWindow {
     /// `kind` is today, review, inbox, organize, flag or unflag.
     pub(super) fn adjust(self: &Rc<Self>, kind: &str) {
         match kind {
+            "today" if self.organizing() => return self.window.global::<TaskEditor>().invoke_quick_date("Planned".into(), 0),
             "today" => return self.schedule(jiff::Zoned::now().date(), false),
             "review" => return self.mark_reviewed(&self.selected()),
             _ => {}

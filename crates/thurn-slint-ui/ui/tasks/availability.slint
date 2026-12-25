@@ -1,0 +1,139 @@
+import { ScrollView, SpinBox } from "std-widgets.slint";
+import { Theme, ToolButton, Icons, Label, Title, Line } from "../common/widgets.slint";
+import { Check, Choice, Note, TipButton } from "controls.slint";
+
+export struct ScheduleView {
+    open: bool,
+    event: bool,
+    follow: bool,
+    minutes: int,
+    week: string,
+    previous: bool,
+    message: string,
+    days: [string],
+    day: int,
+    choices: [string],
+    choice: int,
+    options: [string],
+    option: int,
+    detail: string,
+    apply: string,
+}
+
+/// An inline preview. Nothing changes until the user picks a time or deadline.
+export component ScheduleActions inherits VerticalLayout {
+    callback run(action: string, index: int);
+    spacing: 5px;
+    FlexboxLayout {
+        spacing: 4px;
+        ToolButton {
+            icon: Icons.x-office-calendar;
+            text: "Find Time";
+            tint: Theme.accent;
+            tip: "Find free time on visible calendars";
+            clicked => { root.run("time", 0); }
+        }
+        ToolButton {
+            text: "Due by Event";
+            tint: Theme.accent;
+            tip: "Set a deadline from a calendar event";
+            clicked => { root.run("event", 0); }
+        }
+    }
+}
+
+export component SchedulePanel inherits VerticalLayout {
+    in property <ScheduleView> view;
+    callback run(action: string, index: int);
+    padding: 12px;
+    spacing: 8px;
+    Title { text: root.view.event ? "Due by Event" : "Find Time"; }
+    ScrollView {
+        vertical-stretch: 1;
+        mouse-drag-pan-enabled: false;
+        VerticalLayout {
+            width: parent.visible-width;
+            alignment: start;
+            spacing: 8px;
+            HorizontalLayout {
+                ToolButton {
+                    icon: Icons.go-previous;
+                    enabled: root.view.previous;
+                    tip: "Previous week";
+                    clicked => { root.run("week", -1); }
+                }
+                Label {
+                    text: root.view.week;
+                    horizontal-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                }
+                ToolButton {
+                    icon: Icons.go-next;
+                    tip: "Next week";
+                    clicked => { root.run("week", 1); }
+                }
+            }
+            if root.view.options.length > 0 && !root.view.event: Label { text: "Duration"; font-size: Theme.small; }
+            if root.view.options.length > 0 && !root.view.event: Choice {
+                label: "Work duration";
+                model: root.view.options;
+                index: root.view.option;
+                picked(i) => { root.run("option", i); }
+            }
+            if !root.view.event && root.view.option == 4: SpinBox {
+                minimum: 1;
+                maximum: 1440;
+                value: root.view.minutes;
+                accessible-label: "Custom minutes";
+                edited(n) => { root.run("minutes", n); }
+            }
+            if !root.view.event && root.view.options.length > 0: TipButton {
+                text: "Save Estimate Only";
+                tip: "Use this duration when planning or dragging this task onto the calendar";
+                clicked => { root.run("estimate", 0); }
+            }
+            if root.view.days.length > 0: Label { text: "Day"; font-size: Theme.small; }
+            if root.view.days.length > 0: Choice {
+                label: "Work day";
+                model: root.view.days;
+                index: root.view.day;
+                picked(i) => { root.run("day", i); }
+            }
+            if root.view.detail != "": Note { text: root.view.detail; }
+            if root.view.choices.length > 0: Label { text: root.view.event ? "Event" : "Work time"; font-size: Theme.small; }
+            if root.view.choices.length > 0: Choice {
+                label: root.view.event ? "Calendar event" : "Work time";
+                model: root.view.choices;
+                index: root.view.choice;
+                tip: root.view.choices[root.view.choice];
+                picked(i) => { root.run("choice", i); }
+            }
+            if root.view.options.length > 0 && root.view.event: Label { text: "Deadline"; font-size: Theme.small; }
+            if root.view.options.length > 0 && root.view.event: Choice {
+                label: "Deadline relative to event";
+                model: root.view.options;
+                index: root.view.option;
+                picked(i) => { root.run("option", i); }
+            }
+            if root.view.event && root.view.choices.length > 0: Check {
+                text: "Follow event changes";
+                tip: "Update the task deadline when this event moves. The event link stays on this device.";
+                value: root.view.follow;
+                flipped(on) => { root.run("follow", on ? 1 : 0); }
+            }
+            if root.view.message != "": Note { text: root.view.message; accessible-live-region: AccessibleLiveness.polite; }
+        }
+    }
+    Line { }
+    FlexboxLayout {
+        alignment: end;
+        spacing: 6px;
+        TipButton { text: "Close"; clicked => { root.run("close", 0); } }
+        if root.view.apply != "": TipButton {
+            text: root.view.apply;
+            primary: true;
+            clicked => { root.run("apply", 0); }
+        }
+    }
+}

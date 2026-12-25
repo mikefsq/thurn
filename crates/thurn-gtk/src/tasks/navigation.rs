@@ -180,14 +180,15 @@ impl TaskWindow {
             "weather-clear-symbolic",
             "x-office-calendar-symbolic",
             "media-playback-start-symbolic",
+            "starred-symbolic",
+            "system-users-symbolic",
             "view-list-symbolic",
             "folder-symbolic",
+            "bookmark-new-symbolic",
+            "edit-clear-symbolic",
             "view-refresh-symbolic",
             "object-select-symbolic",
             "document-open-recent-symbolic",
-            "starred-symbolic",
-            "bookmark-new-symbolic",
-            "edit-clear-symbolic",
         ];
         for ((view, icon), count) in VIEWS.into_iter().zip(icons).zip(views) {
             let b = line();

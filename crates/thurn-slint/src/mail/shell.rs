@@ -139,9 +139,7 @@ fn refresh_config(gui: &Gui) {
     s.set_menu_strip(!gui.state.borrow().hide_menu_bar);
     s.set_welcome(cfg.mailbox_names().next().is_none());
     s.set_accounts(model(cfg.mailbox_names().map(|key| AccountItem { key: key.into(), label: gui.account_label(key).into() })));
-    let tags = cfg.tags();
-    s.set_tags(model(tags.iter().enumerate().map(|(i, t)| SharedString::from(
-        if i < 9 { format!("{}   ({})", t.name, i + 1) } else { t.name.clone() }))));
+    s.set_tags(model(cfg.tags().iter().map(|t| SharedString::from(t.name.as_str()))));
     refresh_sign_ins(gui);
 }
 

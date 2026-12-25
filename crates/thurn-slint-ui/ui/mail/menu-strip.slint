@@ -3,13 +3,14 @@ import { Shell } from "shell.slint";
 import { Marks } from "marks.slint";
 
 /// Menu bar inside the window, for macOS, where MenuWindow fills the bar of the screen.
-/// Slint cannot share menus, so this is a copy of menu.slint. Shortcuts are allowed only there. A test compares both.
+/// Slint cannot share menus, so this is a copy of menu.slint. Only MenuBar can bind shortcuts. The strip displays their names. A test compares both.
 export component MenuStrip inherits HorizontalLayout {
     property <bool> mac: Platform.os == OperatingSystemType.macos;
     property <int> picks;
     alignment: start;
     padding-left: 4px;
     pure function on(name: string) -> bool { !Frame.blocked && !Shell.editing && Cmd.enabled(Cmd.rev, name) }
+    pure function local-key(key: string) -> string { Cmd.menu-key(key) }
     pure function checked(name: string, target: string) -> bool { Cmd.checked(Cmd.rev + root.picks, name, target) }
     /// Rust watches the pointer while this menu is open, since the window gets no mouse events then.
     function track(open: int) {
@@ -22,19 +23,19 @@ export component MenuStrip inherits HorizontalLayout {
             Menu {
                 Menu {
                     title: "New";
-                    MenuItem { title: "Message"; enabled: root.on("compose"); activated => { Cmd.run("compose", ""); } }
+                    MenuItem { title: "Message" + Cmd.menu-key((@keys(Control + N)).to-string()); enabled: root.on("compose"); activated => { Cmd.run("compose", ""); } }
                     MenuItem { title: "Message from Template…"; enabled: root.on("from-template"); activated => { Cmd.run("from-template", ""); } }
-                    MenuItem { title: "Event"; enabled: root.on("new-event"); activated => { Cmd.run("new-event", ""); } }
-                    MenuItem { title: "Task"; enabled: root.on("new-task"); activated => { Cmd.run("new-task", ""); } }
+                    MenuItem { title: "Event" + Cmd.menu-key((@keys(Control + I)).to-string()); enabled: root.on("new-event"); activated => { Cmd.run("new-event", ""); } }
+                    MenuItem { title: "Task" + Cmd.menu-key((@keys(Control + D)).to-string()); enabled: root.on("new-task"); activated => { Cmd.run("new-task", ""); } }
                     MenuItem { title: "Folder…"; enabled: root.on("folder-new"); activated => { Cmd.run("folder-new", ""); } }
                 }
-                MenuItem { title: "Open Message File…"; enabled: root.on("open-file"); activated => { Cmd.run("open-file", ""); } }
-                MenuItem { title: "Close Window"; enabled: Cmd.enabled(Cmd.rev, "close-window"); activated => { Cmd.run("close-window", ""); } }
+                MenuItem { title: "Open Message File…" + Cmd.menu-key((@keys(Control + O)).to-string()); enabled: root.on("open-file"); activated => { Cmd.run("open-file", ""); } }
+                MenuItem { title: "Close Window" + Cmd.menu-key((@keys(Control + W)).to-string()); enabled: Cmd.enabled(Cmd.rev, "close-window"); activated => { Cmd.run("close-window", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "Save As…"; enabled: root.on("save-messages"); activated => { Cmd.run("save-messages", ""); } }
+                MenuItem { title: "Save As…" + Cmd.menu-key((@keys(Control + S)).to-string()); enabled: root.on("save-messages"); activated => { Cmd.run("save-messages", ""); } }
                 MenuItem { title: "Save Attachments…"; enabled: root.on("save-attachments"); activated => { Cmd.run("save-attachments", ""); } }
                 MenuItem { title: "Export as PDF…"; enabled: root.on("export-pdf"); activated => { Cmd.run("export-pdf", ""); } }
-                MenuItem { title: "Print…"; enabled: root.on("print"); activated => { Cmd.run("print", ""); } }
+                MenuItem { title: "Print…" + Cmd.menu-key((@keys(Control + P)).to-string()); enabled: root.on("print"); activated => { Cmd.run("print", ""); } }
                 MenuSeparator { }
                 Menu {
                     title: "Get New Messages for";
@@ -42,9 +43,9 @@ export component MenuStrip inherits HorizontalLayout {
                         title: account.label; enabled: root.on("sync-account"); activated => { Cmd.run("sync-account", account.key); }
                     }
                 }
-                MenuItem { title: "Get All New Messages"; enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
+                MenuItem { title: "Get All New Messages" + Cmd.menu-key((@keys(F5)).to-string()); enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "Quit"; enabled: root.on("quit"); activated => { Cmd.run("quit", ""); } }
+                MenuItem { title: "Quit" + Cmd.menu-key((@keys(Control + Q)).to-string()); enabled: root.on("quit"); activated => { Cmd.run("quit", ""); } }
             }
         }
         ToolButton { text: "File"; clicked => { root.track(0); file-area.show({ x: 0px, y: self.height }); } }
@@ -52,27 +53,27 @@ export component MenuStrip inherits HorizontalLayout {
     edit := Rectangle {
         edit-area := ContextMenuArea {
             Menu {
-                MenuItem { title: "Undo"; enabled: root.on("edit-undo"); activated => { Cmd.run("edit-undo", ""); } }
-                MenuItem { title: "Redo"; enabled: root.on("edit-redo"); activated => { Cmd.run("edit-redo", ""); } }
+                MenuItem { title: "Undo" + Cmd.menu-key((@keys(Control + Z)).to-string()); enabled: root.on("edit-undo"); activated => { Cmd.run("edit-undo", ""); } }
+                MenuItem { title: "Redo" + Cmd.menu-key((@keys(Control + Shift + Z)).to-string()); enabled: root.on("edit-redo"); activated => { Cmd.run("edit-redo", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "Cut"; enabled: root.on("edit-cut"); activated => { Cmd.run("edit-cut", ""); } }
-                MenuItem { title: "Copy"; enabled: root.on("edit-copy"); activated => { Cmd.run("edit-copy", ""); } }
-                MenuItem { title: "Paste"; enabled: root.on("edit-paste"); activated => { Cmd.run("edit-paste", ""); } }
-                MenuItem { title: "Paste as Quotation"; enabled: root.on("paste-quote"); activated => { Cmd.run("paste-quote", ""); } }
+                MenuItem { title: "Cut" + Cmd.menu-key((@keys(Control + X)).to-string()); enabled: root.on("edit-cut"); activated => { Cmd.run("edit-cut", ""); } }
+                MenuItem { title: "Copy" + Cmd.menu-key((@keys(Control + C)).to-string()); enabled: root.on("edit-copy"); activated => { Cmd.run("edit-copy", ""); } }
+                MenuItem { title: "Paste" + Cmd.menu-key((@keys(Control + V)).to-string()); enabled: root.on("edit-paste"); activated => { Cmd.run("edit-paste", ""); } }
+                MenuItem { title: "Paste as Quotation" + Cmd.menu-key((@keys(Control + Shift + V)).to-string()); enabled: root.on("paste-quote"); activated => { Cmd.run("paste-quote", ""); } }
                 MenuItem { title: "Delete"; enabled: root.on("delete"); activated => { Cmd.run("delete", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "Select All"; enabled: root.on("edit-select-all"); activated => { Cmd.run("edit-select-all", ""); } }
+                MenuItem { title: "Select All" + Cmd.menu-key((@keys(Control + A)).to-string()); enabled: root.on("edit-select-all"); activated => { Cmd.run("edit-select-all", ""); } }
                 MenuItem { title: "Select Thread"; enabled: root.on("select-thread"); activated => { Cmd.run("select-thread", ""); } }
                 MenuSeparator { }
                 Menu {
                     title: "Find";
-                    MenuItem { title: "Find in This Message…"; enabled: root.on("find-message"); activated => { Cmd.run("find-message", ""); } }
-                    MenuItem { title: "Find Again"; enabled: root.on("find-next"); activated => { Cmd.run("find-next", ""); } }
-                    MenuItem { title: "Find Previous"; enabled: root.on("find-prev"); activated => { Cmd.run("find-prev", ""); } }
-                    MenuItem { title: "Search Messages…"; enabled: root.on("find"); activated => { Cmd.run("find", ""); } }
+                    MenuItem { title: "Find in This Message…" + Cmd.menu-key((@keys(Control + F)).to-string()); enabled: root.on("find-message"); activated => { Cmd.run("find-message", ""); } }
+                    MenuItem { title: "Find Again" + Cmd.menu-key((@keys(Control + G)).to-string()); enabled: root.on("find-next"); activated => { Cmd.run("find-next", ""); } }
+                    MenuItem { title: "Find Previous" + Cmd.menu-key((@keys(Control + Shift + G)).to-string()); enabled: root.on("find-prev"); activated => { Cmd.run("find-prev", ""); } }
+                    MenuItem { title: "Search Messages…" + Cmd.menu-key((@keys(Control + K)).to-string()); enabled: root.on("find"); activated => { Cmd.run("find", ""); } }
                 }
                 MenuSeparator { }
-                MenuItem { title: "Settings…"; enabled: root.on("settings"); activated => { Cmd.run("settings", ""); } }
+                MenuItem { title: "Settings…" + Cmd.menu-key((@keys(Control + ",")).to-string()); enabled: root.on("settings"); activated => { Cmd.run("settings", ""); } }
             }
         }
         ToolButton { text: "Edit"; clicked => { root.track(1); edit-area.show({ x: 0px, y: self.height }); } }
@@ -173,16 +174,16 @@ export component MenuStrip inherits HorizontalLayout {
                 Menu {
                     title: "Headers";
                     MenuItem { title: "All Headers"; enabled: root.on("headers"); activated => { Cmd.run("headers", ""); } }
-                    MenuItem { title: "Message Source"; enabled: root.on("source"); activated => { Cmd.run("source", ""); } }
+                    MenuItem { title: "Message Source" + Cmd.menu-key((@keys(Control + U)).to-string()); enabled: root.on("source"); activated => { Cmd.run("source", ""); } }
                 }
                 MenuItem { title: "Links…"; enabled: root.on("links"); activated => { Cmd.run("links", ""); } }
                 MenuItem { title: "Open in Browser"; enabled: root.on("browser"); activated => { Cmd.run("browser", ""); } }
                 MenuSeparator { }
                 Menu {
                     title: "Zoom";
-                    MenuItem { title: "Bigger Text"; enabled: root.on("zoom-in"); activated => { Cmd.run("zoom-in", ""); } }
-                    MenuItem { title: "Smaller Text"; enabled: root.on("zoom-out"); activated => { Cmd.run("zoom-out", ""); } }
-                    MenuItem { title: "Actual Size"; enabled: root.on("zoom-reset"); activated => { Cmd.run("zoom-reset", ""); } }
+                    MenuItem { title: "Bigger Text" + Cmd.menu-key((@keys(Control + Plus)).to-string()); enabled: root.on("zoom-in"); activated => { Cmd.run("zoom-in", ""); } }
+                    MenuItem { title: "Smaller Text" + Cmd.menu-key((@keys(Control + "-")).to-string()); enabled: root.on("zoom-out"); activated => { Cmd.run("zoom-out", ""); } }
+                    MenuItem { title: "Actual Size" + Cmd.menu-key((@keys(Control + "0")).to-string()); enabled: root.on("zoom-reset"); activated => { Cmd.run("zoom-reset", ""); } }
                 }
                 for c in [
                     { title: "Folder Pane", cmd: "folder-pane", target: "", on: root.checked("folder-pane", "") },
@@ -199,23 +200,23 @@ export component MenuStrip inherits HorizontalLayout {
             Menu {
                 Menu {
                     title: "Next";
-                    MenuItem { title: "Message   (F)"; enabled: root.on("go-next"); activated => { Cmd.run("go-next", ""); } }
-                    MenuItem { title: "Unread Message   (N)"; enabled: root.on("go-next-unread"); activated => { Cmd.run("go-next-unread", ""); } }
+                    MenuItem { title: "Message" + root.local-key("F"); enabled: root.on("go-next"); activated => { Cmd.run("go-next", ""); } }
+                    MenuItem { title: "Unread Message" + root.local-key("N"); enabled: root.on("go-next-unread"); activated => { Cmd.run("go-next-unread", ""); } }
                     MenuItem { title: "Thread"; enabled: root.on("go-next-thread"); activated => { Cmd.run("go-next-thread", ""); } }
                 }
                 Menu {
                     title: "Previous";
-                    MenuItem { title: "Message   (B)"; enabled: root.on("go-prev"); activated => { Cmd.run("go-prev", ""); } }
-                    MenuItem { title: "Unread Message   (P)"; enabled: root.on("go-prev-unread"); activated => { Cmd.run("go-prev-unread", ""); } }
+                    MenuItem { title: "Message" + root.local-key("B"); enabled: root.on("go-prev"); activated => { Cmd.run("go-prev", ""); } }
+                    MenuItem { title: "Unread Message" + root.local-key("P"); enabled: root.on("go-prev-unread"); activated => { Cmd.run("go-prev-unread", ""); } }
                     MenuItem { title: "Thread"; enabled: root.on("go-prev-thread"); activated => { Cmd.run("go-prev-thread", ""); } }
                 }
                 MenuSeparator { }
-                MenuItem { title: "Back"; enabled: root.on("go-back"); activated => { Cmd.run("go-back", ""); } }
-                MenuItem { title: "Forward"; enabled: root.on("go-forward"); activated => { Cmd.run("go-forward", ""); } }
+                MenuItem { title: "Back" + Cmd.menu-key((@keys(Alt + LeftArrow)).to-string()); enabled: root.on("go-back"); activated => { Cmd.run("go-back", ""); } }
+                MenuItem { title: "Forward" + Cmd.menu-key((@keys(Alt + RightArrow)).to-string()); enabled: root.on("go-forward"); activated => { Cmd.run("go-forward", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "Folder…"; enabled: root.on("go-folder"); activated => { Cmd.run("go-folder", ""); } }
-                MenuItem { title: "Previous Folder"; enabled: root.on("folder-prev"); activated => { Cmd.run("folder-prev", ""); } }
-                MenuItem { title: "Next Folder"; enabled: root.on("folder-next"); activated => { Cmd.run("folder-next", ""); } }
+                MenuItem { title: "Previous Folder" + Cmd.menu-key((@keys(Control + "[")).to-string()); enabled: root.on("folder-prev"); activated => { Cmd.run("folder-prev", ""); } }
+                MenuItem { title: "Next Folder" + Cmd.menu-key((@keys(Control + "]")).to-string()); enabled: root.on("folder-next"); activated => { Cmd.run("folder-next", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "Today (Calendar)"; enabled: root.on("today"); activated => { Cmd.run("today", ""); } }
             }
@@ -226,7 +227,7 @@ export component MenuStrip inherits HorizontalLayout {
         folder-area := ContextMenuArea {
             Menu {
                 MenuItem { title: "Get Mail for This Folder"; enabled: root.on("sync-folder"); activated => { Cmd.run("sync-folder", ""); } }
-                MenuItem { title: "Get All New Messages"; enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
+                MenuItem { title: "Get All New Messages" + Cmd.menu-key("F5"); enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "New Folder…"; enabled: root.on("folder-new"); activated => { Cmd.run("folder-new", ""); } }
                 MenuItem { title: "Rename Folder…"; enabled: root.on("folder-rename"); activated => { Cmd.run("folder-rename", ""); } }
@@ -247,13 +248,13 @@ export component MenuStrip inherits HorizontalLayout {
     message := Rectangle {
         message-area := ContextMenuArea {
             Menu {
-                MenuItem { title: "Reply"; enabled: root.on("reply"); activated => { Cmd.run("reply", ""); } }
-                MenuItem { title: "Reply All"; enabled: root.on("reply-all"); activated => { Cmd.run("reply-all", ""); } }
-                MenuItem { title: "Reply to List"; enabled: root.on("reply-list"); activated => { Cmd.run("reply-list", ""); } }
-                MenuItem { title: "Forward"; enabled: root.on("forward"); activated => { Cmd.run("forward", ""); } }
+                MenuItem { title: "Reply" + Cmd.menu-key((@keys(Control + R)).to-string()); enabled: root.on("reply"); activated => { Cmd.run("reply", ""); } }
+                MenuItem { title: "Reply All" + Cmd.menu-key((@keys(Control + Shift + R)).to-string()); enabled: root.on("reply-all"); activated => { Cmd.run("reply-all", ""); } }
+                MenuItem { title: "Reply to List" + Cmd.menu-key((@keys(Control + Shift + L)).to-string()); enabled: root.on("reply-list"); activated => { Cmd.run("reply-list", ""); } }
+                MenuItem { title: "Forward" + Cmd.menu-key((@keys(Control + L)).to-string()); enabled: root.on("forward"); activated => { Cmd.run("forward", ""); } }
                 MenuItem { title: "Forward as Attachment"; enabled: root.on("forward-attached"); activated => { Cmd.run("forward-attached", ""); } }
                 MenuItem { title: "Redirect…"; enabled: root.on("redirect"); activated => { Cmd.run("redirect", ""); } }
-                MenuItem { title: "Edit as New / Edit Draft"; enabled: root.on("edit-new"); activated => { Cmd.run("edit-new", ""); } }
+                MenuItem { title: "Edit as New / Edit Draft" + Cmd.menu-key((@keys(Control + E)).to-string()); enabled: root.on("edit-new"); activated => { Cmd.run("edit-new", ""); } }
                 MenuItem { title: "Send Again"; enabled: root.on("send-again"); activated => { Cmd.run("send-again", ""); } }
                 MenuItem { title: "Scheduled Messages…"; enabled: root.on("scheduled"); activated => { Cmd.run("scheduled", ""); } }
                 MenuSeparator { }
@@ -262,18 +263,18 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuSeparator { }
                 Menu {
                     title: "Mark";
-                    MenuItem { title: "Read / Unread   (M)"; enabled: root.on("toggle-read"); activated => { Cmd.run("toggle-read", ""); } }
+                    MenuItem { title: (root.mac ? "Read / Unread" : "Read / Unread   (M)") + Cmd.menu-key((root.mac ? @keys(Control + Shift + U) : @keys(Control + M)).to-string()); enabled: root.on("toggle-read"); activated => { Cmd.run("toggle-read", ""); } }
                     MenuSeparator { }
-                    MenuItem { title: "As Spam   (J)"; enabled: root.on("junk"); activated => { Cmd.run("junk", ""); } }
+                    MenuItem { title: "As Spam" + root.local-key("J"); enabled: root.on("junk"); activated => { Cmd.run("junk", ""); } }
                     MenuItem { title: "Folder Read"; enabled: root.on("folder-read"); activated => { Cmd.run("folder-read", ""); } }
                 }
                 Menu {
                     title: "Tag";
                     for tag[i] in Shell.tags: MenuItem {
-                        title: tag; enabled: root.on("tag-" + (i + 1)); activated => { Cmd.run("tag-" + (i + 1), ""); }
+                        title: tag + (i < 9 ? root.local-key("\{i + 1}") : ""); enabled: root.on("tag-" + (i + 1)); activated => { Cmd.run("tag-" + (i + 1), ""); }
                     }
                     MenuSeparator { }
-                    MenuItem { title: "Remove All Tags   (0)"; enabled: root.on("tag-0"); activated => { Cmd.run("tag-0", ""); } }
+                    MenuItem { title: "Remove All Tags" + root.local-key("0"); enabled: root.on("tag-0"); activated => { Cmd.run("tag-0", ""); } }
                 }
                 MenuSeparator { }
                 Menu {
@@ -283,7 +284,7 @@ export component MenuStrip inherits HorizontalLayout {
                     }
                     MenuSeparator { }
                     MenuItem { title: "Clear Flag"; enabled: root.on("flag-color"); activated => { Cmd.run("flag-color", "clear"); } }
-                    MenuItem { title: "Toggle Flag"; enabled: root.on("toggle-flag"); activated => { Cmd.run("toggle-flag", ""); } }
+                    MenuItem { title: "Toggle Flag" + Cmd.menu-key((@keys(Control + J)).to-string()); enabled: root.on("toggle-flag"); activated => { Cmd.run("toggle-flag", ""); } }
                 }
                 Menu {
                     title: "Set Priority";
@@ -294,13 +295,13 @@ export component MenuStrip inherits HorizontalLayout {
                     MenuItem { title: "Use Original Priority"; enabled: root.on("set-priority"); activated => { Cmd.run("set-priority", "original"); } }
                 }
                 MenuSeparator { }
-                MenuItem { title: "Archive   (A)"; enabled: root.on("archive"); activated => { Cmd.run("archive", ""); } }
-                MenuItem { title: "Move To…"; enabled: root.on("move"); activated => { Cmd.run("move", ""); } }
+                MenuItem { title: "Archive" + root.local-key("A"); enabled: root.on("archive"); activated => { Cmd.run("archive", ""); } }
+                MenuItem { title: "Move To…" + Cmd.menu-key((@keys(Control + Shift + M)).to-string()); enabled: root.on("move"); activated => { Cmd.run("move", ""); } }
                 MenuItem { title: "Copy To…"; enabled: root.on("copy"); activated => { Cmd.run("copy", ""); } }
-                MenuItem { title: "Move Again"; enabled: root.on("move-again"); activated => { Cmd.run("move-again", ""); } }
+                MenuItem { title: "Move Again" + Cmd.menu-key((@keys(Control + Alt + M)).to-string()); enabled: root.on("move-again"); activated => { Cmd.run("move-again", ""); } }
                 MenuItem { title: "Delete"; enabled: root.on("delete"); activated => { Cmd.run("delete", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "Mute Thread   (K)"; enabled: root.on("mute"); activated => { Cmd.run("mute", ""); } }
+                MenuItem { title: "Mute Thread" + root.local-key("K"); enabled: root.on("mute"); activated => { Cmd.run("mute", ""); } }
                 MenuItem { title: "Block Sender…"; enabled: root.on("block"); activated => { Cmd.run("block", ""); } }
                 MenuItem { title: "Add Sender to Address Book"; enabled: root.on("add-sender"); activated => { Cmd.run("add-sender", ""); } }
                 MenuSeparator { }
@@ -314,9 +315,9 @@ export component MenuStrip inherits HorizontalLayout {
     tools := Rectangle {
         tools-area := ContextMenuArea {
             Menu {
-                MenuItem { title: "Address Book"; enabled: root.on("address-book"); activated => { Cmd.run("address-book", ""); } }
-                MenuItem { title: "Calendar"; enabled: root.on("calendar"); activated => { Cmd.run("calendar", ""); } }
-                MenuItem { title: "Tasks"; enabled: root.on("tasks"); activated => { Cmd.run("tasks", ""); } }
+                MenuItem { title: "Address Book" + Cmd.menu-key((@keys(Control + Shift + B)).to-string()); enabled: root.on("address-book"); activated => { Cmd.run("address-book", ""); } }
+                MenuItem { title: "Calendar" + Cmd.menu-key((@keys(Control + Shift + C)).to-string()); enabled: root.on("calendar"); activated => { Cmd.run("calendar", ""); } }
+                MenuItem { title: "Tasks" + Cmd.menu-key((@keys(Control + Shift + T)).to-string()); enabled: root.on("tasks"); activated => { Cmd.run("tasks", ""); } }
                 MenuItem { title: "Stored Files…"; enabled: root.on("stored-files"); activated => { Cmd.run("stored-files", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "Rules…"; enabled: root.on("rules"); activated => { Cmd.run("rules", ""); } }
@@ -338,7 +339,7 @@ export component MenuStrip inherits HorizontalLayout {
     window := Rectangle {
         window-area := ContextMenuArea {
             Menu {
-                if root.mac: MenuItem { title: "Minimize"; enabled: Cmd.enabled(Cmd.rev, "minimize"); activated => { Cmd.run("minimize", ""); } }
+                if root.mac: MenuItem { title: "Minimize" + Cmd.menu-key((@keys(Control + M)).to-string()); enabled: Cmd.enabled(Cmd.rev, "minimize"); activated => { Cmd.run("minimize", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "Message Viewer"; enabled: root.on("main-window"); activated => { Cmd.run("main-window", ""); } }
                 MenuItem { title: "Bring All to Front"; enabled: root.on("front"); activated => { Cmd.run("front", ""); } }
@@ -353,7 +354,7 @@ export component MenuStrip inherits HorizontalLayout {
     help := Rectangle {
         help-area := ContextMenuArea {
             Menu {
-                MenuItem { title: "Keyboard Shortcuts"; enabled: root.on("shortcuts"); activated => { Cmd.run("shortcuts", ""); } }
+                MenuItem { title: "Keyboard Shortcuts" + Cmd.menu-key((@keys(Control + "?")).to-string()); enabled: root.on("shortcuts"); activated => { Cmd.run("shortcuts", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "Copy Redacted Diagnostics"; enabled: root.on("copy-diagnostics"); activated => { Cmd.run("copy-diagnostics", ""); } }
                 MenuItem { title: "Open Log File"; enabled: root.on("open-log"); activated => { Cmd.run("open-log", ""); } }

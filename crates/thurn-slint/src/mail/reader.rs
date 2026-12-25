@@ -19,6 +19,10 @@ mod pane;
 #[cfg(feature = "blitz")]
 mod pixels;
 mod related;
+#[cfg(feature = "tasks")]
+mod tasks;
+#[cfg(feature = "tasks")]
+pub use tasks::{task_text, tasks_changed};
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, target_os = "linux", feature = "blitz", feature = "compose", feature = "calendar", feature = "contacts"))]
@@ -29,7 +33,11 @@ pub use output::{Output, show_source};
 pub use pane::Pane;
 
 #[derive(Default)]
-pub struct State { pane: OnceCell<Rc<Pane>> }
+pub struct State {
+    pane: OnceCell<Rc<Pane>>,
+    #[cfg(feature = "tasks")]
+    links: tasks::Links,
+}
 
 fn main(gui: &Gui) -> Option<Rc<Pane>> { gui.mail.reader.pane.get().cloned() }
 

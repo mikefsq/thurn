@@ -10,6 +10,8 @@ export component MenuWindow inherits Window {
     property <int> picks;
     // Shortcuts here run before any other key handling, so a modal child must switch them off.
     pure function on(name: string) -> bool { !Frame.blocked && !Shell.editing && Cmd.enabled(Cmd.rev, name) }
+    // These keys apply only in the message list. Binding them on the menu bar would intercept typing.
+    pure function local-key(key: string) -> string { "   (" + key + ")" }
     pure function checked(name: string, target: string) -> bool { Cmd.checked(Cmd.rev + root.picks, name, target) }
     // A click flips the item's own `checked`. A new list makes new items with the true state.
     function pick(name: string, target: string) { Cmd.run(name, target); root.picks += 1; }
@@ -184,14 +186,14 @@ export component MenuWindow inherits Window {
             title: "Go";
             Menu {
                 title: "Next";
-                MenuItem { title: "Message   (F)"; enabled: root.on("go-next"); activated => { Cmd.run("go-next", ""); } }
-                MenuItem { title: "Unread Message   (N)"; enabled: root.on("go-next-unread"); activated => { Cmd.run("go-next-unread", ""); } }
+                MenuItem { title: "Message" + root.local-key("F"); enabled: root.on("go-next"); activated => { Cmd.run("go-next", ""); } }
+                MenuItem { title: "Unread Message" + root.local-key("N"); enabled: root.on("go-next-unread"); activated => { Cmd.run("go-next-unread", ""); } }
                 MenuItem { title: "Thread"; enabled: root.on("go-next-thread"); activated => { Cmd.run("go-next-thread", ""); } }
             }
             Menu {
                 title: "Previous";
-                MenuItem { title: "Message   (B)"; enabled: root.on("go-prev"); activated => { Cmd.run("go-prev", ""); } }
-                MenuItem { title: "Unread Message   (P)"; enabled: root.on("go-prev-unread"); activated => { Cmd.run("go-prev-unread", ""); } }
+                MenuItem { title: "Message" + root.local-key("B"); enabled: root.on("go-prev"); activated => { Cmd.run("go-prev", ""); } }
+                MenuItem { title: "Unread Message" + root.local-key("P"); enabled: root.on("go-prev-unread"); activated => { Cmd.run("go-prev-unread", ""); } }
                 MenuItem { title: "Thread"; enabled: root.on("go-prev-thread"); activated => { Cmd.run("go-prev-thread", ""); } }
             }
             MenuSeparator { }
@@ -207,7 +209,7 @@ export component MenuWindow inherits Window {
         Menu {
             title: "Folder";
             MenuItem { title: "Get Mail for This Folder"; enabled: root.on("sync-folder"); activated => { Cmd.run("sync-folder", ""); } }
-            MenuItem { title: "Get All New Messages"; shortcut: @keys(F5); enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
+            MenuItem { title: "Get All New Messages" + Cmd.menu-key("F5"); enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
             MenuSeparator { }
             MenuItem { title: "New Folder…"; enabled: root.on("folder-new"); activated => { Cmd.run("folder-new", ""); } }
             MenuItem { title: "Rename Folder…"; enabled: root.on("folder-rename"); activated => { Cmd.run("folder-rename", ""); } }
@@ -239,18 +241,18 @@ export component MenuWindow inherits Window {
             MenuSeparator { }
             Menu {
                 title: "Mark";
-                MenuItem { title: "Read / Unread   (M)"; shortcut: root.mac ? @keys(Meta + M) : @keys(Control + M); enabled: root.on("toggle-read"); activated => { Cmd.run("toggle-read", ""); } }
+                MenuItem { title: (root.mac ? "Read / Unread" : "Read / Unread   (M)"); shortcut: root.mac ? @keys(Control + Shift + U) : @keys(Control + M); enabled: root.on("toggle-read"); activated => { Cmd.run("toggle-read", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "As Spam   (J)"; enabled: root.on("junk"); activated => { Cmd.run("junk", ""); } }
+                MenuItem { title: "As Spam" + root.local-key("J"); enabled: root.on("junk"); activated => { Cmd.run("junk", ""); } }
                 MenuItem { title: "Folder Read"; enabled: root.on("folder-read"); activated => { Cmd.run("folder-read", ""); } }
             }
             Menu {
                 title: "Tag";
                 for tag[i] in Shell.tags: MenuItem {
-                    title: tag; enabled: root.on("tag-" + (i + 1)); activated => { Cmd.run("tag-" + (i + 1), ""); }
+                    title: tag + (i < 9 ? root.local-key("\{i + 1}") : ""); enabled: root.on("tag-" + (i + 1)); activated => { Cmd.run("tag-" + (i + 1), ""); }
                 }
                 MenuSeparator { }
-                MenuItem { title: "Remove All Tags   (0)"; enabled: root.on("tag-0"); activated => { Cmd.run("tag-0", ""); } }
+                MenuItem { title: "Remove All Tags" + root.local-key("0"); enabled: root.on("tag-0"); activated => { Cmd.run("tag-0", ""); } }
             }
             MenuSeparator { }
             Menu {
@@ -271,13 +273,13 @@ export component MenuWindow inherits Window {
                 MenuItem { title: "Use Original Priority"; enabled: root.on("set-priority"); activated => { Cmd.run("set-priority", "original"); } }
             }
             MenuSeparator { }
-            MenuItem { title: "Archive   (A)"; enabled: root.on("archive"); activated => { Cmd.run("archive", ""); } }
+            MenuItem { title: "Archive" + root.local-key("A"); enabled: root.on("archive"); activated => { Cmd.run("archive", ""); } }
             MenuItem { title: "Move To…"; shortcut: @keys(Control + Shift + M); enabled: root.on("move"); activated => { Cmd.run("move", ""); } }
             MenuItem { title: "Copy To…"; enabled: root.on("copy"); activated => { Cmd.run("copy", ""); } }
             MenuItem { title: "Move Again"; shortcut: @keys(Control + Alt + M); enabled: root.on("move-again"); activated => { Cmd.run("move-again", ""); } }
             MenuItem { title: "Delete"; enabled: root.on("delete"); activated => { Cmd.run("delete", ""); } }
             MenuSeparator { }
-            MenuItem { title: "Mute Thread   (K)"; enabled: root.on("mute"); activated => { Cmd.run("mute", ""); } }
+            MenuItem { title: "Mute Thread" + root.local-key("K"); enabled: root.on("mute"); activated => { Cmd.run("mute", ""); } }
             MenuItem { title: "Block Sender…"; enabled: root.on("block"); activated => { Cmd.run("block", ""); } }
             MenuItem { title: "Add Sender to Address Book"; enabled: root.on("add-sender"); activated => { Cmd.run("add-sender", ""); } }
             MenuSeparator { }
@@ -289,7 +291,7 @@ export component MenuWindow inherits Window {
             title: "Tools";
             MenuItem { title: "Address Book"; shortcut: @keys(Control + Shift + B); enabled: root.on("address-book"); activated => { Cmd.run("address-book", ""); } }
             MenuItem { title: "Calendar"; shortcut: @keys(Control + Shift + C); enabled: root.on("calendar"); activated => { Cmd.run("calendar", ""); } }
-            MenuItem { title: "Tasks"; enabled: root.on("tasks"); activated => { Cmd.run("tasks", ""); } }
+            MenuItem { title: "Tasks"; shortcut: @keys(Control + Shift + T); enabled: root.on("tasks"); activated => { Cmd.run("tasks", ""); } }
             MenuItem { title: "Stored Files…"; enabled: root.on("stored-files"); activated => { Cmd.run("stored-files", ""); } }
             MenuSeparator { }
             MenuItem { title: "Rules…"; enabled: root.on("rules"); activated => { Cmd.run("rules", ""); } }

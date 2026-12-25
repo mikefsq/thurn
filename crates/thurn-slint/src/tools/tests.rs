@@ -20,6 +20,10 @@ fn shortcuts_are_listed_and_searchable() -> anyhow::Result<()> {
     let labels = || w.get_rows().iter().map(|r| r.label.to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>();
     assert_eq!(labels().len(), shortcuts::SHORTCUTS.iter().map(|(_, g)| g.len()).sum::<usize>());
     let field = s.labelled(&w, "Search shortcuts by action or key");
+    field.set_accessible_value("tasks");
+    s.settle();
+    assert!(labels().contains(&"Assign tags".to_owned()));
+    s.shot(&w, "shortcuts-tasks");
     field.set_accessible_value("REPLY all");
     assert_eq!(labels(), ["Reply all"]);
     assert_eq!(w.get_rows().row_data(0).unwrap().group, "Messages");
@@ -32,8 +36,14 @@ fn shortcuts_are_listed_and_searchable() -> anyhow::Result<()> {
     assert!(s.gui.frames.find::<ShortcutsWindow>().is_some());
     s.key(&w, slint::platform::Key::Escape, &[]);
     assert!(s.gui.frames.find::<ShortcutsWindow>().is_none());
-    #[cfg(target_os = "macos")]
-    assert_eq!(shortcuts::matching("new message")[0].1[0].0, "⌘N / ⌃N");
+    let mac = cfg!(target_os = "macos");
+    assert_eq!(shortcuts::matching("new message")[0].1[0].0, if mac { "⌘N" } else { "Ctrl+N" });
+    assert_eq!(shortcuts::matching("windows tasks")[0].1[0].0, if mac { "⇧⌘T" } else { "Ctrl+Shift+T" });
+    assert_eq!(shortcuts::matching("tasks organize")[0].1[0].0, if mac { "⇧⌘O" } else { "Ctrl+Shift+O" });
+    assert_eq!(shortcuts::matching("tasks assign tags")[0].1[0].0, "T");
+    assert!(!shortcuts::matching(if mac { "command new message" } else { "control new message" }).is_empty());
+    assert!(shortcuts::matching(if mac { "control new message" } else { "command new message" }).is_empty());
+    assert_eq!(shortcuts::matching("mark read or unread")[0].1[0].0, if mac { "⇧⌘U" } else { "Ctrl+M" });
     Ok(())
 }
 

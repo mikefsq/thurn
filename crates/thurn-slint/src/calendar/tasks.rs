@@ -63,7 +63,9 @@ pub fn fill(g: &Gui) {
         let refused = list.and_then(|c| t.check_change(c, TaskChange::SetDone(!t.done)).err());
         let can_delete = list.is_some_and(|c| t.check_change(c, TaskChange::Delete).is_ok());
         let due = t.due();
+        let (plan, work) = super::work::side(g, t);
         ui::SideTask {
+            plan, work,
             title: feed::line(&t.summary),
             done: t.done,
             cancelled: t.cancelled,
@@ -116,15 +118,24 @@ fn add(g: &Gui, title: &str) {
         Ok(c) => c,
         Err(e) => return super::status(g, &e.to_string()),
     };
-    let Ok(account) = g.cfg().pim_account(&calendar.account) else { return };
     let paths = g.paths.clone();
-    super::jobs::run(g, "Adding the task", move || {
-        thurn_mail::send::block_on(cal::create_task(&account, &paths, &calendar, &title, None))
-            .map(|_| format!("Added {title}")).map_err(|e| format!("{e:#}"))
+    let cfg = g.cfg();
+    let account = calendar.account.clone();
+    let remote = !calendar.is_local();
+    super::jobs::run_then(g, "Adding the task", move |g| {
+        if remote { g.calendar_sync.request_for(account); }
+        #[cfg(feature = "mail")]
+        crate::mail::shell::refresh_side(g, "tasks");
+    }, move || {
+        let edit = cal::TaskEdit { title: Some(title), ..Default::default() };
+        let flow = cal::Workflow { inbox: true, ..Default::default() };
+        cal::save_tasks(&paths, &cfg, &[cal::TaskAction::Create(calendar.task_list_id(), edit, flow)])
+            .map(|_| "Added to task Inbox".to_string()).map_err(|e| format!("{e:#}"))
     });
 }
 
 pub fn bind(g: &Gui, w: &ui::CalendarWindow) {
+    super::work::bind(g, w);
     let side = w.global::<ui::Side>();
     let at = |run: fn(&Gui, i32)| {
         let g = g.weak();
@@ -153,6 +164,9 @@ pub fn bind(g: &Gui, w: &ui::CalendarWindow) {
     };
     side.on_fill_tasks(plain(fill));
     side.on_create_list(plain(|g| dialogs::new_collection(g, true, CollectionKind::Tasks)));
+    #[cfg(feature = "tasks")]
+    side.on_capture(plain(|g| crate::tasks::capture_inbox(g, g.calendar.task_scope.get())));
+    #[cfg(not(feature = "tasks"))]
     side.on_capture(plain(|g| g.run("new-task", "")));
     side.on_open_tasks(plain(Gui::tasks_window));
 }

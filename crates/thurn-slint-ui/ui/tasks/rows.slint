@@ -1,5 +1,5 @@
 import { CheckBox, TextEdit, LineEdit, Button, ProgressIndicator } from "std-widgets.slint";
-import { Theme, Icons, Label, DimLabel, Icon, Line, ToolButton } from "../common/widgets.slint";
+import { Theme, Cmd, Icons, Label, DimLabel, Icon, Line, ToolButton } from "../common/widgets.slint";
 import { DropTarget, TaskDrag } from "outline-drag.slint";
 
 export enum RowKind { task, section, event, entry }
@@ -34,6 +34,9 @@ export struct TaskRow {
     badge: string,
     progress: string,
     progress-tip: string,
+    next-action: string,
+    next-tip: string,
+    task-due: DateMark,
     /// Below 0 hides the bar.
     ratio: float,
     notes: bool,
@@ -56,6 +59,7 @@ export struct TaskRow {
 
 export global Outline {
     in property <[TaskRow]> rows;
+    in property <string> completion-key-target;
     in property <int> cursor: -1;
     /// Lower left of the cursor row in the window.
     in-out property <length> cursor-x;
@@ -69,6 +73,10 @@ export global Outline {
     /// Tags filter through the search field, which Review turns off.
     in property <bool> can-search: true;
     in property <string> empty;
+    in property <bool> inbox-clear;
+    in property <bool> waiting-clear;
+    in property <bool> projects-clear;
+    in property <int> inbox-count;
     /// Row at the top of the view, and how far it is scrolled out.
     in-out property <int> top;
     in-out property <length> top-offset;
@@ -87,12 +95,28 @@ export global Outline {
 
     in property <[string]> menu;
     callback press(row: int);
+    // Both the Actions menu and the row menu show the outline's keys.
+    public pure function menu-title(label: string) -> string {
+        if (label == "Assign Project…") { return label + Cmd.menu-key("P"); }
+        if (label == "Assign Tags…") { return label + Cmd.menu-key("T"); }
+        if (label == "Add Below") { return label + Cmd.menu-key(@keys(Return).to-string()); }
+        if (label == "Add Subtask") { return label + Cmd.menu-key(@keys(Shift + Return).to-string()); }
+        if (label == "Edit Title") { return label + Cmd.menu-key("F2"); }
+        if (label == "Paste as Tasks…") { return label + Cmd.menu-key(@keys(Control + V).to-string()); }
+        if (label == "Flag" || label == "Remove Flag" || label == "Toggle Flag") { return label + Cmd.menu-key("F"); }
+        if (label == "Set Plan…") { return label + Cmd.menu-key(@keys(Shift + P).to-string()); }
+        if (label == "Set Deadline…") { return label + Cmd.menu-key("D"); }
+        if (label == "Delete…" || label == "Delete and Promote Children…") { return label + Cmd.menu-key(@keys(Delete).to-string()); }
+        if (label == "Complete" || label == "Reopen" || label == completion-key-target) { return label + Cmd.menu-key(@keys(Control + Return).to-string()); }
+        return label;
+    }
     callback click(row: int, control: bool, shift: bool);
     callback activate(row: int);
     callback open-menu(row: int) -> bool;
     callback menu-run(item: int);
     callback toggle-done(row: int, done: bool);
     callback toggle-children(row: int);
+    callback project-action(row: int, deadline: bool);
     callback tag(row: int, tag: string);
     callback mail(row: int);
     callback date(row: int, planned: bool, x: length, y: length);
@@ -185,26 +209,53 @@ component DateButton inherits HorizontalLayout {
     in property <int> line;
     in property <bool> writable;
     in property <brush> ink;
-    in property <bool> selected;
     callback clicked(x: length, y: length);
-    alignment: end;
+    in property <bool> leading;
+    alignment: leading ? LayoutAlignment.start : LayoutAlignment.end;
     button := MiniButton {
         line: root.line;
         text: root.mark.text;
         tip: root.mark.tip;
         enabled: root.writable;
-        tint: root.selected ? root.ink : root.mark.tone == MarkTone.late ? Theme.error : root.mark.tone == MarkTone.today ? Theme.warning : root.ink;
+        tint: root.mark.tone == MarkTone.late ? Theme.error : root.mark.tone == MarkTone.today ? Theme.warning : root.ink;
         clicked => { root.clicked(self.absolute-position.x, self.absolute-position.y + self.height); }
     }
 }
 
+component TaskDates inherits VerticalLayout {
+    in property <TaskRow> task;
+    in property <int> index;
+    in property <brush> ink;
+    in property <bool> leading;
+    if task.task-due.text != "": MiniButton {
+        line: root.index;
+        text: task.task-due.text;
+        tip: task.task-due.tip;
+        tint: task.task-due.tone == MarkTone.late ? Theme.error : task.task-due.tone == MarkTone.today ? Theme.warning : Theme.accent;
+        clicked => { Outline.project-action(root.index, true); }
+    }
+    alignment: center;
+    if task.due.text != "": DateButton {
+        leading: root.leading; line: root.index; mark: task.due; writable: task.writable; ink: root.ink;
+        clicked(x, y) => { Outline.date(root.index, false, x, y); }
+    }
+    if task.planned.text != "": DateButton {
+        leading: root.leading; line: root.index; mark: task.planned; writable: task.writable; ink: Theme.dim;
+        clicked(x, y) => { Outline.date(root.index, true, x, y); }
+    }
+}
+
 component TaskLine inherits HorizontalLayout {
+    in property <bool> tight;
+    property <bool> dated: task.due.text != "" || task.planned.text != "" || task.task-due.text != "";
+    in property <bool> show-plan;
     in property <TaskRow> task;
     in property <int> index;
     in property <brush> ink: Theme.foreground;
-    property <brush> soft: task.selected ? ink : Theme.dim;
+    property <bool> inbox: Outline.inbox-count > 0;
+    property <brush> soft: Theme.dim;
     spacing: 5px;
-    if task.tree: VerticalLayout {
+    if task.tree && !inbox: VerticalLayout {
         alignment: center;
         MiniButton {
             line: root.index;
@@ -221,8 +272,6 @@ component TaskLine inherits HorizontalLayout {
         Rectangle {
             width: check.preferred-width;
             height: check.preferred-height;
-            // The box must stand out from the selection.
-            if task.selected && !task.done: Rectangle { x: (parent.width - self.width) / 2; width: 18px; height: 18px; border-radius: 3px; background: Theme.background; }
             check := CheckBox {
                 enabled: task.can-check && !Outline.busy;
                 checked: task.done;
@@ -256,7 +305,8 @@ component TaskLine inherits HorizontalLayout {
                 width: 100%;
                 text: task.title;
                 color: task.dim ? root.soft : root.ink;
-                font-weight: task.project ? 700 : 400;
+                font-weight: task.project ? 700 : !Outline.compact ? 600 : 400;
+                font-size: !Outline.compact ? Theme.font * 1.08 : Theme.font;
             }
             if task.done: Rectangle {
                 x: 0;
@@ -267,11 +317,33 @@ component TaskLine inherits HorizontalLayout {
             min-width: 40px;
             height: title.preferred-height;
         }
-        if task.info != "" || task.tags.length > 0: HorizontalLayout {
+        if task.next-action != "": Rectangle {
+            height: Theme.font * 1.5;
+            min-width: 0px;
+            HorizontalLayout {
+                x: -4px;
+                width: parent.width + 4px;
+                alignment: start;
+                MiniButton {
+                    line: root.index;
+                    text: task.next-action;
+                    tip: task.next-tip;
+                    tint: Theme.accent;
+                    clicked => { Outline.project-action(root.index, false); }
+                }
+            }
+        }
+        if root.dated && root.tight: TaskDates { task: root.task; index: root.index; ink: root.ink; leading: true; }
+        if task.info != "" || (!root.tight && task.tags.length > 0): HorizontalLayout {
             spacing: 5px;
             alignment: start;
-            if task.info != "": Label { text: task.info; font-size: Theme.small; color: root.soft; }
+            if root.inbox && task.stripe.alpha > 0: VerticalLayout {
+                alignment: center;
+                Rectangle { width: 7px; height: 7px; border-radius: 4px; background: task.stripe; }
+            }
+            if task.info != "": Label { text: task.info; font-size: Theme.small; color: root.soft; min-width: 0px; }
             for tag in task.tags: MiniButton {
+                visible: !root.tight;
                 line: root.index;
                 text: tag;
                 tip: "Filter by \{tag}";
@@ -283,8 +355,8 @@ component TaskLine inherits HorizontalLayout {
             }
         }
     }
-    if task.side-info != "": Label { text: task.side-info; font-size: Theme.small; color: root.soft; max-width: Theme.font * 8; }
-    if task.progress != "": VerticalLayout {
+    if !root.tight && task.side-info != "": Label { text: task.side-info; font-size: Theme.small; color: root.soft; max-width: Theme.font * 8; }
+    if !root.tight && task.progress != "": VerticalLayout {
         alignment: center;
         spacing: 1px;
         Rectangle {
@@ -309,17 +381,17 @@ component TaskLine inherits HorizontalLayout {
         alignment: center;
         MiniButton { line: root.index; icon: Icons.mail-read; tip: "Open original email"; tint: root.ink; clicked => { Outline.mail(root.index); } }
     }
-    if task.due.text != "" || task.planned.text != "": VerticalLayout {
+    if task.selected && task.writable && !task.done && !Outline.compact && task.due.text == "" && task.task-due.text == "" && task.planned.text == "" && root.show-plan: VerticalLayout {
         alignment: center;
-        if task.due.text != "": DateButton {
-            line: root.index; mark: task.due; writable: task.writable; ink: root.ink; selected: task.selected;
-            clicked(x, y) => { Outline.date(root.index, false, x, y); }
-        }
-        if task.planned.text != "": DateButton {
-            line: root.index; mark: task.planned; writable: task.writable; ink: root.ink; selected: task.selected;
-            clicked(x, y) => { Outline.date(root.index, true, x, y); }
+        MiniButton {
+            line: root.index;
+            text: "Plan…";
+            tip: "Choose a day to work on this task";
+            tint: Theme.accent;
+            clicked => { Outline.date(root.index, true, self.absolute-position.x, self.absolute-position.y + self.height); }
         }
     }
+    if root.dated && !root.tight: TaskDates { task: root.task; index: root.index; ink: root.ink; }
     VerticalLayout {
         alignment: center;
         MiniButton {
@@ -327,7 +399,7 @@ component TaskLine inherits HorizontalLayout {
             icon: task.flag == 1 ? Icons.starred : Icons.non-starred;
             tip: task.flag-tip;
             enabled: task.writable;
-            tint: task.selected ? root.ink : task.flag > 0 ? Theme.warning : Theme.dim;
+            tint: task.flag > 0 ? Theme.warning : Theme.dim;
             clicked => { Outline.flag(root.index); }
         }
     }
@@ -364,6 +436,7 @@ component EntryEditor inherits VerticalLayout {
             horizontal-stretch: 1;
             focus-on-click: false;
             capture-key-pressed(event) => {
+                if (event.modifiers.meta) { return reject; }
                 if (event.text == Key.Escape) { Outline.cancel(); return accept; }
                 if (event.text == Key.Return && !event.modifiers.shift) {
                     Outline.entry-save(!event.modifiers.control);
@@ -388,7 +461,7 @@ component EntryEditor inherits VerticalLayout {
         }
         VerticalLayout {
             alignment: start;
-            ToolButton { text: Outline.entry-add; tip: "Save and finish (Ctrl+S)"; primary: true; enabled: Outline.entry-ok && !Outline.busy; clicked => { Outline.entry-save(false); } }
+            ToolButton { text: Outline.entry-add; tip: "Save and finish (\{@keys(Control + S).to-string()})"; primary: true; enabled: Outline.entry-ok && !Outline.busy; clicked => { Outline.entry-save(false); } }
         }
         VerticalLayout {
             alignment: start;
@@ -414,7 +487,8 @@ export component OutlineRow inherits Rectangle {
     accessible-expandable: task.children;
     accessible-expanded: task.children && !task.collapsed;
 
-    background: task.selected ? Theme.selected : touch.has-hover && task.kind != RowKind.entry ? Theme.hover : transparent;
+    property <bool> inbox: Outline.inbox-count > 0;
+    background: task.selected ? Theme.invite-fill : touch.has-hover && task.kind != RowKind.entry ? Theme.hover : transparent;
 
     drop := DropTarget {
         target: root.target;
@@ -439,14 +513,19 @@ export component OutlineRow inherits Rectangle {
             double-clicked => { if (root.is-task) { Outline.activate(root.index); } }
         }
         HorizontalLayout {
-            if root.is-task: Rectangle { width: root.task.stripe.alpha > 0 ? 4px : 0px; background: root.task.stripe; }
+            if root.is-task: Rectangle {
+                width: root.inbox || root.task.stripe.alpha > 0 ? 4px : 0px;
+                background: root.inbox ? (root.task.selected ? Theme.accent : transparent) : root.task.stripe;
+            }
             if root.is-task && !root.task.editing: TaskLine {
                 task: root.task;
                 index: root.index;
-                ink: root.task.selected ? Theme.on-selected : Theme.foreground;
-                padding-top: Outline.compact ? 1px : 5px;
-                padding-bottom: Outline.compact ? 1px : 5px;
-                padding-left: root.task.indent * 1px;
+                ink: Theme.foreground;
+                tight: root.width - self.padding-left < 380px;
+                show-plan: root.width > 380px;
+                padding-top: Outline.compact ? 1px : 9px;
+                padding-bottom: self.padding-top;
+                padding-left: min(root.task.indent * 1px, root.width * 0.25);
                 padding-right: 14px;
             }
             if root.task.editing: TitleEditor { }
@@ -472,7 +551,7 @@ export component OutlineRow inherits Rectangle {
     }
     if touch.has-hover && root.task.tip != "" && !TaskDrag.active: Rectangle { Tooltip { text: @markdown("\{root.task.tip}"); } }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.ink.with-alpha(0.05); }
-    if root.list-focus && Outline.cursor == root.index: Rectangle { border-width: 1px; border-color: root.task.selected ? Theme.on-selected : Theme.accent; }
+    if root.list-focus && Outline.cursor == root.index: Rectangle { border-width: 1px; border-color: Theme.accent; }
     if root.marked && TaskDrag.side == 3: Rectangle { border-width: 2px; border-color: Theme.drop; background: Theme.drop.with-alpha(0.14); }
     if root.marked && TaskDrag.side < 3 && TaskDrag.side > 0: Rectangle {
         x: TaskDrag.indent;

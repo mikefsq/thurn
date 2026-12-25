@@ -1,5 +1,5 @@
 //! Day and week views: hours grid and drags.
-use super::{feed::{self, between, midnight, today}, ui};
+use super::{feed::{self, between, midnight, today}, ui, work};
 use crate::Gui;
 use jiff::{SignedDuration, ToSpan, civil::{Date, Time}};
 use slint::{Color, ComponentHandle, ModelRc, VecModel};
@@ -19,17 +19,27 @@ pub fn show(g: &Gui, cal: &ui::Cal<'_>, days: Vec<Date>) {
             .filter(|o| o.start.date() <= day && o.end > midnight(g, day)).map(|o| feed::chip(g, o)))),
         ..Default::default()
     }))));
+    work::busy(g, all_day.iter().chain(&timed).filter(|o| o.busy).map(|o| (o.start.instant, o.end.instant)));
     let mut boxes = Vec::new();
     for (column, &day) in days.iter().enumerate() {
         let (from, to) = (midnight(g, day), midnight(g, day + 1.day()));
         let parts: Vec<&Occurrence> = timed.iter().filter(|o| o.start < to && (o.end > from || o.start >= from)).collect();
-        let spans: Vec<_> = parts.iter().map(|o| (wall_minutes(o.start.max(from), day), wall_minutes(o.end.min(to), day))).collect();
+        let mut spans: Vec<_> = parts.iter().map(|o| (wall_minutes(o.start.max(from), day), wall_minutes(o.end.min(to), day))).collect();
+        let blocks = work::blocks(g, day);
+        spans.extend(blocks.iter().map(|(start, end, _)| (*start, *end)));
         for (k, start, end, lane, lanes) in day_layout(&spans) {
+            if k >= parts.len() {
+                boxes.push(ui::Timed {
+                    day: column as i32, start: start as i32, end: end as i32, lane: lane as i32, lanes: lanes as i32,
+                    ..blocks[k - parts.len()].2.clone()
+                });
+                continue;
+            }
             let chip = feed::chip(g, parts[k]);
             boxes.push(ui::Timed {
                 id: chip.id, day: column as i32, start: start as i32, end: end as i32, lane: lane as i32, lanes: lanes as i32,
                 title: chip.title, time: chip.time, place: feed::line(&parts[k].location), tip: chip.tip, colour: chip.colour,
-                can_move: chip.can_move, can_add: chip.can_add,
+                conflict: false, can_move: chip.can_move, can_add: chip.can_add,
             });
         }
     }
@@ -56,10 +66,14 @@ pub fn clock(g: &Gui, cal: &ui::Cal<'_>) {
     cal.set_now_label(now.strftime(hm()).to_string().into());
 }
 
-fn snap(minute: i32) -> i64 { i64::from(minute).clamp(0, 24 * 60 - SNAP) / SNAP * SNAP }
+pub(super) fn snap(minute: i32) -> i64 { i64::from(minute).clamp(0, 24 * 60 - SNAP) / SNAP * SNAP }
 
 pub fn grab(g: &Gui, id: i32, resize: bool, day: i32, minute: i32) {
     let at = snap(minute);
+    g.calendar.drag.take();
+    g.calendar.ghost.take();
+    work::cancel(g);
+    if id < -1 { return work::grab(g, id, at, day); }
     let drag = match feed::shown(g, id) {
         Some(o) if feed::read_only(g, o.calendar) => None,
         Some(occ) if resize => Some(Drag::Resize { occ }),
@@ -71,6 +85,7 @@ pub fn grab(g: &Gui, id: i32, resize: bool, day: i32, minute: i32) {
 }
 
 pub fn drag_to(g: &Gui, cal: &ui::Cal<'_>, day: i32, minute: i32) {
+    if work::drag(g, cal, day, snap(minute)) { return; }
     let Some(drag) = g.calendar.drag.borrow().clone() else { return };
     let calendar = match &drag {
         Drag::Move { occ, .. } | Drag::Resize { occ } => Some(occ.calendar),
@@ -93,10 +108,12 @@ pub fn drag_to(g: &Gui, cal: &ui::Cal<'_>, day: i32, minute: i32) {
 pub fn cancel(g: &Gui, cal: &ui::Cal<'_>) {
     g.calendar.drag.take();
     g.calendar.ghost.take();
+    work::cancel(g);
     cal.set_shadow(Default::default());
 }
 
 pub fn release(g: &Gui, cal: &ui::Cal<'_>) {
+    if work::release(g, cal) { return; }
     let (drag, ghost) = (g.calendar.drag.take(), g.calendar.ghost.take());
     cal.set_shadow(Default::default());
     let (Some(drag), Some(ghost)) = (drag, ghost) else { return };

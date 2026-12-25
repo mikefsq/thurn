@@ -49,6 +49,11 @@ pub fn redraw(g: &Gui) {
         }
         ui::View::Day => { heading(part(anchor, "%-d %B"), part(anchor, "%Y   %A")); timeline::show(g, &cal, vec![anchor]); }
     }
+    // A refresh can renumber the drawn events while the editor stays open.
+    if let Some(form) = super::editor::current(g).filter(|f| f.attached())
+        && let Some((_, event)) = &form.existing {
+        cal.set_editing(super::popover::target(g, event, cal.get_editing()));
+    }
 }
 
 /// Dates of matching events within ten years. Coming ones first, then the past from the newest.
@@ -95,7 +100,10 @@ fn choose_day(g: &Gui, index: i32) {
     super::sidebar::show_mini(g, day);
 }
 
-fn open(g: &Gui, id: i32) { if let Some(o) = feed::shown(g, id) { super::editor::open(g, &o); } }
+fn open(g: &Gui, id: i32) {
+    if id < -1 { super::work::open(g, id); }
+    else if let Some(o) = feed::shown(g, id) { super::editor::open(g, &o, id); }
+}
 
 fn drop_target(g: &Gui, data: &DataTransfer, index: i32) -> Option<(Occurrence, Date)> {
     let id = data.user_data()?.downcast::<Dragged>().ok()?.0;
@@ -154,6 +162,7 @@ pub fn bind(g: &Gui, window: &ui::CalendarWindow) {
         move |index| if let Some(g) = g.upgrade() { run(&g, index); }
     };
     cal.on_open(day(open));
+    super::popover::bind(window);
     cal.on_copy(day(|g, id| {
         g.calendar.copied.replace(feed::shown(g, id));
         if let Some(w) = window::screen(g) { w.global::<ui::Cal>().set_can_paste(true); }

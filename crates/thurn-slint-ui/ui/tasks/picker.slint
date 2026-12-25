@@ -87,7 +87,7 @@ export component PickerPopup inherits Rectangle {
                     }
                     if !TaskPicker.project: TipButton {
                         text: "Apply Tags";
-                        tip: "Keep other tags unchanged (Ctrl+Return)";
+                        tip: "Keep other tags unchanged (\{@keys(Control + Return).to-string()})";
                         clicked => { TaskPicker.apply(); }
                     }
                 }

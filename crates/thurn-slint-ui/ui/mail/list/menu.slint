@@ -8,14 +8,14 @@ export component RowMenuArea inherits Rectangle {
     area := ContextMenuArea {
         enabled: false;
         Menu {
-            MenuItem { title: "Reply"; activated => { Cmd.run("reply", ""); } }
-            MenuItem { title: "Reply All"; activated => { Cmd.run("reply-all", ""); } }
-            MenuItem { title: "Forward"; activated => { Cmd.run("forward", ""); } }
+            MenuItem { title: "Reply" + Cmd.menu-key(@keys(Control + R).to-string()); activated => { Cmd.run("reply", ""); } }
+            MenuItem { title: "Reply All" + Cmd.menu-key(@keys(Control + Shift + R).to-string()); activated => { Cmd.run("reply-all", ""); } }
+            MenuItem { title: "Forward" + Cmd.menu-key(@keys(Control + L).to-string()); activated => { Cmd.run("forward", ""); } }
             MenuSeparator { }
-            MenuItem { title: "Move To…"; activated => { Cmd.run("move", ""); } }
+            MenuItem { title: "Move To…" + Cmd.menu-key(@keys(Control + Shift + M).to-string()); activated => { Cmd.run("move", ""); } }
             MenuItem { title: "Copy To…"; activated => { Cmd.run("copy", ""); } }
-            MenuItem { title: "Archive"; activated => { Cmd.run("archive", ""); } }
-            MenuItem { title: "Move to Spam"; activated => { Cmd.run("junk", ""); } }
+            MenuItem { title: "Archive" + Cmd.menu-key("A"); activated => { Cmd.run("archive", ""); } }
+            MenuItem { title: "Move to Spam" + Cmd.menu-key("J"); activated => { Cmd.run("junk", ""); } }
             MenuItem { title: "Delete"; activated => { Cmd.run("delete", ""); } }
             MenuSeparator { }
             if Messages.menu.read != "": MenuItem { title: Messages.menu.read; activated => { Cmd.run("mark-selection-read", ""); } }
@@ -26,9 +26,9 @@ export component RowMenuArea inherits Rectangle {
                 title: "Organize";
                 Menu {
                     title: "Tag";
-                    for tag[i] in Messages.menu.tags: MenuItem { title: tag; activated => { Cmd.run("tag-\{i + 1}", ""); } }
+                    for tag[i] in Messages.menu.tags: MenuItem { title: tag + (i < 9 ? Cmd.menu-key("\{i + 1}") : ""); activated => { Cmd.run("tag-\{i + 1}", ""); } }
                     MenuSeparator { }
-                    MenuItem { title: "Remove All Tags   (0)"; activated => { Cmd.run("tag-0", ""); } }
+                    MenuItem { title: "Remove All Tags" + Cmd.menu-key("0"); activated => { Cmd.run("tag-0", ""); } }
                 }
                 MenuSeparator { }
                 Menu {
@@ -36,7 +36,7 @@ export component RowMenuArea inherits Rectangle {
                     for flag in Marks.flags: MenuItem { title: flag.name; icon: flag.icon; activated => { Cmd.run("flag-color", flag.name); } }
                     MenuSeparator { }
                     MenuItem { title: "Clear Flag"; activated => { Cmd.run("flag-color", "clear"); } }
-                    MenuItem { title: "Toggle Flag"; activated => { Cmd.run("toggle-flag", ""); } }
+                    MenuItem { title: "Toggle Flag" + Cmd.menu-key(@keys(Control + J).to-string()); activated => { Cmd.run("toggle-flag", ""); } }
                 }
                 Menu {
                     title: "Set Priority";
@@ -49,7 +49,7 @@ export component RowMenuArea inherits Rectangle {
                 MenuSeparator { }
                 MenuItem { title: "Create Task from Message…"; enabled: Messages.menu.known; activated => { Messages.menu-action("task"); } }
                 MenuItem { title: "Create Rule from Message…"; enabled: Messages.menu.known; activated => { Messages.menu-action("rule"); } }
-                MenuItem { title: "Mute Thread"; activated => { Cmd.run("mute", ""); } }
+                MenuItem { title: "Mute Thread" + Cmd.menu-key("K"); activated => { Cmd.run("mute", ""); } }
                 MenuItem { title: "Block Sender…"; activated => { Cmd.run("block", ""); } }
             }
             if Messages.menu.scan != ScanMenu.none: Menu {
@@ -60,16 +60,16 @@ export component RowMenuArea inherits Rectangle {
             }
             Menu {
                 title: "More";
-                MenuItem { title: "Reply to List"; activated => { Cmd.run("reply-list", ""); } }
+                MenuItem { title: "Reply to List" + Cmd.menu-key(@keys(Control + Shift + L).to-string()); activated => { Cmd.run("reply-list", ""); } }
                 MenuItem { title: "Forward as Attachment"; activated => { Cmd.run("forward-attached", ""); } }
                 MenuItem { title: "Redirect…"; activated => { Cmd.run("redirect", ""); } }
-                MenuItem { title: "Edit as New / Edit Draft"; activated => { Cmd.run("edit-new", ""); } }
+                MenuItem { title: "Edit as New / Edit Draft" + Cmd.menu-key(@keys(Control + E).to-string()); activated => { Cmd.run("edit-new", ""); } }
                 MenuSeparator { }
                 MenuItem { title: "Open in Browser"; activated => { Cmd.run("browser", ""); } }
-                MenuItem { title: "Message Source"; activated => { Cmd.run("source", ""); } }
+                MenuItem { title: "Message Source" + Cmd.menu-key(@keys(Control + U).to-string()); activated => { Cmd.run("source", ""); } }
                 MenuSeparator { }
-                MenuItem { title: "Save As…"; activated => { Cmd.run("save-messages", ""); } }
-                MenuItem { title: "Print…"; activated => { Cmd.run("print", ""); } }
+                MenuItem { title: "Save As…" + Cmd.menu-key(@keys(Control + S).to-string()); activated => { Cmd.run("save-messages", ""); } }
+                MenuItem { title: "Print…" + Cmd.menu-key(@keys(Control + P).to-string()); activated => { Cmd.run("print", ""); } }
             }
         }
     }
