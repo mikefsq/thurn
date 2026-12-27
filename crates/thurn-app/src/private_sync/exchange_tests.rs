@@ -163,10 +163,24 @@ fn all_areas_roundtrip_without_provider_data_or_local_ids() -> Result<()> {
     p.save(&a.db)?;
     let mut stale = Prefs::load(&b.db)?;
     let row = a.db.row(1)?.unwrap();
+    let source = calendar::MailSource::capture(&a.db, &row)?;
+    let sharing = LinkSharing::for_message(&a.db, &a.app.cfg(), &source);
+    assert!(sharing.notice(true).contains("Sync"));
+    assert!(
+        LinkSharing::Private { local_tasks: false }
+            .notice(true)
+            .contains("this device")
+    );
+    let no_id = calendar::MailSource::from_reference("first".into(), String::new(), 0);
+    assert!(
+        LinkSharing::for_message(&a.db, &a.app.cfg(), &no_id)
+            .notice(false)
+            .contains("this device")
+    );
     let w = calendar::Workflow {
         project: true,
         flagged: true,
-        source: Some(calendar::MailSource::capture(&a.db, &row)?),
+        source: Some(source),
         meeting: Some(calendar::MeetingDeadline {
             calendar: id,
             uid: "event".into(),
@@ -217,6 +231,51 @@ query="is:flagged"
             lists[0].preference_key()
         ),
     )?;
+    // A single backup restores the account document and dependent records
+    // without joining the live history or copying the source's SQLite IDs.
+    {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            config_file: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+        };
+        let db = Store::open(&paths)?;
+        db.upsert_calendar("other", "unrelated", "Other", "", true, false)?;
+        let bytes = crate::accounts::encrypted_snapshot(&a.app.paths, &a.db, pass)?;
+        // A missing area must fail preview. A bad later record must roll back
+        // previously inserted task lists and contacts and leave no config.
+        let mut broken: Value = serde_json::from_slice(&secrets::open_backup(pass, &bytes)?)?;
+        let areas = broken["sync"]["areas"].as_object_mut().unwrap();
+        areas.remove("mail");
+        let seal = |v: &Value| secrets::seal_backup(pass, &serde_json::to_vec(v).unwrap());
+        assert!(crate::accounts::review_setup(&paths, &seal(&broken)?, pass).is_err());
+        broken["sync"]["areas"]["mail"] = serde_json::json!({"threads": "invalid"});
+        let invalid = crate::accounts::review_setup(&paths, &seal(&broken)?, pass)?;
+        assert!(invalid.install(&paths, false).is_err());
+        assert!(!paths.config_file.exists());
+        assert!(db.cards(None)?.is_empty() && db.events(None)?.is_empty());
+
+        let review = crate::accounts::review_setup(&paths, &bytes, pass)?;
+        assert!(review.includes_sync());
+        let (cfg, _) = review.install(&paths, false)?;
+        assert_eq!(cfg.accounts[0].user(), "first");
+        assert_eq!(cfg.signatures[0].text, "Secret signature");
+        assert_eq!(cfg.subscriptions[0].name, "Holidays");
+        assert!(db.is_vip("vip@example.org")? && db.is_blocked("junk@example.org")?);
+        assert_eq!(db.cards(None)?.len(), 1);
+        assert_eq!(db.events(None)?.len(), 1);
+        let restored = calendar::visible_calendars(&db, &cfg)?;
+        assert_eq!(restored.len(), 1);
+        assert_ne!(restored[0].id, id);
+        assert!(!restored[0].visible);
+        assert_eq!(
+            cfg.calendar.default_task_list,
+            Some(restored[0].preference_key())
+        );
+        let task = calendar::task_items(&db, &restored)?.remove(0);
+        assert!(task.workflow.flagged && task.workflow.source.is_some());
+        assert!(selection(&db)?.is_none());
+    }
     now(&a.app.paths)?;
     {
         let server = bucket.lock().unwrap();
@@ -479,20 +538,19 @@ fn recovery_snapshots_are_opt_in_reviewed_and_independent_of_history() -> Result
     a.db.set_vip("person@example.org", true)?;
     now(paths)?;
     assert!(snapshots(paths, services, None)?.is_empty());
-    opts.automatic = true;
     let events = std::cell::RefCell::new(Vec::new());
     let report = |event| events.borrow_mut().push(event);
     enable_with_progress(paths, "Storage", false, opts, pass, &report)?;
+    // Old enrollments may still have the retired daily snapshot flag set.
+    let mut legacy: Value = checks::read(&a.db, ENROLLMENT)?;
+    legacy["extra"]["automatic"] = true.into();
+    legacy["extra"]["account_backup"] = true.into();
+    checks::write(&a.db, ENROLLMENT, &legacy)?;
     sync_with_progress(paths, &storage.id, services, false, &report)?;
     assert_eq!(
         events.take(),
         [
             Progress::Checking {
-                area: "annotations",
-                current: 1,
-                total: 1
-            },
-            Progress::Backup {
                 area: "annotations",
                 current: 1,
                 total: 1
@@ -517,31 +575,41 @@ fn recovery_snapshots_are_opt_in_reviewed_and_independent_of_history() -> Result
             }
         ]
     );
-    let key = format!(
-        "{ENROLLMENT}.{}.annotations.backup",
-        enrolled(&a.db)?.unwrap().target
-    );
-    let mut saved: Value = checks::read(&a.db, &key)?;
-    saved["checked"] = 0.into();
-    checks::write(&a.db, &key, &saved)?;
-    now(paths)?;
+    assert!(snapshots(paths, services, None)?.is_empty());
+    assert_eq!(backup(paths, services, None)?, 1);
     let names = snapshots(paths, services, None)?;
     assert_eq!(names.len(), 1);
     let name = &names[0];
     let remote = storage.open(paths)?;
-    assert!(block_on(remote.list_settings_backups())?.is_empty());
+    assert_eq!(block_on(remote.list_settings_backups())?, names);
     assert!(
-        !String::from_utf8_lossy(&block_on(remote.snapshot(name))?).contains("person@example.org")
+        !String::from_utf8_lossy(&block_on(remote.settings_backup(name))?)
+            .contains("person@example.org")
     );
     assert!(preview(paths, services, None, "../settings.backup").is_err());
     a.db.set_vip("person@example.org", false)?;
     now(paths)?;
+    // Desktop restore stops the mail engine before replacing the profile.
+    a.hold_commands();
+    let original = std::fs::read_to_string(&paths.config_file)?;
+    std::fs::write(
+        &paths.config_file,
+        original.replace("first@example.org", "changed@example.org"),
+    )?;
     let review = preview(paths, services, None, name)?;
-    assert_eq!(review.changes, 1);
+    assert!(review.detail.contains("sync records"));
     assert!(!a.db.is_vip("person@example.org")?);
     a.db.set_muted(&["new".into()], true)?;
-    assert!(restore(paths, services, None, review).is_err());
+    assert!(
+        restore(paths, services, None, review)
+            .unwrap_err()
+            .to_string()
+            .contains("changed after preview")
+    );
+    assert!(std::fs::read_to_string(&paths.config_file)?.contains("changed@example.org"));
+    assert!(!a.db.is_vip("person@example.org")?);
     restore(paths, services, None, preview(paths, services, None, name)?)?;
+    assert!(std::fs::read_to_string(&paths.config_file)?.contains("first@example.org"));
     assert!(a.db.is_vip("person@example.org")?);
     assert!(a.db.is_muted("new")?);
     run(paths, services, false, None)?;
@@ -549,12 +617,6 @@ fn recovery_snapshots_are_opt_in_reviewed_and_independent_of_history() -> Result
     assert_eq!(backup(paths, services, None)?, 1);
     delete_snapshot(paths, services, None, name)?;
     assert_eq!(snapshots(paths, services, None)?.len(), 1);
-    assert!(set_daily(paths, "unrelated", true, true).is_err());
-    set_daily(paths, &storage.id, true, true)?;
-    let selected = selection(&a.db)?.unwrap();
-    assert!(
-        selected.extra.automatic && selected.extra.account_backup && selected.extra.annotations
-    );
     now(paths)?;
     now(paths)?;
     let account = block_on(remote.list_settings_backups())?;
@@ -570,13 +632,10 @@ fn recovery_snapshots_are_opt_in_reviewed_and_independent_of_history() -> Result
             .plain_passwords()
             .is_empty()
     );
-    assert!(backup_status(&a.db, services, false)?.contains("Account settings backed up"));
-    set_daily(paths, &storage.id, true, false)?;
-    assert!(!selection(&a.db)?.unwrap().extra.account_backup);
-    assert_eq!(
-        backup_with_progress(paths, services, None, BackupScope::Both, &report)?,
-        2
-    );
+    assert_eq!(bundle["version"], 5);
+    assert!(bundle["sync"]["areas"]["annotations"].is_object());
+    assert!(backup_status(&a.db)?.contains("Last verified backup"));
+    assert_eq!(backup_with_progress(paths, services, None, &report)?, 1);
     assert_eq!(block_on(remote.list_settings_backups())?.len(), 2);
     assert_eq!(snapshots(paths, services, None)?.len(), 2);
     opts.task_details = Some(true);
@@ -585,6 +644,28 @@ fn recovery_snapshots_are_opt_in_reviewed_and_independent_of_history() -> Result
     assert!(status(paths)?.contains("tasks, links"));
     opts.task_details = Some(false);
     assert!(enable_selected(paths, "Storage", false, opts, pass).is_err());
+
+    let review = review_full_setup(paths, &storage.id, pass, &|_| {})?;
+    assert!(!selection(&a.db)?.unwrap().extra.profiles);
+    let choices = review.choices();
+    review.confirm(paths, &choices)?;
+    let full = enrolled(&a.db)?.unwrap();
+    assert_eq!(
+        full.areas(Services::ALL, false),
+        [
+            "profiles",
+            "mail",
+            "annotations",
+            "preferences",
+            "contacts",
+            "local-tasks",
+            "subscriptions",
+            "calendar",
+            "visibility",
+            "tasks",
+            "links"
+        ]
+    );
     Ok(())
 }
 
@@ -635,7 +716,10 @@ fn review_matches_case_insensitively_and_binds_only_after_confirmation() -> Resu
     let choices = initial.choices();
     initial.confirm(&a.app.paths, &choices)?;
     // Simulate an enrolled older client whose scope was based on the exact spelling.
-    let key = format!("{ENROLLMENT}.{}.bindings", storage.key(&a.app.paths));
+    let key = format!(
+        "{ENROLLMENT}.{}.bindings",
+        profile_target(&storage, &a.app.paths, DEFAULT_PROFILE)?
+    );
     a.db.set_state("", &key, None)?;
     a.db.set_mark(
         &a.db.selected_rows(&[1])?,
@@ -677,7 +761,13 @@ fn review_matches_case_insensitively_and_binds_only_after_confirmation() -> Resu
     assert!(peer.unmatched(&peer.choices())?.is_empty());
     drop(peer);
     assert!(selection(&b.db)?.is_none());
-    assert!(secrets::lookup(KEY_KIND, &storage.key(&b.app.paths))?.is_none());
+    assert!(
+        secrets::lookup(
+            KEY_KIND,
+            &profile_target(&storage, &b.app.paths, DEFAULT_PROFILE)?
+        )?
+        .is_none()
+    );
     assert_eq!(bucket.lock().unwrap().data, before);
     let peer = review(&b)?;
     let choices = peer.choices();
@@ -701,5 +791,296 @@ fn review_matches_case_insensitively_and_binds_only_after_confirmation() -> Resu
     std::fs::write(&c.app.paths.config_file, "")?;
     assert!(peer.confirm(&c.app.paths, &[0]).is_err());
     assert!(selection(&c.db)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn live_accounts_bootstrap_and_propagate_edits_and_deletions() -> Result<()> {
+    let source = Session::new(0)?;
+    let phone = Session::new(0)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let storage = Settings {
+        enabled: true,
+        name: "Storage".into(),
+        bucket: "bucket".into(),
+        access_key: "EXAMPLE".into(),
+        endpoint: format!("http://{}", listener.local_addr()?),
+        ..Default::default()
+    };
+    let bucket = Arc::new(Mutex::new(Bucket::default()));
+    let served = bucket.clone();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.spawn(
+        async move { mock(tokio::net::TcpListener::from_std(listener).unwrap(), served).await },
+    );
+    let src = &source.app.paths;
+    let dst = &phone.app.paths;
+    Accounts::save(src, storage.clone(), "source-key")?;
+    Accounts::save(dst, storage.clone(), "phone-key")?;
+    let file = std::fs::read(Settings::file(dst))?;
+    let pass = "profiles test password";
+    let opts = Options {
+        profiles: true,
+        annotations: true,
+        calendar: true,
+        ..Default::default()
+    };
+    let mut text = std::fs::read_to_string(&src.config_file)?.replace(
+        "name = \"first\"",
+        "id = \"desktop-id\"\ndisplay_name = \"Work\"\n[account.sync]\nbodies = \"7d\"",
+    );
+    text.push_str(
+        r#"
+[[account]]
+id="paused"
+display_name="Home"
+enabled=false
+mail_enabled=false
+identity=[{address="home@example.org"}]
+jmap={url="https://api.example.org",user="home"}
+auth={method="token",token_cmd="NEVER_EXPORT"}
+[[dav]]
+name="dav-home"
+kind="caldav"
+user="cal"
+url="https://cal.example.org/"
+mail_accounts=["desktop-id"]
+password="NEVER_EXPORT"
+"#,
+    );
+    std::fs::write(&src.config_file, &text)?;
+    std::fs::write(&dst.config_file, "[view]\nnotify=false\n")?;
+    enable_selected(src, "Storage", false, opts, pass)?;
+    now(src)?;
+    let start = || review_enable(dst, "Storage", false, opts, pass, &|_| {});
+    let review = start()?;
+    assert_eq!(review.account_plan().len(), 3);
+    assert!(
+        review
+            .account_plan()
+            .iter()
+            .any(|account| account.paused && account.title == "Home")
+    );
+    assert!(review.rows.iter().all(|r| r.status == "Matched"));
+    assert!(review.joining());
+    assert!(Config::existing(&dst.config_file)?.accounts.is_empty());
+    let choices = review.choices();
+    review.confirm(dst, &choices)?;
+    now(dst)?;
+    let cfg = Config::existing(&dst.config_file)?;
+    assert_eq!(cfg.accounts.len(), 2);
+    assert_eq!(cfg.dav.len(), 1);
+    assert!(
+        cfg.accounts
+            .iter()
+            .any(|a| a.label() == "Home" && !a.enabled)
+    );
+    let work = cfg.accounts.iter().find(|a| a.label() == "Work").unwrap();
+    assert_ne!(work.name, "desktop-id");
+    assert_eq!(
+        cfg.dav[0].mail_accounts.as_ref().unwrap(),
+        std::slice::from_ref(&work.name)
+    );
+    assert_eq!(work.sync, Default::default());
+    assert!(!std::fs::read_to_string(&dst.config_file)?.contains("NEVER_EXPORT"));
+    assert!(cfg.plain_passwords().is_empty());
+    let id = work.name.clone();
+    let before = bucket.lock().unwrap().data.clone();
+    now(dst)?;
+    assert_eq!(bucket.lock().unwrap().data, before);
+    text = text.replace("\"Work\"", "\"Projects\"");
+    text.push_str(
+        r#"
+[[dav]]
+name="contacts"
+kind="carddav"
+user="alice"
+url="https://contacts.example.org/"
+"#,
+    );
+    std::fs::write(&src.config_file, &text)?;
+    now(src)?;
+    now(dst)?;
+    let cfg = Config::existing(&dst.config_file)?;
+    assert_eq!(cfg.account(&id)?.label(), "Projects");
+    assert_eq!(cfg.dav.len(), 2);
+    assert_eq!(std::fs::read(Settings::file(dst))?, file);
+    assert_eq!(&**storage.secret(dst)?, "phone-key");
+    assert!(!cfg.view.notify);
+    assert!(
+        bucket
+            .lock()
+            .unwrap()
+            .data
+            .values()
+            .all(|(_, bytes)| !String::from_utf8_lossy(bytes).contains("Projects"))
+    );
+    // Propagate identity and folder edits, keeping the receiving device's
+    // credentials and service choices even after unrelated account updates.
+    let mut phone: toml::Table = toml::from_str(&std::fs::read_to_string(&dst.config_file)?)?;
+    let row = phone["account"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["id"].as_str() == Some(&id))
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    row.insert("mail_enabled".into(), false.into());
+    row.insert("sync".into(), toml::from_str::<toml::Value>("bodies='3d'")?);
+    row.get_mut("auth")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("password_cmd".into(), "phone-only".into());
+    std::fs::write(&dst.config_file, toml::to_string(&phone)?)?;
+    let mut desktop: toml::Table = toml::from_str(&text)?;
+    let row = desktop["account"][0].as_table_mut().unwrap();
+    row.get_mut("identity").unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("name".into(), "New sender".into());
+    row.insert(
+        "folders".into(),
+        toml::from_str::<toml::Value>("sent='Sent items'")?,
+    );
+    std::fs::write(&src.config_file, toml::to_string(&desktop)?)?;
+    now(src)?;
+    now(dst)?;
+    let local_text = std::fs::read_to_string(&dst.config_file)?;
+    let cfg = Config::existing(&dst.config_file)?;
+    let a = cfg.account(&id)?;
+    assert_eq!(a.identities[0].name.as_deref(), Some("New sender"));
+    assert_eq!(a.folders.sent.as_deref(), Some("Sent items"));
+    assert!(!a.mail_enabled && local_text.contains("phone-only") && local_text.contains("3d"));
+    now(src)?;
+    assert!(
+        Config::existing(&src.config_file)?
+            .account("desktop-id")?
+            .mail_enabled
+    );
+    let text = crate::config::edit::without_account_text(
+        &std::fs::read_to_string(&src.config_file)?,
+        "desktop-id",
+    )?;
+    let text = crate::config::edit::without_account_text(&text, "contacts")?;
+    std::fs::write(&src.config_file, text)?;
+    now(src)?;
+    now(dst)?;
+    let cfg = Config::existing(&dst.config_file)?;
+    assert_eq!(cfg.accounts.len(), 1);
+    assert_eq!(cfg.dav.len(), 1);
+    assert!(cfg.account(&id).is_err());
+    assert!(cfg.dav[0].mail_accounts.as_ref().unwrap().is_empty());
+    now(dst)?;
+    now(src)?;
+    assert_eq!(Config::existing(&src.config_file)?.accounts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn named_profiles_isolate_accounts_backups_and_passphrases() -> Result<()> {
+    let a = Session::new(0)?;
+    let b = Session::new(0)?;
+    let c = Session::new(0)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let storage = Settings {
+        enabled: true,
+        name: "Storage".into(),
+        bucket: "bucket".into(),
+        access_key: "EXAMPLE".into(),
+        endpoint: format!("http://{}", listener.local_addr()?),
+        ..Default::default()
+    };
+    let bucket = Arc::new(Mutex::new(Bucket::default()));
+    let server = bucket.clone();
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.spawn(
+        async move { mock(tokio::net::TcpListener::from_std(listener).unwrap(), server).await },
+    );
+    for session in [&a, &b, &c] {
+        Accounts::save(&session.app.paths, storage.clone(), "fixture")?;
+    }
+    for invalid in ["", "../escape", "work/project", " work", "work.", "\n"] {
+        assert!(validate_profile(invalid).is_err());
+    }
+    let (a, b, c) = (&a.app.paths, &b.app.paths, &c.app.paths);
+    std::fs::write(&b.config_file, "[view]\nnotify=false\n")?;
+    std::fs::write(&c.config_file, "[view]\nnotify=false\n")?;
+    let pass = "a work passphrase";
+    let other = "another private passphrase";
+    let join = |p: &Paths, name: &str, key: &str| -> Result<()> {
+        let review = review_profile(p, "Storage", name, key, &|_| {})?;
+        let choices = review.choices();
+        review.confirm(p, &choices)?;
+        now(p)?;
+        Ok(())
+    };
+    set_profile_name(a, &storage.id, "Work")?;
+    assert_eq!(storage_profile(a, "Storage")?, "Work");
+    assert!(list_profiles(a, "Storage")?.is_empty());
+    assert!(set_profile_name(a, "Storage", "../other").is_err());
+    assert!(choose_profile(b, "Storage", "Work", ProfileChoice::Existing(pass)).is_err());
+    bucket.lock().unwrap().fail_upload = true;
+    assert!(choose_profile(b, "Storage", "Work", ProfileChoice::Create(pass)).is_err());
+    assert_eq!(storage_profile(b, "Storage")?, DEFAULT_PROFILE);
+    let target = profile_target(&storage, a, "Work")?;
+    assert!(review_saved_profile(a, "Storage", "Work", &|_| {})?.is_none());
+    assert!(choose_profile(a, "Storage", "Work", ProfileChoice::Create("short")).is_err());
+    secrets::fail_next_write();
+    assert!(choose_profile(a, "Storage", "Work", ProfileChoice::Create(pass)).is_err());
+    assert!(list_profiles(a, "Storage")?.is_empty());
+    choose_profile(a, "Storage", "Work", ProfileChoice::Create(pass))?;
+    assert_eq!(secrets::lookup(KEY_KIND, &target)?.as_deref(), Some(pass));
+    assert!(choose_profile(b, "Storage", "Work", ProfileChoice::Existing(other)).is_err());
+    assert!(review_profile(c, "Storage", "Work", other, &|_| {}).is_err());
+    assert!(secrets::lookup(KEY_KIND, &profile_target(&storage, b, "Work")?)?.is_none());
+    assert_eq!(list_profiles(b, "Storage")?, ["Work"]);
+    assert!(choose_profile(b, "Storage", "Work", ProfileChoice::Create(pass)).is_err());
+    assert_eq!(storage_profile(b, "Storage")?, DEFAULT_PROFILE);
+    choose_profile(b, "Storage", "Work", ProfileChoice::Existing(pass))?;
+    assert_eq!(storage_profile(b, "Storage")?, "Work");
+    assert!(selection(&Store::open(b)?)?.is_none());
+    assert_eq!(bucket.lock().unwrap().data.len(), 1);
+    let setup = review_saved_profile(a, "Storage", "Work", &|_| {})?.unwrap();
+    let choices = setup.choices();
+    setup.confirm(a, &choices)?;
+    now(a)?;
+    assert!(set_profile_name(a, "Storage", "Other").is_err());
+    assert!(choose_profile(a, "Storage", "Other", ProfileChoice::Create(pass)).is_err());
+    assert_eq!(storage_profile(a, "Storage")?, "Work");
+    backup(a, Services::ALL, None)?;
+    join(b, "Personal Mail", other)?;
+    assert!(Config::existing(&b.config_file)?.accounts.is_empty());
+    assert!(snapshots(b, Services::ALL, None)?.is_empty());
+    assert_eq!(list_profiles(c, "Storage")?, ["Personal Mail", "Work"]);
+    assert!(review_profile(c, "Storage", "Work", other, &|_| {}).is_err());
+    assert!(review_profile(b, "Storage", "Work", pass, &|_| {}).is_err());
+    join(c, "Work", pass)?;
+    assert_eq!(Config::existing(&c.config_file)?.accounts.len(), 1);
+    assert_eq!(snapshots(c, Services::ALL, None)?.len(), 1);
+    assert!(status(c)?.contains("Work"));
+    disable(b)?;
+    assert_eq!(storage_profile(b, "Storage")?, "Personal Mail");
+    assert!(review_saved_profile(b, "Storage", "Personal Mail", &|_| {})?.is_some());
+    assert!(choose_profile(b, "Storage", "Work", ProfileChoice::Existing(other)).is_err());
+    assert_eq!(storage_profile(b, "Storage")?, "Personal Mail");
+    assert_eq!(
+        secrets::lookup(KEY_KIND, &profile_target(&storage, b, "Work")?)?.as_deref(),
+        Some(pass)
+    );
+    let db = Store::open(b)?;
+    let backups = || {
+        let remote = storage
+            .open(b)?
+            .with_profile(&storage_profile(b, "Storage")?)?;
+        block_on(remote.list_settings_backups())
+    };
+    assert!(backups()?.is_empty());
+    choose_profile(b, &storage.id, "Work", ProfileChoice::Existing(pass))?;
+    assert_eq!(backups()?.len(), 1);
+    assert!(selection(&db)?.is_none());
     Ok(())
 }

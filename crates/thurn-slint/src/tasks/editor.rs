@@ -48,6 +48,7 @@ pub struct Form {
     inbox: bool,
     from_done: usize,
     source: Option<MailSource>,
+    sharing: thurn_app::private_sync::LinkSharing,
     hints: capture::Hints,
     flag_new: bool,
     quote: Option<(bool, String)>,
@@ -310,6 +311,9 @@ impl Form {
         v.list = self.list.map_or(-1, |i| i as i32);
         if v.new {
             v.destination_fixed = self.destination_fixed();
+            if self.source.is_some() && let Some(list) = self.list.and_then(|i| self.lists.get(i)) {
+                v.email_notice = format!("The list receives the title and notes. {}", self.sharing.notice(list.is_local())).into();
+            }
             v.can_save = v.writable && self.list.is_some() && !self.fields["Title"].text.trim().is_empty();
         }
         v.can_save &= v.owner == 0 || !self.person.trim().is_empty();
@@ -801,9 +805,9 @@ impl TaskWindow {
         } else if !multi && let Some(link) = &link && let Ok(row) = link.resolve(&g.store) {
             hints = capture::hints(&g, &m, &row, link, self.selected().first().copied(), None);
         }
-        if new && link.is_some() {
-            lines.push(note("The list receives the title and notes. The email link stays on this device."));
-        }
+        let sharing = link.as_ref().filter(|_| new)
+            .map(|source| thurn_app::private_sync::LinkSharing::for_message(&g.store, &g.cfg(), source))
+            .unwrap_or_default();
 
         let mut fields = BTreeMap::new();
         let mut entry = |name: &'static str, get: &dyn Fn(&TaskItem) -> String| {
@@ -934,6 +938,7 @@ impl TaskWindow {
             paused: flow.paused,
             inbox: if new { !project && parent.is_none() } else { flow.inbox },
             from_done: if flow.from_completion { 1 } else if flow.skip_missed { 2 } else { 0 },
+            sharing,
             source: link,
             hints,
             flag_new: new && view == "Flagged",

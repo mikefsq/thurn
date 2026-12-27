@@ -23,7 +23,7 @@ fn item<T: Serialize>(out: &mut Records, kind: &str, id: &str, value: &T) -> Res
     ensure!(
         out.insert(format!("{kind}/{id}"), serde_json::to_value(value)?)
             .is_none(),
-        "Duplicate {kind} in private sync"
+        "Duplicate {kind} in sync"
     );
     Ok(())
 }
@@ -98,7 +98,7 @@ impl Settings {
                 }
                 Ok(Self::Calendar(lists, unavailable))
             }
-            _ => anyhow::bail!("Unknown private sync area"),
+            _ => anyhow::bail!("Unknown sync area"),
         }
     }
 
@@ -148,6 +148,17 @@ impl Settings {
             return Ok(());
         }
         let (file, mut doc) = file.context("Missing configuration lock")?;
+        self.update_document(&mut doc, before, after)?;
+        file.save(&doc.to_string())?;
+        Ok(())
+    }
+
+    pub(super) fn update_document(
+        &self,
+        doc: &mut DocumentMut,
+        before: &Records,
+        after: &Records,
+    ) -> Result<()> {
         match self {
             Self::Calendar(lists, _) => {
                 let section = doc
@@ -175,23 +186,13 @@ impl Settings {
                 }
             }
             Self::Preferences => {
-                replace(&mut doc, "tag", before, after, |t: &config::Tag| {
-                    t.keyword()
+                replace(doc, "tag", before, after, |t: &config::Tag| t.keyword())?;
+                replace(doc, "search", before, after, |s: &config::SavedSearch| {
+                    s.name.clone()
                 })?;
-                replace(
-                    &mut doc,
-                    "search",
-                    before,
-                    after,
-                    |s: &config::SavedSearch| s.name.clone(),
-                )?;
-                replace(
-                    &mut doc,
-                    "signature",
-                    before,
-                    after,
-                    |s: &config::Signature| s.name.clone(),
-                )?;
+                replace(doc, "signature", before, after, |s: &config::Signature| {
+                    s.name.clone()
+                })?;
                 if changed("folder/", before, after) {
                     let mut folders = toml_edit::Array::new();
                     for name in after.keys().filter_map(|k| k.strip_prefix("folder/")) {
@@ -201,7 +202,7 @@ impl Settings {
                 }
             }
             Self::Subscriptions => replace(
-                &mut doc,
+                doc,
                 "subscription",
                 before,
                 after,
@@ -209,7 +210,6 @@ impl Settings {
             )?,
             Self::Visibility(_) => unreachable!(),
         }
-        file.save(&doc.to_string())?;
         Ok(())
     }
 }

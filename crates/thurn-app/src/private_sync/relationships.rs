@@ -57,7 +57,7 @@ impl Collections {
 
 struct Binding {
     pub account: String,
-    pub key: String,
+    pub id: Uuid,
     pub original: Workflow,
 }
 
@@ -151,7 +151,7 @@ impl Relationships {
             this.ids.insert(item.id(), id.clone());
             let binding = Binding {
                 account: list.account.clone(),
-                key: format!("task.workflow.v1.{}", b.id),
+                id: b.id,
                 original: item.workflow,
             };
             ensure!(
@@ -194,6 +194,39 @@ impl Relationships {
         Ok(())
     }
 
+    // Keep portable references distinct from older, profile-specific scopes.
+    // A legacy view is upgraded by the device that can identify its source.
+    pub fn export_scope(&self, scope: &str) -> Option<String> {
+        if let Some(id) = scope.strip_prefix("project:") {
+            Some(format!("sync-project:{}", self.ids.get(id)?))
+        } else if Uuid::parse_str(scope).is_ok() {
+            Some(format!(
+                "sync-list:{}",
+                self.collections.list_ids.get(scope)?
+            ))
+        } else {
+            Some(scope.to_owned())
+        }
+    }
+
+    pub fn import_scope(&self, scope: &str) -> Option<String> {
+        if let Some(id) = scope.strip_prefix("sync-project:") {
+            let binding = self.bindings.get(id)?;
+            Some(format!("project:{}", binding.id))
+        } else if let Some(id) = scope.strip_prefix("sync-list:") {
+            Some(
+                self.collections
+                    .by_id
+                    .get(id)?
+                    .task_list_id()
+                    .id
+                    .to_string(),
+            )
+        } else {
+            self.export_scope(scope).map(|_| scope.to_owned())
+        }
+    }
+
     pub fn available(&self, key: &str) -> bool {
         if self.unavailable.contains(key) {
             return false;
@@ -217,6 +250,10 @@ impl Relationships {
         };
         let scope = || v.get(0).and_then(Value::as_str);
         match key.split_once('/') {
+            Some(("view", _)) => v
+                .get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|s| self.import_scope(s).is_some()),
             Some(("source", _)) => {
                 scope().is_some_and(|s| self.mail.as_ref().is_some_and(|m| m.0.contains_key(s)))
             }
@@ -284,7 +321,11 @@ impl Relationships {
                 let text = (w != Workflow::default())
                     .then(|| serde_json::to_string(&w))
                     .transpose()?;
-                db.set_state(&b.account, &b.key, text.as_deref())?;
+                db.set_state(
+                    &b.account,
+                    &format!("task.workflow.v1.{}", b.id),
+                    text.as_deref(),
+                )?;
             }
         }
         Ok(())

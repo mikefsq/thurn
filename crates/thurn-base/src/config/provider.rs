@@ -1,6 +1,25 @@
 use super::*;
 
 impl Account {
+    /// Recognize a provider from the saved connection, never from the address
+    /// domain. Custom domains and app-password sign-ins are common.
+    pub fn provider_name(&self) -> Option<&'static str> {
+        match self.oauth_provider() {
+            Some(Provider::Microsoft) => Some("Microsoft"),
+            Some(Provider::Fastmail) => Some("Fastmail"),
+            Some(Provider::Google) => Some("Google"),
+            None if self.fastmail_server() => Some("Fastmail"),
+            None if self.icloud_server() => Some("iCloud"),
+            None if self.google_server() => Some("Google"),
+            None if self.imap.is_some() && self.check_mail_for(Provider::Microsoft).is_ok() => Some("Microsoft"),
+            None => None,
+        }
+    }
+
+    pub fn mail_protocol(&self) -> &'static str {
+        if self.receives_graph() { "Graph" } else if self.is_jmap() { "JMAP" } else { "IMAP" }
+    }
+
     pub fn jmap_base(&self) -> Option<&str> {
         self.jmap.as_ref().map(|j| j.url.as_str()).or_else(|| {
             ((self.jmap_contacts() || self.jmap_calendars()) && self.fastmail_server() && matches!(self.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }))

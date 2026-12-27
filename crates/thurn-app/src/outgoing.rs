@@ -2,6 +2,7 @@
 pub mod delivery;
 pub mod attachments;
 pub mod recovery;
+pub mod spelling;
 use crate::{App, compose::{self, Draft}, config::{ComposePrefs, Format, ReplyFormat}, runtime, sharing::{Mode, Settings}, sync::Cmd};
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc, time::{Duration, Instant}};
 

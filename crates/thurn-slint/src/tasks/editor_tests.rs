@@ -190,6 +190,7 @@ fn capture_from_mail_and_one_after_another() -> Result<()> {
     s.shot(&q, "capture-mail");
     let e = q.global::<TaskEditor>();
     assert_eq!((q.get_heading().as_str(), e.get_title().as_str()), ("Quick Capture", "Report"));
+    assert!(e.get_form().email_notice.contains("link stays on this device"));
     assert!(e.get_form().quote && !e.get_form().quote_on && e.get_form().inbox);
     let windows = || s.gui.frames.all().iter().filter(|f| f.is_open()).count();
     let before = windows();
@@ -565,7 +566,7 @@ fn tag_and_folder_tools() -> Result<()> {
     run(&format!("folder:{folder}"), "Remove Folder · Keep Projects");
     assert!(w.prefs.borrow().organize.filing.is_empty());
 
-    run("tag:Call", "Drop Tag on This Device");
+    run("tag:Call", "Drop Tag");
     assert!(w.prefs.borrow().organize.ordered().is_empty());
     w.reorganize(|c| c.retired = true);
     run("tag:Call", "Restore Tag");
@@ -604,6 +605,52 @@ fn tag_and_folder_tools() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "calendar")]
+#[test]
+fn reopen_calendar_event_from_today() -> Result<()> {
+    use crate::ui::calendar::{Cal, CalendarWindow, EventData, Frame};
+
+    let d = Desk::new(&["Studio"], |_| vec![])?;
+    let (s, w) = (&d.s, &d.w);
+    let stamp = day(0).strftime("%Y%m%d");
+    for (name, hour) in [("Budget", "10"), ("Planning", "15")] {
+        let ics = format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{name}\nSUMMARY:{name}\nDTSTART:{stamp}T{hour}0000\nDURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR");
+        thurn_mail::send::block_on(cal::import_ics(&s.gui.cfg(), &s.gui.paths, &d.lists[0], &ics))?;
+    }
+    d.view("Today");
+    let open = |name: &str| {
+        let label = || w.shown.borrow().iter().flatten().find_map(|r| match r {
+            planner::Row::Event(e) if e.summary == name => Some(format!("{} {name}", e.time)),
+            _ => None,
+        });
+        s.wait(|| label().is_some());
+        s.shot(&w.window, &format!("before-{name}"));
+        s.click(&w.window, &label().unwrap());
+    };
+    open("Budget");
+    let calendar = s.window::<CalendarWindow>();
+    let form = calendar.global::<EventData>();
+    let grid = calendar.global::<Cal>();
+    assert!(form.get_attached());
+    assert_eq!(form.get_summary(), "Budget");
+    s.click(&calendar, "Cancel");
+    assert!(!form.get_attached());
+
+    w.present();
+    open("Planning");
+    assert!(form.get_attached());
+    assert_eq!(form.get_summary(), "Planning");
+    s.shot(&calendar, "today-reopened-event");
+    s.click(&calendar, "Cancel");
+    assert!(!form.get_attached());
+    assert_eq!(grid.get_editing(), -1);
+    assert!(!calendar.global::<Frame>().get_blocked());
+    s.click(&calendar, "Planning");
+    assert!(form.get_attached());
+    assert_eq!(form.get_summary(), "Planning");
+    Ok(())
+}
+
 #[test]
 fn days_and_events() -> Result<()> {
     let d = Desk::new(&["Studio"], |d| {
@@ -623,7 +670,7 @@ fn days_and_events() -> Result<()> {
     d.view("Today");
     s.wait(|| events() == 1);
     assert_eq!(titles("Today"), ["Overdue", "Calendar", "Planned", "Due Today"]);
-    s.shot(&w.window, "today");
+    s.shot(&w.window, "today-events");
     w.toggle_section("Today:Calendar");
     assert_eq!(events(), 0);
     w.toggle_section("Today:Calendar");
@@ -901,5 +948,62 @@ fn custom_estimate_and_linked_deadline_follow_only_the_chosen_meeting() -> Resul
     refresh();
     assert_eq!(d.item("Report").task.deadline, Some(TaskDate::Day(day(3))));
     assert!(d.item("Report").workflow.meeting.is_none());
+    Ok(())
+}
+
+#[test]
+fn today_workload_and_rescheduling_keep_the_deadline() -> Result<()> {
+    let now = cal::Tz::LOCAL.resolve(day(0).at(9, 15, 0, 0)).unwrap();
+    let d = Desk::new(&["Work"], |d| {
+        let make = |name, minutes, block| task(&d.lists[0], name, TaskEdit {
+            planned: Some(Some(day(0))), deadline: Some(Some(TaskDate::Day(day(2)))), ..Default::default()
+        }, Workflow { estimate_minutes: minutes, work_block: block, ..Default::default() });
+        vec![
+            make("Review launch notes", Some(30), None),
+            make("Prepare the quarterly report", Some(480), None),
+            make("Send meeting agenda", None, None),
+            make("Review budget", Some(45), Some(cal::WorkBlock { start: (now + 45.minutes()).as_second(), minutes: 45 })),
+        ]
+    })?;
+    let (s, w, p) = (&d.s, &d.w, d.planner());
+    let stamp = day(0).strftime("%Y%m%d");
+    let ics = format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:review\nSUMMARY:Design Review\nDTSTART:{stamp}T100000\nDURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR");
+    thurn_mail::send::block_on(cal::import_ics(&s.gui.cfg(), &s.gui.paths, &d.lists[0], &ics))?;
+    w.agenda.borrow_mut().clock = Some(now);
+    d.view("Today");
+    s.wait(|| !p.get_workload().is_empty());
+    assert!(p.get_upcoming().contains("Design Review"));
+    assert_eq!((p.get_fits(), p.get_conflicts()), (1,1));
+    assert!(p.get_shortage().contains("over capacity"));
+    assert!(p.get_workload().contains("1 needs an estimate"));
+    assert_eq!(p.get_shortage(), "1h 30m over capacity");
+    s.shot(&w.window, "today-plan");
+    w.window.window().set_size(LogicalSize::new(520., 540.));
+    s.settle();
+    s.shot(&w.window, "today-plan-small");
+    w.window.window().set_size(LogicalSize::new(1130., 730.));
+    s.settle();
+    for (label, title) in [("Find Work", "Review launch notes"), ("Resolve Conflicts (1)", "Review budget")] {
+        s.click(&w.window, label);
+        let e = d.editor();
+        assert_eq!(e.get_title(), title);
+        assert!(e.get_form().availability.open);
+        e.invoke_schedule("close".into(), 0);
+        assert!(!w.dirty.get());
+    }
+    s.click(&w.window, "Reschedule…");
+    let picker = s.window::<TaskChoiceWindow>();
+    s.shot(&picker, "today-reschedule");
+    s.click(&picker, "Choose Date…");
+    s.settle();
+    let title = d.editor().get_title().to_string();
+    s.click(&w.window, "Tomorrow");
+    s.click(&w.window, "Apply");
+    d.settle();
+    assert_eq!(d.item(&title).planned(), Some(day(1)));
+    assert_eq!(d.item(&title).task.deadline, Some(TaskDate::Day(day(2))));
+    w.undo();
+    d.settle();
+    assert_eq!(d.item(&title).planned(), Some(day(0)));
     Ok(())
 }

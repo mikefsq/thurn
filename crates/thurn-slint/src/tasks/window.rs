@@ -228,7 +228,14 @@ impl TaskWindow {
     fn set_narrow(&self, narrow: bool) {
         if self.narrow.replace(narrow) == narrow { return; }
         let shell = self.window.global::<TaskShell>();
-        if narrow { self.prefs.borrow_mut().hide_inspector = !shell.get_details_on(); }
+        if narrow {
+            let mut prefs = self.prefs.borrow_mut();
+            prefs.hide_inspector = !shell.get_details_on();
+            prefs.hide_nav = !shell.get_nav_on();
+            shell.set_nav_on(false);
+        } else {
+            shell.set_nav_on(!self.prefs.borrow().hide_nav);
+        }
         let show = self.dirty.get() || !narrow && !self.prefs.borrow().hide_inspector;
         self.detail_page.set(show);
         shell.set_details_on(show);
@@ -278,7 +285,7 @@ impl TaskWindow {
             }
             p.hide_inspector = !shell.get_details_on();
         }
-        p.hide_nav = !shell.get_nav_on();
+        if !self.narrow.get() { p.hide_nav = !shell.get_nav_on(); }
         if let Err(e) = p.save(&g.store) {
             g.status(&format!("Could not save task preferences. {e}"), true);
         }

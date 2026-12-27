@@ -69,7 +69,7 @@ impl Schedule {
             outline::strings(starts.iter().filter_map(|s| s.bounds()).map(|(a, b)| time_range(a, b, twelve)));
         self.starts = starts;
         view.choice = 0;
-        view.message = "Checks visible calendars and other planned tasks. Work time stays on this device.".into();
+        view.message = "Checks visible calendars and reserved time. Sync can include work blocks.".into();
         view.apply = "Plan This Time".into();
     }
 
@@ -203,7 +203,7 @@ impl TaskWindow {
         });
     }
 
-    pub(super) fn schedule_action(self: &Rc<Self>, action: &str, index: i32) {
+    pub(in crate::tasks) fn schedule_action(self: &Rc<Self>, action: &str, index: i32) {
         if self.busy.get() || self.picking.get() || self.quick.borrow().is_some() || self.inline_edit.get() {
             return;
         }

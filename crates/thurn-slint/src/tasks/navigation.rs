@@ -346,11 +346,10 @@ impl TaskWindow {
     }
 
     fn tag_tree(self: &Rc<Self>, b: &mut Builder<'_>, m: &Model, cat: &Catalogue, active: bool) {
-        let today = jiff::Zoned::now().date();
         let mut counts = HashMap::<String, Count>::new();
         for (i, r) in m.items.iter().enumerate().filter(|(_, r)| !r.finished()) {
             for tag in &r.task.categories {
-                counts.entry(tag.to_lowercase()).or_default().add(m.context[i].dates.due().is_some_and(|d| d.date() < today));
+                counts.entry(tag.to_lowercase()).or_default().add(m.context[i].overdue);
             }
         }
         let closed = |id: &str| self.prefs.borrow().nav_closed.contains(&format!("tag-group:{id}"));

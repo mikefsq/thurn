@@ -62,7 +62,7 @@ pub struct WorkBlock {
     pub minutes: u16,
 }
 
-/// The provider only sees the deadline. Private Sync can separately match the meeting.
+/// The provider only sees the deadline. Sync can separately match the meeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingDeadline {
     pub calendar: i64,
@@ -311,6 +311,7 @@ pub struct TaskContext {
     pub dates: TaskDates,
     pub flag_from: Option<usize>,
     pub blocker: Option<TaskBlock>,
+    pub overdue: bool,
     pub first_available: bool,
     pub parent: Option<usize>,
     pub end: usize,
@@ -379,6 +380,11 @@ pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
             }
         };
         let ctx = &mut context[i];
+        // Compare the inherited deadline using its owner's precision. A date
+        // without a time includes the entire local day.
+        ctx.overdue = !row.finished() && ctx.dates.deadline.is_some_and(|(due, owner)| {
+            if rows[owner].task.due_has_time() { due.instant <= now } else { due.date() < today }
+        });
         ctx.blocker = ctx.blocker.or(if row.workflow.paused {
             Some(TaskBlock::Paused(i))
         } else if !started {

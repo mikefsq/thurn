@@ -348,6 +348,9 @@ fn show(g: &Gui, existing: Option<(Object, Occurrence)>, id: i32, e: Edit) {
         Host::Calendar(calendar) => {
             calendar.global::<ui::Cal>().set_editing(target);
             form.data().set_attached(true);
+            // A covered Calendar can have a pending redraw when Tasks raises it.
+            // Present the overlay on the same frame that disables the grid.
+            crate::system::repaint(calendar.window());
         }
         Host::Standalone(window) => {
             let weak = g.weak();
@@ -403,6 +406,7 @@ impl Form {
                 cal.set_anchor(Default::default());
                 window::calendar_zones(w);
                 w.invoke_focus_calendar();
+                crate::system::repaint(w.window());
             }
         }
     }

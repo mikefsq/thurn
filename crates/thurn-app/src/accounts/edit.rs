@@ -5,7 +5,13 @@ use super::*;
 pub fn edit_config(path: &Path, edit: impl FnOnce(&Path) -> Result<()>) -> Result<bool> {
     let original = read_config_text(path)?;
     let draft = stage(path, original.as_bytes())?;
-    edit(draft.path())?;
+    let result = edit(draft.path());
+    // The staging file has a unique name. Editors may have locked this private
+    // copy, whose sidecar would otherwise outlive the temporary file.
+    let mut sidecar = draft.path().as_os_str().to_owned();
+    sidecar.push(".lock");
+    let _ = std::fs::remove_file(sidecar);
+    result?;
     let edited = std::fs::read_to_string(draft.path())?;
     if edited == original {
         return Ok(false);
@@ -131,6 +137,11 @@ fn apply_edits(file: &ConfigEdit, account: &str, edits: &[(Vec<&str>, Value)],
                     let idx: usize = parents.get(k + 1).and_then(|n| n.parse().ok()).with_context(|| format!("{seg}: which one?"))?;
                     k += 2;
                     a.get_mut(idx).with_context(|| format!("no {seg} number {idx}"))?
+                }
+                toml_edit::Item::Value(toml_edit::Value::Array(a)) if seg == "identity" => {
+                    let idx: usize = parents.get(k + 1).and_then(|n| n.parse().ok()).context("Choose an identity")?;
+                    k += 2;
+                    a.get_mut(idx).and_then(toml_edit::Value::as_inline_table_mut).context("No such identity")?
                 }
                 _ => bail!("{seg} is not a section"),
             };
@@ -301,6 +312,7 @@ pub fn add_identity(config_file: &Path, account: &str, address: &str, name: Opti
     }
     match acct.entry("identity").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default())) {
         toml_edit::Item::ArrayOfTables(a) => a.push(t),
+        toml_edit::Item::Value(toml_edit::Value::Array(a)) => a.push(t.into_inline_table()),
         _ => bail!("identity is not a list"),
     }
     file.save(&doc.to_string())
@@ -316,17 +328,23 @@ fn signatures_mut(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::Ar
 /// Update signature references on all identities. Removing a signature clears those references.
 fn rename_signature_refs(doc: &mut toml_edit::DocumentMut, from: &str, to: Option<&str>) {
     let Some(accts) = doc.get_mut("account").and_then(|a| a.as_array_of_tables_mut()) else { return };
-    for a in accts.iter_mut() {
-        let Some(ids) = a.get_mut("identity").and_then(|i| i.as_array_of_tables_mut()) else { continue };
-        for id in ids.iter_mut() {
-            if id.get("use_signature").and_then(|v| v.as_str()) == Some(from) {
-                match to {
-                    Some(n) => id["use_signature"] = toml_edit::value(n),
-                    None => {
-                        id.remove("use_signature");
-                    }
-                }
+    let rename = |id: &mut dyn toml_edit::TableLike| {
+        if id.get("use_signature").and_then(|v| v.as_str()) == Some(from) {
+            match to {
+                Some(n) => { id.insert("use_signature", toml_edit::value(n)); }
+                None => { id.remove("use_signature"); }
             }
+        }
+    };
+    for a in accts.iter_mut() {
+        match a.get_mut("identity") {
+            Some(toml_edit::Item::ArrayOfTables(ids)) => {
+                for id in ids.iter_mut() { rename(id); }
+            }
+            Some(toml_edit::Item::Value(toml_edit::Value::Array(ids))) => {
+                for id in ids.iter_mut().filter_map(toml_edit::Value::as_inline_table_mut) { rename(id); }
+            }
+            _ => {}
         }
     }
 }
@@ -581,7 +599,10 @@ pub fn remove_identity(config_file: &Path, account: &str, index: usize) -> Resul
         Some(toml_edit::Item::ArrayOfTables(a)) if a.len() > 1 && index < a.len() => {
             a.remove(index);
         }
-        Some(toml_edit::Item::ArrayOfTables(_)) => bail!("an account needs at least one identity"),
+        Some(toml_edit::Item::Value(toml_edit::Value::Array(a))) if a.len() > 1 && index < a.len() => {
+            a.remove(index);
+        }
+        Some(toml_edit::Item::ArrayOfTables(_) | toml_edit::Item::Value(toml_edit::Value::Array(_))) => bail!("an account needs at least one identity"),
         _ => bail!("no identities"),
     }
     file.save(&doc.to_string())

@@ -348,12 +348,10 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     s.shot(&w, "storage-shared-files");
     s.click(&w, "Sync & Backup");
     assert!(form().get("storage.mail_settings").is_none());
-    s.labelled(&w, "Enable Private Sync");
-    s.click(&w, "Enable Private Sync");
+    s.labelled(&w, "Enable Sync");
+    s.click(&w, "Enable Sync");
     let dialog = s.window::<area::PassphraseWindow>();
-    assert!(!dialog.get_task_database());
-    s.click(&dialog, "Task details and project organization");
-    assert!(dialog.get_task_database());
+    s.labelled(&dialog, "Enable Sync");
     s.click(&dialog, "Cancel");
     assert!(!Accounts::load(&s.gui.paths)?.find(&id)?.tasks_database);
     assert_eq!(Accounts::load(&s.gui.paths)?.rule("first").mode, Mode::Automatic);
@@ -798,10 +796,11 @@ fn advanced_exports_profile_settings_offline_and_previews_the_same_file() -> any
     d.invoke_accepted("backup passphrase".into(), "backup passphrase".into(), true);
     s.wait(|| !w.get_busy());
     assert!(!w.get_status_error(), "{}", w.get_status());
-    assert!(w.get_status().contains("Encrypted account backup saved"));
+    assert!(w.get_status().contains("Encrypted backup saved"));
     let bytes = thurn_auth::secrets::open_backup("backup passphrase", &std::fs::read(&file)?)?;
     let bundle: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(bundle["storage_keys"], serde_json::json!({}));
+    assert!(bundle["sync"]["areas"]["tasks"].is_object());
     let cfg = thurn_app::config::edit::validate_text(bundle["config"].as_str().unwrap())?;
     assert_eq!(cfg.accounts.len(), 2);
     assert_eq!(cfg.account("second")?.sync, disk(&s).account("second")?.sync);
@@ -882,7 +881,7 @@ fn google_clear_local_data_requires_confirmation_and_keeps_account_when_cancelle
 }
 
 #[test]
-fn private_sync_requires_explicit_enrollment_and_matching_passphrases() -> anyhow::Result<()> {
+fn private_sync_without_a_saved_password_opens_choose_profile() -> anyhow::Result<()> {
     let s = Session::new(0)?;
     let storage = thurn_mail::sharing::Settings {
         name: "Sync test".into(), enabled: true, tasks_database: true,
@@ -891,20 +890,10 @@ fn private_sync_requires_explicit_enrollment_and_matching_passphrases() -> anyho
     Accounts::save(&s.gui.paths, storage.clone(), "fixture")?;
     let window = open(&s, &format!("{STORAGE_PREFIX}{}", storage.id));
     set_tab(&s.gui, "Sync & Backup");
-    s.click(&window, "Enable Private Sync");
-    let dialog = s.window::<area::PassphraseWindow>();
-    assert!(dialog.get_private_sync() && !dialog.get_sync_mail());
-    assert!(!dialog.get_sync_annotations() && !dialog.get_sync_calendar());
-    assert!(!dialog.get_sync_automatic() && !dialog.get_sync_account_backup());
-    s.click(&dialog, "Back up changed sync data");
-    assert!(dialog.get_sync_automatic() && !dialog.get_sync_account_backup());
-    assert!(!dialog.get_sync_contacts() && !dialog.get_sync_local_tasks());
-    s.click(&dialog, "Calendar visibility");
-    assert!(dialog.get_sync_visibility());
-    dialog.invoke_accepted("short".into(), "short".into(), false);
-    assert!(dialog.get_error().contains("12"));
-    dialog.invoke_accepted("fixture passphrase".into(), "different".into(), true);
-    assert!(dialog.get_error().contains("do not match"));
+    s.click(&window, "Enable Sync");
+    let dialog = s.window::<area::ProfileNameWindow>();
+    assert!(s.gui.frames.find::<area::PassphraseWindow>().is_none());
+    assert_eq!(dialog.get_current(), "Default");
     s.click(&dialog, "Cancel");
     assert!(thurn_app::private_sync::selection(&s.db)?.is_none());
     Ok(())

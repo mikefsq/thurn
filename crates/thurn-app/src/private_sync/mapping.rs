@@ -76,7 +76,12 @@ impl Local {
                     .and_then(|c| c.url.as_deref())
                     .or_else(|| a.jmap.as_ref().map(|j| j.url.as_str()))
                     .unwrap_or("");
-                (principal, endpoint.to_owned(), "Calendar & Tasks")
+                let service = match (a.calendars_enabled(), a.tasks_enabled()) {
+                    (true, true) => "Calendar & Tasks",
+                    (false, true) => "Tasks",
+                    _ => "Calendar",
+                };
+                (principal, endpoint.to_owned(), service)
             }
         };
         let hash = |login: &str| -> Result<String> {
@@ -96,6 +101,12 @@ impl Local {
             legacy: hash(user)?,
         }))
     }
+}
+
+pub(super) fn mail_identity(a: &Account) -> Result<String> {
+    Ok(Local::new(a, Kind::Mail)?
+        .context("Missing provider login")?
+        .identity)
 }
 
 fn accounts(cfg: &Config, areas: &[&str]) -> Result<Vec<Local>> {
@@ -234,6 +245,11 @@ struct Peers {
     legacy: bool,
 }
 
+pub(super) async fn verify_directory(storage: &Storage, pass: &str) -> Result<()> {
+    Peers::read(storage, pass).await?;
+    Ok(())
+}
+
 impl Peers {
     async fn read(storage: &Storage, pass: &str) -> Result<Self> {
         let mut peers = Self::default();
@@ -246,10 +262,7 @@ impl Peers {
             };
             let data = secrets::open_backup(pass, &STANDARD.decode(value)?)?;
             let d: Directory = serde_json::from_slice(&data)?;
-            ensure!(
-                d.format == DIRECTORY,
-                "Unexpected private sync account list"
-            );
+            ensure!(d.format == DIRECTORY, "Unexpected sync account list");
             peers.areas.extend(d.areas);
             for mut a in d.accounts {
                 ensure!(
@@ -274,6 +287,7 @@ pub struct MatchRow {
     pub selected: usize,
     pub status: String,
     scopes: Vec<Option<String>>,
+    needs_review: bool,
 }
 
 pub struct JoinReview {
@@ -282,14 +296,41 @@ pub struct JoinReview {
     pub legacy: bool,
     entry: Enrollment,
     pass: secrets::MasterPassword,
+    using_saved: bool,
     local: Vec<Local>,
     peers: Peers,
+    inactive: BTreeSet<(Kind, String)>,
     previous: Option<String>,
     bindings: Bindings,
     joining: bool,
+    profiles: Option<profiles::Plan>,
 }
 
 impl JoinReview {
+    pub(super) fn using_saved_password(mut self, target: &str) -> Result<Self> {
+        ensure!(
+            self.entry.target == target,
+            "Storage changed. Choose the profile again."
+        );
+        self.using_saved = true;
+        Ok(self)
+    }
+
+    pub fn account_plan(&self) -> &[AccountReview] {
+        self.profiles
+            .as_ref()
+            .map_or(&[], |p| p.accounts.as_slice())
+    }
+
+    /// Profiles determine which accounts are installed. Only the annotations
+    /// and links use the older service-level choices.
+    pub fn needs_data_review(&self) -> bool {
+        self.legacy
+            || !self.profiles.as_ref().is_some_and(|p| p.remote)
+            || self.rows.iter().any(|r| r.needs_review)
+            || self.selected(&self.choices()).is_err()
+    }
+
     pub fn joining(&self) -> bool {
         self.joining
     }
@@ -336,7 +377,9 @@ impl JoinReview {
             .iter()
             .filter(|r| {
                 let key = (r.kind, r.scope.clone());
-                !used.contains(&key) && seen.insert(key)
+                !used.contains(&key)
+                    && !self.inactive.contains(&(r.kind, r.identity.clone()))
+                    && seen.insert(key)
             })
             .map(|r| r.label.clone())
             .collect())
@@ -350,13 +393,17 @@ impl JoinReview {
         let s = current.find(&self.entry.storage)?;
         validate_target(s, paths, &self.entry)?;
         let areas = self.entry.areas(Services::ALL, s.tasks_database);
+        if let Some(plan) = &self.profiles {
+            plan.check(paths, &s.open(paths)?.with_profile(&self.entry.profile)?)?;
+        }
         ensure!(
             self.previous == db.state("", ENROLLMENT)?
-                && self.local == accounts(&Config::existing(&paths.config_file)?, &areas)?,
+                && (self.profiles.is_some()
+                    || self.local == accounts(&Config::existing(&paths.config_file)?, &areas)?),
             "Local accounts changed. Review sync setup again."
         );
         if self.joining {
-            let remote = s.open(paths)?;
+            let remote = s.open(paths)?.with_profile(&self.entry.profile)?;
             let mut current = block_on(Peers::read(&remote, &self.pass))?;
             if self.legacy && current.areas.is_empty() {
                 current.legacy = true;
@@ -366,11 +413,31 @@ impl JoinReview {
                 "The sync account list changed. Review sync setup again."
             );
         }
-        secrets::set(KEY_KIND, &self.entry.target, &self.pass)?;
-        db.transaction(|db| {
-            bindings.save(db, &self.entry.target)?;
-            db.set_state("", ENROLLMENT, Some(&serde_json::to_string(&self.entry)?))
-        })
+        let saved =
+            secrets::lookup(KEY_KIND, &self.entry.target)?.map(secrets::MasterPassword::new);
+        let unchanged = saved.as_deref() == Some(&*self.pass);
+        if self.using_saved {
+            ensure!(
+                unchanged && profile_name(&db, &self.entry.storage)? == self.entry.profile,
+                "The selected profile or password changed. Review sync setup again."
+            );
+        }
+        let enroll = || {
+            db.transaction(|db| {
+                bindings.save(db, &self.entry.target)?;
+                db.set_state(
+                    "",
+                    &profile_key(&self.entry.storage),
+                    Some(&self.entry.profile),
+                )?;
+                db.set_state("", ENROLLMENT, Some(&serde_json::to_string(&self.entry)?))
+            })
+        };
+        if unchanged {
+            enroll()
+        } else {
+            crate::accounts::publish_credential(KEY_KIND, &self.entry.target, &self.pass, enroll)
+        }
     }
 }
 
@@ -425,9 +492,11 @@ fn row(a: &Local, peers: &Peers, saved: &Bindings) -> MatchRow {
         account: a.label.clone(),
         login: a.login.clone(),
         choices,
-        scopes,
         selected,
         status: status.into(),
+        needs_review: selected == 0
+            || (scopes[selected].as_ref() != Some(&a.identity) && !exact.contains(&selected)),
+        scopes,
     }
 }
 
@@ -440,17 +509,51 @@ pub(super) fn review(
     history: bool,
 ) -> Result<JoinReview> {
     let previous = db.state("", ENROLLMENT)?;
-    let mut peers = if previous.is_none() {
+    let enabling_profiles =
+        entry.extra.profiles && !enrolled(db)?.is_some_and(|old| old.extra.profiles);
+    let mut peers = if previous.is_none() || enabling_profiles {
         block_on(Peers::read(storage, pass))?
     } else {
         Peers::default()
     };
-    let joining = previous.is_none() && (history || peers.legacy || !peers.areas.is_empty());
+    let areas = entry.areas(Services::ALL, true);
+    let (profiles, cfg) = if entry.extra.profiles {
+        let (plan, cfg) = block_on(profiles::Plan::load(paths, storage, pass, &entry.target))?;
+        (Some(plan), cfg)
+    } else {
+        (None, Config::existing(&paths.config_file)?)
+    };
+    let history = history || profiles.as_ref().is_some_and(|p| p.remote);
+    let joining = (previous.is_none() || enabling_profiles)
+        && (history || peers.legacy || !peers.areas.is_empty());
     if history && peers.areas.is_empty() && joining {
         peers.legacy = true;
     }
-    let areas = entry.areas(Services::ALL, true);
-    let local = accounts(&Config::existing(&paths.config_file)?, &areas)?;
+    // An active peer can publish links for a service paused here. It still
+    // belongs to a known account and must not be reported as unmatched.
+    let mut inactive = BTreeSet::new();
+    if profiles.is_some() {
+        for a in &cfg.accounts {
+            if !a.enabled || !a.mail_enabled {
+                inactive.insert((Kind::Mail, mail_identity(a)?));
+            }
+            if (!a.enabled || !(a.calendars_enabled() || a.tasks_enabled()))
+                && (a.cal.is_some() || a.tasks_enabled())
+                && let Some(cal) = Local::new(a, Kind::Calendar)?
+            {
+                inactive.insert((Kind::Calendar, cal.identity));
+            }
+        }
+        for d in &cfg.dav {
+            if d.enabled == Some(false)
+                && d.kind == crate::config::DavKind::Caldav
+                && let Some(cal) = Local::new(&cfg.pim_account(&d.name)?, Kind::Calendar)?
+            {
+                inactive.insert((Kind::Calendar, cal.identity));
+            }
+        }
+    }
+    let local = accounts(&cfg, &areas)?;
     let bindings = Bindings::load(db, &entry.target)?.unwrap_or_else(|| {
         if previous.is_some() {
             Bindings::legacy(&local)
@@ -465,10 +568,13 @@ pub(super) fn review(
         legacy: peers.legacy,
         entry,
         pass: secrets::MasterPassword::new(pass.to_owned()),
+        using_saved: false,
         local,
         peers,
+        inactive,
         previous,
         bindings,
         joining,
+        profiles,
     })
 }

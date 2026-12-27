@@ -241,7 +241,7 @@ impl TaskWindow {
         let m = self.model();
         let (names, lists): (Vec<_>, Vec<_>) = m.move_targets(&ids).into_iter().unzip();
         if names.is_empty() { return self.say("No other writable list on this account."); }
-        self.choose_place("Move to List", "Move selected tasks and their descendants to", names, "Move selected branches", move |w, n| {
+        self.choose_place("Move to List", "Move selected tasks and their descendants to", names, "Move", "Move selected branches", move |w, n| {
             if !w.ready() { return; }
             let Some(&list) = lists.get(n) else { return };
             let actions = m.move_list_actions(&ids, list);

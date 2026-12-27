@@ -159,7 +159,7 @@ export component TasksWindow inherits AppWindow {
                                 }
                             }
                             Line { }
-                            PlannerBar { }
+                            PlannerBar { width: 100%; }
                             outline := OutlineList { vertical-stretch: 1; new-task(project) => { TaskShell.run(project ? "new-project" : "new"); } }
                             if TaskShell.show-hide-done: ToolButton { text: "Hide completed"; tip: "Hide recently completed tasks now or when leaving Today"; clicked => { TaskShell.run("hide-done"); } }
                         }

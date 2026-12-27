@@ -66,9 +66,24 @@ export component ApplicationStoragePage inherits Page {
     private property <bool> writable: !Form.on(Form.rev, "storage.read_only");
     private property <bool> active: Account.sync-here && root.writable;
     Section {
-        title: "Private Sync";
+        title: "Profile";
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: Account.sync-profile; vertical-alignment: center; }
+            if !Account.sync-here: Button {
+                text: "Choose Profile…";
+                clicked => { Account.private-sync("profile"); }
+            }
+        }
+        DimLabel {
+            text: Account.sync-here ? "Sync and backups use this profile. Turn off sync to switch profiles." : "Sync and backups use this profile on this storage account.";
+            wrap: word-wrap;
+        }
+    }
+    Section {
+        title: "Sync";
         SyncOption {
-            text: "Enable Private Sync";
+            text: "Enable Sync";
             saved: Account.sync-here;
             enabled: Account.sync-here || (root.writable && !Account.sync-elsewhere);
             on-action: "setup";
@@ -87,24 +102,12 @@ export component ApplicationStoragePage inherits Page {
     }
     Section {
         title: "Backup & Recovery";
-        if root.active: SyncOption {
-            text: "Back up changed sync data daily";
-            saved: Account.sync-automatic;
-            on-action: "daily-on";
-            off-action: "daily-off";
-        }
-        if root.active: SyncOption {
-            text: "Back up account settings daily";
-            saved: Account.sync-account-backup;
-            on-action: "accounts-on";
-            off-action: "accounts-off";
-        }
         if root.active && Account.backup-status != "": DimLabel { text: Account.backup-status; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
             if root.writable: Button {
-                text: "Back Up Now…";
+                text: root.active ? "Back Up Now" : "Back Up Now…";
                 clicked => {
                     if root.active { Account.private-sync("backup"); }
                     else { Account.settings-backup("send"); }
@@ -112,14 +115,11 @@ export component ApplicationStoragePage inherits Page {
             }
             Button {
                 text: "Restore or Manage…";
-                clicked => {
-                    if root.active { Account.private-sync("recover"); }
-                    else { Account.settings-backup("fetch"); }
-                }
+                clicked => { Account.settings-backup("fetch"); }
             }
         }
         DimLabel {
-            text: "Backups are encrypted. Passwords and sign-ins stay on this device. Sign in again when setting up a new device.";
+            text: "Each encrypted backup includes account settings and sync data. Passwords and sign-ins stay on this device.";
             wrap: word-wrap;
         }
     }
@@ -145,7 +145,7 @@ export component ApplicationStoragePage inherits Page {
                 Button { text: "Import Backup from File…"; clicked => { Account.settings-backup("load"); } }
             }
             DimLabel {
-                text: "Local files contain settings for all accounts, including mail download limits and polling intervals. Sync data is backed up separately.";
+                text: "Each encrypted backup includes account settings and sync data. Mail and stored files stay with their providers.";
                 wrap: word-wrap;
             }
         }

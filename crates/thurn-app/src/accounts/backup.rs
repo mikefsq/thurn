@@ -1,4 +1,5 @@
 use super::*;
+use crate::{private_sync::BackupData, store::Store};
 mod setup;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -19,6 +20,8 @@ use crate::sharing::{Accounts, Settings as Storage};
 #[derive(Serialize, Deserialize)]
 pub(super) struct Bundle {
     pub(super) version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sync: Option<BackupData>,
     pub(super) config: String,
     // This label lives only inside the encrypted payload.
     #[serde(default)]
@@ -66,8 +69,31 @@ pub fn export_with_storage(paths: &Paths, file: &Path, passphrase: &str, include
     Ok(n)
 }
 
+pub fn review_setup(paths: &Paths, bytes: &[u8], passphrase: &str) -> Result<PreparedImport> {
+    review_bytes(paths, bytes, passphrase, RestoreMode::Setup, true)
+}
+
 pub(crate) fn encrypted_backup(paths: &Paths, passphrase: &str, include_keys: bool) -> Result<(usize, Vec<u8>)> {
+    encrypt(paths, passphrase, include_keys, None)
+}
+
+/// One authenticated file. The account document supplies the profile data,
+/// subscriptions and shared configuration. SQLite contributes portable records.
+pub(crate) fn encrypted_snapshot(paths: &Paths, db: &Store, passphrase: &str) -> Result<Vec<u8>> {
+    let (_, data) = encrypt(paths, passphrase, false, Some(db))?;
+    anyhow::ensure!(data.len() <= 16 * 1024 * 1024, "The encrypted backup exceeds 16 MiB");
+    Ok(data)
+}
+
+pub fn export_snapshot(paths: &Paths, file: &Path, passphrase: &str) -> Result<()> {
+    let db = Store::open_index(paths, false)?;
+    write_private(file, &encrypted_snapshot(paths, &db, passphrase)?)?;
+    Ok(())
+}
+
+fn encrypt(paths: &Paths, passphrase: &str, include_keys: bool, db: Option<&Store>) -> Result<(usize, Vec<u8>)> {
     crate::platform::permissions::private_dir().recursive(true).create(&paths.data_dir)?;
+    let config_lock = db.map(|_| ConfigEdit::lock(&paths.config_file)).transpose()?;
     let sharing_lock = Accounts::lock(paths)?;
     let text = std::fs::read_to_string(&paths.config_file).context("no config to export")?;
     let (config, cfg) = portable_config(&text)?;
@@ -82,8 +108,11 @@ pub(crate) fn encrypted_backup(paths: &Paths, passphrase: &str, include_keys: bo
     }
     let n = storage_keys.len();
     drop(sharing_lock);
+    let sync = db.map(|db| BackupData::capture(db, &cfg)).transpose()?;
+    drop(config_lock);
+    let version = if sync.is_some() { 5 } else { 4 };
     let device = Some(format!("{} ({})", gethostname::gethostname().to_string_lossy(), std::env::consts::OS));
-    let plain = crate::secrets::MasterPassword::new(serde_json::to_string(&Bundle { version: 4, config, device, sharing: Some(sharing), storage_keys })?);
+    let plain = crate::secrets::MasterPassword::new(serde_json::to_string(&Bundle { version, sync, config, device, sharing: Some(sharing), storage_keys })?);
     Ok((n, crate::secrets::seal_backup(passphrase, plain.as_bytes())?))
 }
 
@@ -98,6 +127,12 @@ pub struct PreparedImport {
     cfg: Config,
     // Setup uses the receiving device's settings as reviewed. Recovery is independent.
     reviewed_local: Option<setup::Reviewed>,
+    reviewed_sync: Option<ReviewedSync>,
+}
+
+struct ReviewedSync {
+    config: Option<String>,
+    records: String,
 }
 
 /// Full recovery, including local directories. Interactive imports use review_backup.
@@ -116,7 +151,20 @@ pub fn review_backup(paths: &Paths, path: &Path, pass: &str, mode: RestoreMode, 
 
 pub(super) fn review_bytes(paths: &Paths, enc: &[u8], pass: &str, mode: RestoreMode, preserve_storage: bool) -> Result<PreparedImport> {
     let setup = (mode == RestoreMode::Setup).then_some(paths);
-    prepare(decode(enc, pass)?, setup, preserve_storage)
+    let mut review = prepare(decode(enc, pass)?, setup, preserve_storage)?;
+    if review.bundle.sync.is_some() {
+        let db = Store::open_index(paths, false)?;
+        let config = match std::fs::read(&paths.config_file) {
+            Ok(bytes) => Some(crate::store::sha_hex(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        review.reviewed_sync = Some(ReviewedSync {
+            config,
+            records: BackupData::fingerprint(&db, &review.cfg)?,
+        });
+    }
+    Ok(review)
 }
 
 #[cfg(test)]
@@ -125,15 +173,20 @@ pub(super) fn restore_bundle(paths: &Paths, b: Bundle, force: bool) -> Result<(C
 }
 
 fn prepare(mut b: Bundle, setup: Option<&Paths>, preserve_storage: bool) -> Result<PreparedImport> {
-    anyhow::ensure!(matches!(b.version, 1..=4), "Unsupported backup version {}", b.version);
+    anyhow::ensure!(matches!(b.version, 1..=5), "Unsupported backup version {}", b.version);
     anyhow::ensure!((b.version >= 3) == b.sharing.is_some(), "Invalid backup storage section");
+    anyhow::ensure!((b.version == 5) == b.sync.is_some(), "Invalid sync backup");
+    if let Some(sync) = &b.sync {
+        sync.validate()?;
+        anyhow::ensure!(b.storage_keys.is_empty(), "Unexpected storage credentials in sync backup");
+    }
     let reviewed_local = if let Some(paths) = setup {
         let (config, reviewed) = setup::combine(paths, &b.config)?;
         b.config = config;
         Some(reviewed)
     } else { None };
     // Storage policies and credentials are bound to the source profile's IDs.
-    if preserve_storage || setup.is_some() {
+    if preserve_storage || setup.is_some() || b.sync.is_some() {
         b.sharing = None;
         b.storage_keys.clear();
     }
@@ -149,7 +202,7 @@ fn prepare(mut b: Bundle, setup: Option<&Paths>, preserve_storage: bool) -> Resu
     for (id, key) in &b.storage_keys {
         anyhow::ensure!(!key.is_empty() && b.sharing.as_ref().is_some_and(|a| a.find(id).is_ok()), "Invalid file storage credential in backup");
     }
-    Ok(PreparedImport { bundle: b, cfg, reviewed_local })
+    Ok(PreparedImport { bundle: b, cfg, reviewed_local, reviewed_sync: None })
 }
 
 impl PreparedImport {
@@ -165,12 +218,19 @@ impl PreparedImport {
             .filter(|name| !name.trim().is_empty()).unwrap_or_else(|| "Unknown device".into())
     }
 
+    pub fn includes_sync(&self) -> bool { self.bundle.sync.is_some() }
+
     pub fn summary(&self) -> String {
         let b = &self.bundle;
         let cfg = &self.cfg;
         let mut lines = vec![format!(
             "{} accounts, {} standalone calendar or contact accounts, {} local archives.\nSign-ins stay on this device. Sign in again for new accounts.",
             cfg.accounts.len(), cfg.dav.len(), cfg.local.len())];
+        if let Some(sync) = &b.sync {
+            lines.push(format!("Includes {} sync records. Matching records will be updated. Other local records stay on this device.", sync.count()));
+        } else {
+            lines.push("Account settings only. This file contains no sync records.".into());
+        }
         let scope = if self.reviewed_local.is_some() {
             "Set up another device. Keep this device’s download limits, polling intervals, service choices, notifications, local archives and mail paths. New accounts use local defaults for downloads."
         } else {
@@ -203,7 +263,7 @@ impl PreparedImport {
 }
 
 fn install_snapshot(snapshot: PreparedImport, paths: &Paths, force: bool) -> Result<(Config, Vec<String>)> {
-    let PreparedImport { bundle: b, cfg, reviewed_local } = snapshot;
+    let PreparedImport { bundle: mut b, cfg, reviewed_local, reviewed_sync } = snapshot;
     let mut skipped = Vec::new();
     let dir = paths.config_file.parent().context("Missing configuration directory")?;
     crate::platform::permissions::private_dir().recursive(true).create(dir)?;
@@ -217,7 +277,6 @@ fn install_snapshot(snapshot: PreparedImport, paths: &Paths, force: bool) -> Res
     };
     let _location = crate::store::rename::restore_location_lock(paths, &cfg)?;
     let file = ConfigEdit::lock(&paths.config_file)?;
-    let config = stage(&file.path, b.config.as_bytes())?.into_temp_path();
     let old = match std::fs::read(&file.path) {
         Ok(_) if !force => bail!("{} exists; use --force to replace it (a .bak copy is kept)", paths.config_file.display()),
         Ok(data) => Some(data),
@@ -226,6 +285,10 @@ fn install_snapshot(snapshot: PreparedImport, paths: &Paths, force: bool) -> Res
     };
     if let Some(reviewed) = reviewed_local {
         reviewed.verify(paths, old.as_deref())?;
+    }
+    if let Some(before) = &reviewed_sync {
+        anyhow::ensure!(old.as_deref().map(crate::store::sha_hex) == before.config,
+            "Local settings changed after preview. Review the backup again.");
     }
     let held = store_key::lock(paths)?;
     if let Some(previous) = old.as_deref().and_then(|data| std::str::from_utf8(data).ok()).and_then(|s| validate_text(s).ok()) {
@@ -239,6 +302,39 @@ fn install_snapshot(snapshot: PreparedImport, paths: &Paths, force: bool) -> Res
         anyhow::ensure!(force, "File storage settings exist. Use --force to replace them.");
         Some(std::fs::read(&sharing_file)?)
     } else { None };
+    // Full backups always preserve the receiving device's storage and credentials.
+    // Apply records and publish the staged account file together. If SQLite
+    // cannot commit after publication, put the previous account file back.
+    if let Some(data) = b.sync.take() {
+        let db = Store::open_index(paths, false)?;
+        let mut published = false;
+        let result = db.transaction(|db| {
+            if let Some(before) = reviewed_sync {
+                anyhow::ensure!(BackupData::fingerprint(db, &cfg)? == before.records,
+                    "Local sync data changed after preview. Review the backup again.");
+            }
+            let unavailable = data.apply(db, &cfg, &mut b.config)?;
+            let installed = validate_text(&b.config)?;
+            if unavailable > 0 {
+                skipped.push(format!("{unavailable} sync records need accounts or collections that are unavailable on this device."));
+            }
+            if let Some(previous) = &old {
+                write_private(&paths.config_file.with_extension("toml.bak"), previous)?;
+            }
+            let staged = stage(&file.path, b.config.as_bytes())?.into_temp_path();
+            if force { staged.persist(&file.path)?; } else { staged.persist_noclobber(&file.path)?; }
+            published = true;
+            Ok((installed, skipped))
+        });
+        if published && result.is_err() {
+            match old {
+                Some(bytes) => write_private(&file.path, &bytes)?,
+                None => std::fs::remove_file(&file.path)?,
+            }
+        }
+        return result;
+    }
+    let config = stage(&file.path, b.config.as_bytes())?.into_temp_path();
     let mut keyring = Vec::new();
     let install = || -> Result<(Config, Vec<String>)> {
         if let Some(old) = old {

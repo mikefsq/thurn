@@ -1,5 +1,5 @@
-//! Spelling of drafts with Hunspell dictionaries from /usr/share/hunspell, /usr/share/myspell or the
-//! data directory's dict folder. Own words go to dict/personal.txt.
+//! Check drafts with Hunspell dictionaries. Custom words live in dict/personal.txt.
+use thurn_app::outgoing::spelling::{find_dictionary, language};
 use std::{cell::RefCell, ops::Range, path::{Path, PathBuf}, rc::{Rc, Weak}};
 use futures_util::{FutureExt, future::{LocalBoxFuture, Shared, WeakShared}};
 
@@ -17,27 +17,6 @@ struct Cached {
 
 thread_local! {
     static SPELLER: RefCell<Option<Cached>> = const { RefCell::new(None) };
-}
-
-/// The locale without its encoding, such as en_US. None when spelling is off.
-fn language(setting: Option<&str>) -> Option<String> {
-    match setting.map(str::trim) {
-        Some("off") => None,
-        Some(l) if !l.is_empty() => Some(l.to_string()),
-        _ => {
-            let lang = std::env::var("LC_ALL").ok().filter(|s| !s.is_empty()).or_else(|| std::env::var("LANG").ok()).unwrap_or_default();
-            let l = lang.split(['.', '@']).next().unwrap_or("");
-            Some(if matches!(l, "" | "C" | "POSIX") { "en_US" } else { l }.into())
-        }
-    }
-}
-
-/// Hunspell needs both the .aff and the .dic file.
-fn find_dictionary(lang: &str, own: &Path) -> Option<(PathBuf, PathBuf)> {
-    [own, Path::new("/usr/share/hunspell"), Path::new("/usr/share/myspell"), Path::new("/usr/share/myspell/dicts")].iter().find_map(|d| {
-        let (a, b) = (d.join(format!("{lang}.aff")), d.join(format!("{lang}.dic")));
-        (a.is_file() && b.is_file()).then_some((a, b))
-    })
 }
 
 fn load(own: &Path, lang: &str) -> Option<Speller> {

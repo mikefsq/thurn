@@ -254,7 +254,12 @@ Sign-in, credentials and backup
   thurn-cli account keyring
       Move credentials from config.toml to secure storage
 
-  thurn-cli private-sync enable STORAGE [OPTIONS]
+  thurn-cli private-sync profile STORAGE [NAME]
+      Show or set the local profile name for sync and backups without connecting.
+  thurn-cli private-sync profiles STORAGE
+      List named profiles in the bucket and path.
+  thurn-cli private-sync enable STORAGE [--profile NAME] [OPTIONS]
+      Use the saved profile unless a name is supplied. Account settings always sync.
       Use a writable storage account by name or ID. Choose areas independently.
       --tasks           Task details and project organization
       --mail            Threading and compose headers
@@ -266,9 +271,7 @@ Sign-in, credentials and backup
       --links           Task links to mail and meetings (requires --tasks)
       --local-tasks     Full local task contents (requires --tasks)
       --contacts        Full local address books and contact cards
-      --automatic       Daily encrypted snapshots of changed sync areas
-      --account-backup  Daily encrypted account settings without sign-ins or keys
-      Enter the same private sync passphrase on each enrolled device.
+      Enter the same sync passphrase on each enrolled device.
       For existing sync data, review account matches and confirm before joining.
   thurn-cli private-sync now
       Exchange encrypted changes immediately
@@ -279,7 +282,7 @@ Sign-in, credentials and backup
   thurn-cli private-sync compact
       Sync and replace old batches with verified checkpoints
   thurn-cli private-sync backup
-      Save and verify each active area separately
+      Save and verify one encrypted backup of account settings and sync data
   thurn-cli private-sync snapshots
       List stored recovery snapshots
   thurn-cli private-sync restore NAME [--confirm]
@@ -287,7 +290,7 @@ Sign-in, credentials and backup
   thurn-cli private-sync delete-snapshot NAME --confirm
       Delete one recovery snapshot from shared storage
   thurn-cli private-sync disable
-      Stop private sync on this device, keeping the remote history
+      Stop sync on this device, keeping the remote history
   thurn-cli export FILE [--include-storage-keys]
       Encrypt settings without sign-ins. Include storage keys only on request.
 

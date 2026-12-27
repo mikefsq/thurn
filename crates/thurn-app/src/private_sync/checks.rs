@@ -101,7 +101,7 @@ impl Index {
         // A missing or malformed hint must never prevent reading the actual log.
         let fallback = index.refresh(s, force).await.is_err();
         if fallback {
-            log::warn!("Private sync change marker unavailable, checking full history");
+            log::warn!("Sync change marker unavailable, checking full history");
         }
         Ok((index, fallback))
     }
@@ -147,6 +147,9 @@ pub(super) fn stamp(s: &Sync<'_>, area: &str) -> Result<String> {
         "calendar" | "visibility" => revision("collections").to_string(),
         _ => revision(area).to_string(),
     };
+    if area == "tasks" {
+        key.push_str(":portable-views");
+    }
     if !matches!(area, "contacts" | "mail" | "local-tasks") {
         let meta = std::fs::metadata(&s.paths.config_file)?;
         #[cfg(unix)]

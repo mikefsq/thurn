@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 pub(super) type Records = BTreeMap<String, Value>;
 
 enum Scope {
+    Profiles(String),
     Mail,
     Annotations(Mailboxes),
     Settings(Settings),
@@ -41,6 +42,13 @@ pub(super) fn diff<'a>(a: &'a Records, b: &'a Records) -> impl Iterator<Item = &
 }
 
 impl Snapshot {
+    pub fn profiles(values: Records, target: &str) -> Self {
+        Self {
+            values,
+            scope: Scope::Profiles(target.to_owned()),
+        }
+    }
+
     pub fn read(store: &Store, cfg: &Config, area: &str, local: bool) -> Result<Self> {
         let mut values = Records::new();
         let scope = match area {
@@ -62,6 +70,7 @@ impl Snapshot {
                 Scope::Mail
             }
             "tasks" | "links" => {
+                let tasks = Relationships::read(store, cfg, local, area == "links", &mut values)?;
                 if area == "tasks" {
                     let defs = Prefs::load(store)?.definitions();
                     for (id, tag) in defs.tags {
@@ -70,20 +79,15 @@ impl Snapshot {
                     for (id, folder) in defs.folders {
                         values.insert(format!("folder/{id}"), folder.into());
                     }
-                    for view in defs.saved {
+                    for mut view in defs.saved {
+                        let Some(scope) = tasks.export_scope(&view.scope) else {
+                            continue;
+                        };
+                        view.scope = scope;
                         values.insert(format!("view/{}", view.name), serde_json::to_value(view)?);
                     }
                 }
-                Scope::Tasks(
-                    Box::new(Relationships::read(
-                        store,
-                        cfg,
-                        local,
-                        area == "links",
-                        &mut values,
-                    )?),
-                    area == "links",
-                )
+                Scope::Tasks(Box::new(tasks), area == "links")
             }
             _ => Scope::Settings(Settings::read(area, store, cfg, &mut values)?),
         };
@@ -92,6 +96,7 @@ impl Snapshot {
 
     pub fn available(&self, key: &str) -> bool {
         match &self.scope {
+            Scope::Profiles(_) => true,
             Scope::Mail => matches!(key, "threads" | "headers"),
             Scope::Annotations(a) => a.available(key),
             Scope::Settings(s) => s.available(key),
@@ -108,8 +113,34 @@ impl Snapshot {
         }
     }
 
+    // A restore stages one configuration document for both accounts and calendar defaults.
+    pub(super) fn update_calendar(&self, text: &mut String, values: &Records) -> Result<()> {
+        let Scope::Settings(settings) = &self.scope else {
+            anyhow::bail!("Invalid calendar snapshot");
+        };
+        let mut doc = text.parse()?;
+        settings.update_document(&mut doc, &self.values, values)?;
+        *text = doc.to_string();
+        Ok(())
+    }
+
     pub fn write(&self, db: &Store, values: &Records, file: Option<File>) -> Result<()> {
         let tasks = match &self.scope {
+            Scope::Profiles(target) => {
+                let (file, doc) = file.context("Missing account settings")?;
+                let text = doc.to_string();
+                let deleted = self
+                    .values
+                    .keys()
+                    .filter(|k| !values.contains_key(*k))
+                    .cloned()
+                    .collect();
+                let merged = super::profiles::apply(&text, values, target, &deleted)?;
+                if text != merged {
+                    file.save(&merged)?;
+                }
+                return Ok(());
+            }
             Scope::Settings(s) => return s.write(db, file, &self.values, values),
             Scope::Local(l) => return l.apply(db, &self.values, values),
             Scope::Annotations(a) => {
@@ -157,15 +188,23 @@ impl Snapshot {
                 defs.folders
                     .insert(id.to_owned(), serde_json::from_value(value.clone())?);
             } else if let Some(id) = key.strip_prefix("view/") {
-                let v: ViewDefinition = serde_json::from_value(value.clone())?;
+                let mut v: ViewDefinition = serde_json::from_value(value.clone())?;
                 ensure!(v.name == id, "Invalid saved view identity");
+                v.scope = tasks
+                    .import_scope(&v.scope)
+                    .context("Missing saved view source")?;
                 views.insert(id.to_owned(), v);
             }
         }
         defs.saved = defs
             .saved
             .into_iter()
-            .filter_map(|v| views.remove(&v.name))
+            .filter_map(|v| {
+                // Keep local-only and temporarily unavailable views across unrelated edits.
+                views
+                    .remove(&v.name)
+                    .or_else(|| tasks.export_scope(&v.scope).is_none().then_some(v))
+            })
             .collect();
         defs.saved.extend(views.into_values());
         prefs.apply_definitions(defs);
@@ -211,6 +250,7 @@ url = "https://dav.example/"
             calendar::task_items(store, &calendar::visible_calendars(store, &cfg)?)?.remove(0);
         let key = format!("task.workflow.v1.{}", task.id());
         let mut workflow = serde_json::to_value(Workflow::default())?;
+        workflow["project"] = Value::Bool(true);
         workflow["flagged"] = Value::Bool(name == "first");
         workflow["source"] =
             serde_json::json!({"account": name, "message": "local message", "row": row, "date": 0});
@@ -235,5 +275,56 @@ url = "https://dav.example/"
     let workflow: Value = serde_json::from_str(&b.db.state("second", &key)?.unwrap())?;
     assert_eq!(workflow["flagged"], true);
     assert_eq!(workflow["source"]["row"], 57);
+
+    // Two profiles have distinct account IDs for the same provider collection.
+    let ma = crate::tasks::Model::load(&a.db, &cfg)?;
+    let mb = crate::tasks::Model::load(&b.db, &other)?;
+    let item = &ma.items[0];
+    let mut prefs = Prefs::load(&a.db)?;
+    for (name, scope) in [
+        ("All", "All Tasks".into()),
+        ("List", item.task.binding.list.id.to_string()),
+        ("Project", format!("project:{}", item.id())),
+    ] {
+        prefs.saved.push(crate::tasks::views::Saved {
+            name: name.into(),
+            scope,
+            ..Default::default()
+        });
+    }
+    prefs.save(&a.db)?;
+    let exported = Snapshot::read(&a.db, &cfg, "tasks", false)?;
+    let peer = Snapshot::read(&b.db, &other, "tasks", false)?;
+    let empty = crate::headless::Session::new(0)?;
+    let unconfigured = Snapshot::read(&empty.db, &cfg, "tasks", false)?;
+    for name in ["List", "Project"] {
+        let k = format!("view/{name}");
+        assert!(!unconfigured.ready(&k, exported.values.get(&k)));
+        assert!(peer.ready(&k, exported.values.get(&k)));
+        let legacy = serde_json::to_value(
+            prefs
+                .definitions()
+                .saved
+                .into_iter()
+                .find(|v| v.name == name)
+                .unwrap(),
+        )?;
+        assert!(exported.ready(&k, Some(&legacy)));
+        assert!(!peer.ready(&k, Some(&legacy)));
+    }
+    peer.write(&b.db, &exported.values, None)?;
+    let received = Prefs::load(&b.db)?;
+    assert_eq!(received.saved.len(), 3);
+    for view in &received.saved {
+        assert_eq!(
+            view.hits(&mb, &received, jiff::Zoned::now().date(), "")
+                .len(),
+            1
+        );
+    }
+    assert_eq!(
+        Snapshot::read(&b.db, &other, "tasks", false)?.values,
+        exported.values
+    );
     Ok(())
 }

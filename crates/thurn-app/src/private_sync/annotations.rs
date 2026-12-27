@@ -22,7 +22,7 @@ impl Mailboxes {
             };
             ensure!(
                 map.insert(id, a.name.clone()).is_none(),
-                "Ambiguous private sync mail account"
+                "Ambiguous sync mail account"
             );
         }
         Ok(Self(map))

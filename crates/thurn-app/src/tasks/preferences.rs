@@ -31,7 +31,7 @@ pub(crate) struct TagDefinition {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ViewDefinition {
     pub(crate) name: String,
-    scope: String,
+    pub(crate) scope: String,
     query: String,
     sort: u32,
     group: u32,
@@ -49,7 +49,7 @@ struct Device {
 }
 
 impl Prefs {
-    /// Keep selectors, geometry, list exclusions, filing and row positions on this device.
+    /// Filing and ordering use separate portable records. Exclude window preferences.
     pub fn definitions(&self) -> Definitions {
         Definitions {
             tags: self

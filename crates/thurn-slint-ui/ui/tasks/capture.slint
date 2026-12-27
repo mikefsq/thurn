@@ -66,11 +66,12 @@ export component TagChangeWindow inherits AppWindow {
     }
 }
 
-/// Destination for a move.
+/// Select a destination or task.
 export component TaskChoiceWindow inherits AppWindow {
     in property <string> heading;
     in property <string> caption;
     in property <[string]> choices;
+    in property <string> action;
     in property <string> tip;
     in-out property <int> index;
     callback accepted(index: int);
@@ -83,7 +84,7 @@ export component TaskChoiceWindow inherits AppWindow {
         Choice { model: root.choices; index: root.index; label: root.heading; picked(i) => { root.index = i; } }
         ButtonRow {
             if root.caption != "": TipButton { text: "Cancel"; clicked => { Frame.close(); } }
-            TipButton { text: "Move"; tip: root.tip; clicked => { root.accepted(root.index); } }
+            TipButton { text: root.action; tip: root.tip; clicked => { root.accepted(root.index); } }
         }
     }
 }

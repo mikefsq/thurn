@@ -2,7 +2,7 @@
 //! Older drafts without a link still upload and sign at send time.
 mod accounts;
 mod backup;
-pub use backup::settings_backup_filename;
+pub use backup::{DEFAULT_PROFILE, settings_backup_filename, validate_profile};
 pub use accounts::{Accounts, Mode, Rule, RuleChange, StoragePolicy};
 mod objects;
 use thurn_net::s3::{self, ObjectStore};
@@ -161,7 +161,7 @@ impl Settings {
         self.validate()?;
         let secret = crate::secrets::lookup("sharing", &self.key(paths))?
             .filter(|s| !s.is_empty())
-            .context("Enter the secret key in Settings under File Storage.")?;
+            .context("Open the storage account in Settings and enter its S3 secret key.")?;
         Ok(zeroize::Zeroizing::new(secret))
     }
     pub fn namespace(&self) -> String {

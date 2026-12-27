@@ -4,19 +4,9 @@ use super::*;
 use crate::store::sha_hex;
 use checks::{date, size};
 
-#[derive(Serialize, Deserialize)]
-struct Archive {
-    format: String,
-    area: String,
-    created: i64,
-    values: Records,
-}
-
 #[derive(Serialize, Deserialize, Default)]
 struct Saved {
-    checked: i64,
     created: i64,
-    digest: String,
     name: String,
 }
 
@@ -60,47 +50,38 @@ pub fn summary(db: &Store, services: Services, database: bool, failed: bool) -> 
     ))
 }
 
-/// Show the most recent verified copy for each kind, independently of the sync check.
-pub fn backup_status(db: &Store, services: Services, database: bool) -> Result<String> {
+pub fn backup_status(db: &Store) -> Result<String> {
     let Some(entry) = enrolled(db)? else {
         return Ok(String::new());
     };
-    let mut times = Vec::new();
-    for area in entry.areas(services, database) {
-        let saved: Saved = checks::read(db, &saved_key(&entry.target, area))?;
-        times.push(saved.created);
+    let saved: Saved = checks::read(db, &saved_key(&entry.target, "full"))?;
+    if saved.created == 0 {
+        return Ok(String::new());
     }
-    let accounts: Saved = checks::read(db, &saved_key(&entry.target, "accounts"))?;
-    let mut lines = Vec::new();
-    // Only report a full set if every currently enabled area has a verified copy.
-    if let Some(t) = times.into_iter().min().filter(|t| *t > 0) {
-        lines.push(format!(
-            "Sync data backed up · oldest active snapshot {}",
-            date(t)?
-        ));
-    } else if entry.extra.automatic {
-        lines.push("Waiting for the first complete sync data backup.".into());
-    }
-    if accounts.created > 0 {
-        lines.push(format!(
-            "Account settings backed up {}",
-            date(accounts.created)?
-        ));
-    } else if entry.extra.account_backup {
-        lines.push("Waiting for the first account settings backup.".into());
-    }
-    Ok(lines.join("\n"))
+    Ok(format!("Last verified backup {}", date(saved.created)?))
 }
 
-pub(crate) fn forget_account_backup(paths: &Paths, storage: &Settings, name: &str) -> Result<()> {
-    let db = Store::open(paths)?;
-    let key = saved_key(&storage.key(paths), "accounts");
+fn forget(db: &Store, target: &str, name: &str) -> Result<()> {
+    let key = saved_key(target, "full");
     db.transaction(|db| {
         if checks::read::<Saved>(db, &key)?.name == name {
             db.set_state("", &key, None)?;
         }
         Ok(())
     })
+}
+
+pub(crate) fn forget_backup(
+    paths: &Paths,
+    storage: &Settings,
+    profile: &str,
+    name: &str,
+) -> Result<()> {
+    forget(
+        &Store::open(paths)?,
+        &profile_target(storage, paths, profile)?,
+        name,
+    )
 }
 
 fn with_sync<T>(
@@ -111,7 +92,7 @@ fn with_sync<T>(
 ) -> Result<T> {
     let db = Store::open(paths)?;
     let _guard = lock(paths)?;
-    let e = enrolled(&db)?.context("Enable private sync first")?;
+    let e = enrolled(&db)?.context("Enable sync first")?;
     ensure!(
         id.is_none_or(|v| v == e.storage),
         "Reopen the selected storage account"
@@ -125,7 +106,7 @@ fn with_sync<T>(
         paths,
         report: &|_| {},
         db: &db,
-        storage: s.open(paths)?,
+        storage: s.open(paths)?.with_profile(&e.profile)?,
         local_tasks: e.extra.local_tasks,
         password: secrets::MasterPassword::new(
             secrets::lookup(KEY_KIND, &e.target)?.context("Set the sync passphrase again")?,
@@ -144,7 +125,7 @@ pub fn usage(paths: &Paths, services: Services, id: Option<&str>) -> Result<Stri
                 size(s.db.private_state_bytes()? as u64)
             ),
             format!(
-                "Stored history  {} in {objects} batches\nChange markers  {}\nRecovery and account backups  {}\nTotal in storage  {}",
+                "Stored history  {} in {objects} batches\nChange markers  {}\nBackups  {}\nTotal in storage  {}",
                 size(history),
                 size(hints),
                 size(backups),
@@ -162,161 +143,134 @@ pub fn usage(paths: &Paths, services: Services, id: Option<&str>) -> Result<Stri
             if c.checkpoint > 0 {
                 line += &format!(", compacted {}", date(c.checkpoint)?);
             }
-            let saved: Saved = checks::read(s.db, &saved_key(&s.target, area))?;
-            if saved.created > 0 {
-                line += &format!(", backed up {}", date(saved.created)?);
-            }
             lines.push(line);
         }
-        let accounts: Saved = checks::read(s.db, &saved_key(&s.target, "accounts"))?;
-        if accounts.created > 0 {
-            lines.push(format!("Last account backup  {}", date(accounts.created)?));
+        let status = backup_status(s.db)?;
+        if !status.is_empty() {
+            lines.push(status);
         }
         Ok(lines.join("\n"))
     })
 }
 
-impl Sync<'_> {
-    async fn save_area(&mut self, area: &str, now: i64, manual: bool) -> Result<()> {
-        let key = saved_key(&self.target, area);
-        let mut last: Saved = checks::read(self.db, &key)?;
-        let time = jiff::Timestamp::from_second(now)?;
-        let name = if area == "accounts" {
-            let name = crate::sharing::settings_backup_filename(
-                &format!(
-                    "{}-{}",
-                    if manual { "manual" } else { "automatic" },
-                    Uuid::new_v4()
-                ),
-                time,
-            )?;
-            let (_, data) = crate::accounts::encrypted_backup(self.paths, &self.password, false)?;
-            self.storage
-                .save_account_backup(self.paths, &name, &data)
-                .await?;
-            name
-        } else {
-            let cfg = Config::existing(&self.paths.config_file)?;
-            let values = self
-                .db
-                .transaction(|db| Ok(Snapshot::read(db, &cfg, area, self.local_tasks)?.values))?;
-            let digest = sha_hex(&serde_json::to_vec(&values)?);
-            if !manual && last.digest == digest && self.storage.has_snapshot(&last.name).await? {
-                last.checked = now;
-                return checks::write(self.db, &key, &last);
+// The portable account document already includes mail preferences, feeds and
+// calendar settings. Store the remaining data in the same authenticated file.
+// Create local collections before resolving visibility, tasks and their links.
+const AREAS: [&str; 8] = [
+    "local-tasks",
+    "contacts",
+    "mail",
+    "annotations",
+    "visibility",
+    "tasks",
+    "links",
+    "calendar",
+];
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BackupData {
+    areas: BTreeMap<String, Records>,
+}
+
+impl BackupData {
+    pub(crate) fn capture(db: &Store, cfg: &Config) -> Result<Self> {
+        db.transaction(|db| {
+            let mut areas = BTreeMap::new();
+            for area in AREAS {
+                let snapshot = Snapshot::read(db, cfg, area, true)?;
+                areas.insert(area.to_string(), snapshot.values);
             }
-            let name = format!(
-                "{}-{area}-{}.backup",
-                time.strftime("%Y%m%dT%H%M%SZ"),
-                Uuid::new_v4()
-            );
-            let archive = Archive {
-                format: "thurn-recovery-v1".into(),
-                area: area.into(),
-                created: now,
-                values,
-            };
-            let plain = secrets::MasterPassword::new(serde_json::to_string(&archive)?);
-            let data = secrets::seal_backup(&self.password, plain.as_bytes())?;
-            ensure!(
-                data.len() <= 16 * 1024 * 1024,
-                "The {area} snapshot exceeds 16 MiB"
-            );
-            self.storage.save_snapshot(self.paths, &name, &data).await?;
-            last.digest = digest;
-            name
-        };
-        log::info!("Private sync {area}: recovery copy verified");
-        last.name = name;
-        last.created = now;
-        last.checked = now;
-        checks::write(self.db, &key, &last)
+            Ok(Self { areas })
+        })
     }
 
-    pub(super) async fn scheduled(
-        &mut self,
-        due: &[(&'static str, String)],
-        opts: Options,
-        now: i64,
-    ) -> Result<()> {
-        let mut errors = Vec::new();
-        let mut planned = Vec::new();
-        for area in due
-            .iter()
-            .map(|v| v.0)
-            .filter(|_| opts.automatic)
-            .chain(opts.account_backup.then_some("accounts"))
-        {
-            match checks::read::<Saved>(self.db, &saved_key(&self.target, area)) {
-                Ok(last) if checks::expired(now, last.checked, checks::DAY) => planned.push(area),
-                Ok(_) => {}
-                Err(e) => errors.push(format!("{area}: {e}")),
-            }
-        }
-        for (i, &area) in planned.iter().enumerate() {
-            (self.report)(Progress::Backup {
-                area,
-                current: i + 1,
-                total: planned.len(),
-            });
-            if let Err(e) = self.save_area(area, now, false).await {
-                log::warn!("Private sync {area}: daily backup failed");
-                errors.push(format!("{area}: {e}"));
-            }
-        }
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
-            errors.is_empty(),
-            "Daily backup failed. {}",
-            errors.join(", ")
+            self.areas.len() == AREAS.len() && AREAS.iter().all(|k| self.areas.contains_key(*k)),
+            "Incomplete or unsupported sync backup"
         );
         Ok(())
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.areas.values().map(Records::len).sum()
+    }
+
+    pub(crate) fn fingerprint(db: &Store, cfg: &Config) -> Result<String> {
+        Ok(sha_hex(&serde_json::to_vec(&Self::capture(db, cfg)?)?))
+    }
+
+    // Called inside the account install transaction, using the incoming config
+    // and the destination's local IDs. Never overwrite the live sync log.
+    pub(crate) fn apply(&self, db: &Store, cfg: &Config, text: &mut String) -> Result<usize> {
+        let mut skipped = 0;
+        for area in AREAS {
+            let local = Snapshot::read(db, cfg, area, true)?;
+            let mut out = local.values.clone();
+            for (key, value) in &self.areas[area] {
+                if local.available(key) && local.ready(key, Some(value)) {
+                    out.insert(key.clone(), value.clone());
+                } else {
+                    skipped += 1;
+                }
+            }
+            if local.values != out {
+                if area == "calendar" {
+                    local.update_calendar(text, &out)?;
+                } else {
+                    local.write(db, &out, None)?;
+                }
+                notify(db, area)?;
+            }
+        }
+        // Force a fresh comparison on the next sync, including settings that
+        // arrived in the configuration document instead of the database.
+        if let Some(entry) = enrolled(db)? {
+            for area in entry.areas(Services::ALL, true) {
+                let key = checks::Check::key(&entry.target, area);
+                let mut check: checks::Check = checks::read(db, &key)?;
+                check.quick = false;
+                checks::write(db, &key, &check)?;
+                db.set_state(
+                    "",
+                    &format!("{ENROLLMENT}.{}.{area}.last", entry.target),
+                    None,
+                )?;
+            }
+        }
+        Ok(skipped)
     }
 }
 
 pub fn backup(paths: &Paths, services: Services, id: Option<&str>) -> Result<usize> {
-    backup_with_progress(paths, services, id, BackupScope::SyncData, &|_| {})
-}
-
-#[derive(Clone, Copy)]
-pub enum BackupScope {
-    SyncData,
-    AccountSettings,
-    Both,
+    backup_with_progress(paths, services, id, &|_| {})
 }
 
 pub fn backup_with_progress(
     paths: &Paths,
     services: Services,
     id: Option<&str>,
-    scope: BackupScope,
     report: &dyn Fn(Progress),
 ) -> Result<usize> {
-    with_sync(paths, services, id, |s, areas| {
-        block_on(async {
-            let now = jiff::Timestamp::now().as_second();
-            let mut areas = match scope {
-                BackupScope::AccountSettings => Vec::new(),
-                _ => areas.to_vec(),
-            };
-            if !matches!(scope, BackupScope::SyncData) {
-                areas.push("accounts");
-            }
-            for (i, &area) in areas.iter().enumerate() {
-                report(Progress::Backup {
-                    area,
-                    current: i + 1,
-                    total: areas.len(),
-                });
-                s.save_area(area, now, true).await?;
-            }
-            Ok(areas.len())
-        })
+    with_sync(paths, services, id, |s, _| {
+        report(Progress::Backup);
+        let now = jiff::Timestamp::now();
+        let name =
+            crate::sharing::settings_backup_filename(&format!("full-{}", Uuid::new_v4()), now)?;
+        let data = crate::accounts::encrypted_snapshot(paths, s.db, &s.password)?;
+        block_on(s.storage.save_backup(paths, &name, &data))?;
+        let saved = Saved {
+            name,
+            created: now.as_second(),
+        };
+        checks::write(s.db, &saved_key(&s.target, "full"), &saved)?;
+        Ok(1)
     })
 }
 
 pub fn snapshots(paths: &Paths, services: Services, id: Option<&str>) -> Result<Vec<String>> {
     with_sync(paths, services, id, |s, _| {
-        block_on(s.storage.list_snapshots())
+        block_on(s.storage.list_settings_backups())
     })
 }
 
@@ -327,128 +281,36 @@ pub fn delete_snapshot(
     name: &str,
 ) -> Result<()> {
     with_sync(paths, services, id, |s, _| {
-        block_on(s.storage.remove_snapshot(name))?;
-        for area in enrolled(s.db)?
-            .context("Sync setup changed")?
-            .areas(Services::ALL, true)
-        {
-            let key = saved_key(&s.target, area);
-            if checks::read::<Saved>(s.db, &key)?.name == name {
-                s.db.set_state("", &key, None)?;
-            }
-        }
-        Ok(())
+        block_on(s.storage.delete_settings_backup(name))?;
+        forget(s.db, &s.target, name)
     })
 }
 
 pub struct Review {
     pub detail: String,
-    pub changes: usize,
     target: String,
-    archive: Archive,
-    before: String,
-}
-
-fn compare(local: &Snapshot, archive: &Archive) -> Result<(Records, String, usize, usize)> {
-    let mut out = local.values.clone();
-    let (mut added, mut skipped) = (0, 0);
-    for (key, value) in &archive.values {
-        if local.available(key) && local.ready(key, Some(value)) {
-            if out.insert(key.clone(), value.clone()).is_none() {
-                added += 1;
-            }
-        } else {
-            skipped += 1;
-        }
-    }
-    let before = sha_hex(&serde_json::to_vec(&(&local.values, &out))?);
-    Ok((out, before, added, skipped))
+    import: crate::accounts::PreparedImport,
 }
 
 pub fn preview(paths: &Paths, services: Services, id: Option<&str>, name: &str) -> Result<Review> {
-    with_sync(paths, services, id, |s, areas| {
-        let data = block_on(s.storage.snapshot(name))?;
-        let archive: Archive = serde_json::from_slice(&secrets::open_backup(&s.password, &data)?)?;
-        ensure!(
-            archive.format == "thurn-recovery-v1" && areas.contains(&archive.area.as_str()),
-            "Enable this snapshot’s sync area in a compatible build first"
-        );
-        let cfg = Config::existing(&paths.config_file)?;
-        let local =
-            s.db.transaction(|db| Snapshot::read(db, &cfg, &archive.area, s.local_tasks))?;
-        let (out, before, added, skipped) = compare(&local, &archive)?;
-        let changes = records::diff(&local.values, &out).count();
-        let detail = format!(
-            "{} · {}\n{} new, {} replaced, {} unavailable. Records absent from this snapshot will be kept. Restored changes will sync to other devices.",
-            archive.area,
-            date(archive.created)?,
-            added,
-            changes - added,
-            skipped
-        );
+    with_sync(paths, services, id, |s, _| {
+        let data = block_on(s.storage.settings_backup(name))?;
+        let import = crate::accounts::review_setup(paths, &data, &s.password)?;
         Ok(Review {
-            detail,
-            changes,
+            detail: import.summary(),
             target: s.target.clone(),
-            archive,
-            before,
+            import,
         })
     })
 }
 
-// Apply exactly the authenticated data that was reviewed. A new local change
-// or a newly available provider mapping requires a fresh preview.
 pub fn restore(paths: &Paths, services: Services, id: Option<&str>, review: Review) -> Result<()> {
-    with_sync(paths, services, id, |s, areas| {
-        let area = review.archive.area.as_str();
+    with_sync(paths, services, id, |s, _| {
         ensure!(
-            review.target == s.target && areas.contains(&area),
-            "Sync setup changed. Review the snapshot again."
+            review.target == s.target,
+            "Sync setup changed. Review the backup again."
         );
-        let file = matches!(area, "preferences" | "calendar" | "subscriptions")
-            .then(|| crate::config::edit::ConfigEdit::open(&paths.config_file))
-            .transpose()?;
-        let cfg = Config::existing(&paths.config_file)?;
-        s.db.transaction(|db| {
-            let local = Snapshot::read(db, &cfg, area, s.local_tasks)?;
-            let (out, before, _, _) = compare(&local, &review.archive)?;
-            ensure!(
-                before == review.before,
-                "Local data changed. Review the snapshot again."
-            );
-            if local.values == out {
-                return Ok(());
-            }
-            let key = format!("{ENROLLMENT}.{}.{area}", s.target);
-            let mut log: Log = checks::read(db, &key)?;
-            let author = Uuid::new_v4().to_string();
-            for k in records::diff(&local.values, &out) {
-                let clock = log
-                    .heads
-                    .get(k)
-                    .map_or(0, |r| r.clock)
-                    .checked_add(1)
-                    .context("Invalid sync revision")?;
-                log.heads.insert(
-                    k.clone(),
-                    Revision {
-                        clock,
-                        author: author.clone(),
-                        value: out.get(k).cloned(),
-                    },
-                );
-                log.applied.insert(k.clone());
-                log.pending.insert(k.clone());
-            }
-            checks::write(db, &key, &log)?;
-            let hint = checks::Check::key(&s.target, area);
-            let mut check: checks::Check = checks::read(db, &hint)?;
-            check.pending = true;
-            check.quick = false;
-            checks::write(db, &hint, &check)?;
-            db.set_state("", &format!("{key}.last"), None)?;
-            notify(db, area)?;
-            local.write(db, &out, file)
-        })
+        review.import.install(paths, true)?;
+        Ok(())
     })
 }

@@ -118,7 +118,7 @@ export component SchedulePanel inherits VerticalLayout {
             }
             if root.view.event && root.view.choices.length > 0: Check {
                 text: "Follow event changes";
-                tip: "Update the task deadline when this event moves. The event link stays on this device.";
+                tip: "Update the task deadline when this event moves. Sync can include the event link.";
                 value: root.view.follow;
                 flipped(on) => { root.run("follow", on ? 1 : 0); }
             }

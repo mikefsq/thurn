@@ -177,6 +177,8 @@ export component RichToolbar inherits Rectangle {
             tip: "More toolbar actions";
             clicked => { menu.show({ x: 0px, y: self.height }); }
             menu := ContextMenuArea {
+                x: 0px;
+                y: 0px;
                 width: 0px;
                 height: 0px;
                 Menu {
@@ -249,7 +251,10 @@ export component RichTextEditor inherits Rectangle {
     changed emoji-ask => { chooser.show(); }
 
     menu := ContextMenuArea {
-        // No size, so a right click reaches Rust first and the menu knows the misspelled word.
+        // open-menu receives viewport coordinates. Pin the zero-sized anchor
+        // to that origin so Slint doesn't center it and offset the popup.
+        x: 0px;
+        y: 0px;
         width: 0px;
         height: 0px;
         Menu {

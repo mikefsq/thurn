@@ -5,9 +5,9 @@ pub(super) fn publish_client_secret(acct: &Account, secret: &str, publish: impl 
     publish_credential("client_secret", &acct.name, &encoded, publish)
 }
 
-pub(super) fn publish_credential(kind: &str, key: &str, secret: &str, publish: impl FnOnce() -> Result<Config>) -> Result<Config> {
+pub(crate) fn publish_credential<T>(kind: &str, key: &str, secret: &str, publish: impl FnOnce() -> Result<T>) -> Result<T> {
     use crate::secrets;
-    let previous = secrets::lookup(kind, key)?;
+    let previous = secrets::lookup(kind, key)?.map(secrets::MasterPassword::new);
     secrets::set(kind, key, secret)?;
     let result = (|| {
         anyhow::ensure!(secrets::lookup(kind, key)?.as_deref() == Some(secret), "Could not verify the saved credential");

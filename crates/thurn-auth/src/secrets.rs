@@ -35,6 +35,9 @@ pub fn isolated() -> bool {
     cfg!(any(test, feature = "test-support")) && !DESKTOP.load(Ordering::Relaxed)
 }
 
+/// Stable credential kind shared by every desktop backend.
+pub const SYNC_PASSWORD: &str = "private-sync-v1";
+
 pub type MasterPassword = zeroize::Zeroizing<String>;
 static VAULT: OnceLock<vault::Vault> = OnceLock::new();
 

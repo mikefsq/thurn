@@ -14,7 +14,7 @@ fn target(kind: &str, name: &str) -> String {
 }
 fn parse(target: &str) -> Option<(String, String)> {
     let (kind, key) = target.strip_prefix(PREFIX)?.split_once('/')?;
-    if !matches!(kind, "dav" | "cal" | "password" | "client_secret" | "sharing")
+    if !matches!(kind, "dav" | "cal" | "password" | "client_secret" | "sharing" | super::SYNC_PASSWORD)
         || key.is_empty()
         || !key.len().is_multiple_of(2)
         || !key.is_ascii()
@@ -86,7 +86,7 @@ pub(crate) fn lookup_entry(kind: &str, name: &str) -> Result<Option<(String, boo
 pub(crate) fn set_entry(kind: &str, name: &str, secret: &str, legacy: bool) -> Result<()> {
     ensure!(enabled(), "Credential Manager disabled for this profile");
     ensure!(
-        matches!(kind, "dav" | "cal" | "password" | "client_secret" | "sharing"),
+        matches!(kind, "dav" | "cal" | "password" | "client_secret" | "sharing" | super::SYNC_PASSWORD),
         "Unknown credential kind"
     );
     let mut key = wide(target(kind, name).as_ref())?;
@@ -190,5 +190,7 @@ fn target_keys_round_trip() {
         );
     }
     assert!(!target("cal", "a").eq_ignore_ascii_case(&target("cal", "A")));
+    let kind = super::SYNC_PASSWORD;
+    assert_eq!(parse(&target(kind, "profile")), Some((kind.into(), "profile".into())));
     assert!(parse("unrelated").is_none());
 }

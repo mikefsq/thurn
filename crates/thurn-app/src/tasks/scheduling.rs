@@ -68,6 +68,22 @@ pub struct Day {
     pub starts: Vec<WorkBlock>,
 }
 
+pub(super) fn working_day(date: Date, hours: (u32, u32), bounds: Period) -> Result<Period> {
+    let (from, to) = hours;
+    ensure!(
+        from < to && to <= 24,
+        "Check your working hours in Calendar settings."
+    );
+    let hour = |h: u32| {
+        cal::Tz::LOCAL.resolve(date.at(0, 0, 0, 0).checked_add(i64::from(h).hours()).ok()?)
+    };
+    // A missing clock hour must not suppress the rest of the week's slots.
+    Ok(match (hour(from), hour(to)) {
+        (Some(a), Some(b)) => (a.max(bounds.0), b.min(bounds.1)),
+        _ => (bounds.0, bounds.0),
+    })
+}
+
 /// Busy periods must already be sorted, as returned by [busy].
 pub fn week(
     first: Date,
@@ -76,11 +92,6 @@ pub fn week(
     busy: &[Period],
     length: u16,
 ) -> Result<Vec<Day>> {
-    let (from, to) = hours;
-    ensure!(
-        from < to && to <= 24,
-        "Check your working hours in Calendar settings."
-    );
     ensure!(
         (1..=1440).contains(&length),
         "Choose a duration between 1 and 1440 minutes."
@@ -88,13 +99,7 @@ pub fn week(
     (0..7)
         .map(|i| {
             let date = first.checked_add(i.days())?;
-            let hour = |h: u32| {
-                cal::Tz::LOCAL.resolve(date.at(0, 0, 0, 0).checked_add(i64::from(h).hours()).ok()?)
-            };
-            let mut free = match (hour(from), hour(to)) {
-                (Some(a), Some(b)) => gaps((a.max(bounds.0), b.min(bounds.1)), busy),
-                _ => vec![],
-            };
+            let mut free = gaps(working_day(date, hours, bounds)?, busy);
             free.retain(|(a, b)| {
                 a.checked_add(i64::from(length).minutes())
                     .is_ok_and(|end| *b >= end)

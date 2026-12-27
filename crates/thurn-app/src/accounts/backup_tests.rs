@@ -77,7 +77,7 @@ fn restore_validates_the_bundle_before_replacing_live_files() {
     let original = std::fs::read_to_string(&p.config_file).unwrap();
     write_private(&p.tokens().join("home.json"), b"existing").unwrap();
     let bundle = || Bundle {
-        version: 1, device: None,
+        version: 1, sync: None, device: None,
         config: format!("# restored\n{original}"),
         sharing: None, storage_keys: BTreeMap::new(),
     };
@@ -183,7 +183,7 @@ fn storage_backup_rebinds_only_opted_in_keys_and_preserves_rules() -> Result<()>
     assert_eq!(&**s.secret(&target)?, secret);
     assert!(!String::from_utf8(previous)?.contains(secret));
     assert_ne!(s.key(&source), s.key(&target));
-    let legacy = Bundle { version: 2, device: None, config: std::fs::read_to_string(&source.config_file)?, sharing: None, storage_keys: BTreeMap::new() };
+    let legacy = Bundle { version: 2, sync: None, device: None, config: std::fs::read_to_string(&source.config_file)?, sharing: None, storage_keys: BTreeMap::new() };
     restore_bundle(&target, legacy, true)?;
     assert_eq!(Accounts::load(&target)?.rule(&mail), rule);
     Ok(())
@@ -289,6 +289,8 @@ fn setup_keeps_local_preferences_and_rebinds_shared_settings() -> Result<()> {
     let target = tmp("laptop-settings");
     check_and_write(&source.config_file, DESKTOP)?;
     let laptop = format!("{LAPTOP}\n[[local]]\nname='archive'\npath='{}'\n", target.data_dir.display());
+    // Independently configured mail and DAV logins can differ in case.
+    let laptop = laptop.replace("user=\"user\"", "user=\"User\"").replace("user = \"user\"", "user = \"USER\"");
     check_and_write(&target.config_file, &laptop)?;
     let before = validate_text(&laptop)?;
     let file = source.data_dir.join("desktop.backup");

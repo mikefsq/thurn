@@ -33,6 +33,7 @@ export struct TaskForm {
     suggested-tags: [string],
     selection-title: string,
     lines: [TaskLine],
+    email-notice: string,
     activity: [string],
     series: bool,
     series-rule: int,
@@ -309,7 +310,7 @@ component OwnerField inherits VerticalLayout {
         min-width: 0px;
         clicked => { root.use-person(person); }
     }
-    if form.owner != 0: Note { text: "Tracked on this device. No email is sent."; }
+    if form.owner != 0: Note { text: "For your own tracking. No email is sent."; }
 }
 
 component NotesField inherits TextEdit {
@@ -361,7 +362,7 @@ component Advanced inherits VerticalLayout {
             picked(i) => { TaskEditor.choose("Repeat series", i); }
         }
     }
-    Note { text: "Project settings, Inbox and reviews stay on this device."; }
+    Note { text: "Sync can include project settings, Inbox and reviews."; }
     Labelled {
         caption: "Type";
         Choice {
@@ -463,6 +464,7 @@ component Form inherits VerticalLayout {
         }
     }
     if form.context != "" && form.new: DimLabel { text: root.form.context; }
+    if form.email-notice != "": Note { text: root.form.email-notice; }
     for line in form.lines: VerticalLayout {
         if line.action < 0: Note { text: line.text; }
         if line.action >= 0: HorizontalLayout {
@@ -562,7 +564,7 @@ component Form inherits VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
                 accessible-role: text;
-                Tooltip { text: @markdown("Planned on this device · \{root.form.work}"); }
+                Tooltip { text: @markdown("Reserved in Thurn · \{root.form.work}"); }
             }
             if root.form.can-plan: ToolButton {
                 icon: Icons.window-close;

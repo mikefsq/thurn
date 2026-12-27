@@ -95,8 +95,8 @@ pub fn work_items(store: &Store, cals: &[Calendar], objects: &[cal::Object]) -> 
     items
 }
 
-fn overlaps((a, b): Period, (c, d): Period) -> bool {
-    a < d && c < b && c < d
+pub(crate) fn overlaps((a, b): Period, (c, d): Period) -> bool {
+    a < b && a < d && c < b && c < d
 }
 
 pub fn conflict(items: &[TaskItem], busy: &[Period], i: usize, span: Period) -> bool {
@@ -190,7 +190,7 @@ impl Write {
             message: if conflict {
                 "Work time overlaps another commitment."
             } else {
-                "Work time planned on this device."
+                "Work time reserved in Thurn."
             },
         }
     }

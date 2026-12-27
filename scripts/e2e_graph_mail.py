@@ -328,7 +328,7 @@ def property_cache(cli_path):
                       "reason=resume saved page", "etag_only=50", "bulk_hits=50", "metadata_hits=47", "bulk_version_misses=0"):
             assert entry in log, entry
         assert "saved-cursor" not in log and "Boîte de réception" not in log
-        print("PASS Graph metadata projection, version reuse after 410, one changed item and private sync log")
+        print("PASS Graph metadata projection, version reuse after 410, one changed item and redacted sync log")
 
 
 def main():

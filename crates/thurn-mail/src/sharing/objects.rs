@@ -169,6 +169,7 @@ pub(super) fn date(t: i64) -> String {
 pub struct Storage<R = s3::S3> {
     pub(super) s: Settings,
     pub(super) remote: R,
+    pub(super) profile: String,
 }
 fn parts(s: &Settings, key: &str) -> Option<(String, bool)> {
     let (id, token) = key.strip_prefix(&s.namespace())?.split_once('/')?;
@@ -179,6 +180,7 @@ impl Storage {
     pub(super) fn new(s: Settings, secret: zeroize::Zeroizing<String>) -> Result<Self> {
         Ok(Self {
             remote: s3::S3::new(s.remote(), secret)?,
+            profile: super::DEFAULT_PROFILE.into(),
             s,
         })
     }

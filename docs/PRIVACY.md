@@ -17,28 +17,39 @@ Thurn stores downloaded mail, attachments, search indexes, calendars,
 contacts, sign-in credentials, and diagnostic logs on your device.
 Review logs before sharing them in a public bug report.
 
-If you [enable Private Sync](private-sync.md), Thurn encrypts selected records before
-sending them to your S3-compatible storage. Depending on your choices, these can
+If you enable Sync, Thurn encrypts selected records before
+sending them to your S3-compatible storage. These
 include task details, mail annotations and sender addresses, signatures, saved
 searches, calendar preferences, private feed URLs, links to mail and meetings,
-full local tasks and local address books. These choices are per device.
+full local tasks and local address books.
 Thurn also encrypts an account list for matching devices. It contains the selected
 areas, account display labels and matching identifiers derived from logins and
 server endpoints. Labels can include email addresses.
-The storage provider can see area names, random device and change identifiers,
-object sizes and transfer times. Optional daily recovery snapshots contain the
-selected data. The encrypted account backup includes the source computer name,
+When account setup syncs, a separate encrypted history also
+contains provider logins, server addresses, sender identities, service settings,
+folder roles, display names and colors. The receiving device supplies its own
+credentials, OAuth registration and file storage connections.
+The storage provider can see sync profile names, area names, random device and change identifiers,
+object sizes and transfer times. Each encrypted recovery snapshot contains
+account settings and all supported sync data. This includes the source computer name,
 operating system, account configuration, local paths, rules, signatures and
 private calendar subscription URLs. A manually chosen backup filename is
 visible to the storage provider. Account passwords, API tokens,
 OAuth tokens, client secrets and credential commands are excluded. File storage
 secret keys can be included only in an explicit local export. Older backups
 may still contain sign-ins. Thurn ignores those credentials during restore.
-Both daily backup types use the Private Sync passphrase. Anyone with the passphrase and access
-to those backups can read them. Turning off sync or removing an account leaves
+Choosing or creating a remote profile saves its password in the device’s
+credential store. Turning off Sync retains this password for the next enrollment.
+Back Up Now uses the Sync passphrase when sync is enabled on that
+storage account. Otherwise you choose a backup passphrase. Anyone with the
+passphrase and access to a backup can read it. Turning off sync or removing an account leaves
 stored history and backups in place.
 
-Removing an account in Thurn stops sync and removes saved credentials
+Removing a synced account also removes its configuration from other devices
+using the same profile. Receiving devices keep their local credentials and files.
+Disable the account to pause it on one device only.
+
+On the device where you remove the account, Thurn stops sync and removes saved credentials
 and indexed data for that account. **Remove** keeps downloaded mail.
 **Remove and Delete Maildir** deletes it. Neither option deletes data
 from your provider or removes separate local archives.

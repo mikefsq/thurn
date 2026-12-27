@@ -29,6 +29,9 @@ impl TaskWindow {
             cal::Assignment::Waiting(person) => Some(format!("Waiting for {person}")),
         };
         parts.extend(owner(r));
+        if view == "Today" && !compact && let Some(minutes) = r.workflow.estimate_minutes {
+            parts.push(planner::duration(minutes.into()));
+        }
         if repeats { parts.push("Repeats".into()); }
         if let Some(action) = t.pending_action() { parts.push(format!("Pending {action}")); }
         if !hit { parts.push("Parent".into()); }
@@ -38,7 +41,8 @@ impl TaskWindow {
         if r.workflow.inbox && view != "Inbox" { parts.push("Inbox".into()); }
         if t.priority > 0 { parts.push(format!("P{}", t.priority)); }
         let overview = hit && r.workflow.project && !r.finished() && query.is_empty()
-            && (view == "Projects" || view.starts_with("folder:") || view.starts_with("project:"));
+            && (view == "Projects" || view.starts_with("folder:") || view.starts_with("project:")
+                || view == "Review" && ctx.end == i + 1);
         let total = ctx.end - i - 1;
         let remaining = total - ctx.completed;
         let mut next_action = String::new();
@@ -108,20 +112,21 @@ impl TaskWindow {
         if overview && let Some(j) = ctx.next_due && let Some(deadline) = m.context[j].dates.due() {
             let date = deadline.date();
             let when = when(date, m.items[j].task.due_has_time().then_some(deadline));
-            let label = if date < day { "Task overdue" } else { "Task due" };
+            let label = if m.context[j].overdue { "Task overdue" } else { "Task due" };
             let tip = format!("{} · {label} {when}", m.items[j].task.summary);
             parts.push(tip.clone());
             task_due = DateMark {
                 text: format!("{label} {when}").into(),
                 tip: tip.into(),
-                tone: if date < day { MarkTone::Late } else if date == day { MarkTone::Today } else { MarkTone::Plain },
+                tone: if m.context[j].overdue { MarkTone::Late } else if date == day { MarkTone::Today } else { MarkTone::Plain },
             };
         }
         if !next_action.is_empty() { parts.push(next_action.clone()); }
         let mut date_mark = |planned: bool, date: Option<Date>| {
             let Some(date) = date else { return DateMark::default() };
-            let late = !planned && date < day && !r.finished();
-            let name = if planned { "Planned" } else if late { "Overdue" } else { "Due" };
+            let late = !planned && ctx.overdue;
+            let conflict = planned && view == "Today" && self.agenda.borrow().conflicts.contains(&i);
+            let name = if conflict { "Conflict" } else if planned { "Planned" } else if late { "Overdue" } else { "Due" };
             let time = if planned {
                 r.work_block().and_then(|b| b.bounds()).map(|(start, _)| cal::Tz::LOCAL.display(start))
             } else {
@@ -132,17 +137,17 @@ impl TaskWindow {
             let origin = source.filter(|&j| j != i).map(|j| format!(" · from {}", m.items[j].task.summary)).unwrap_or_default();
             let caption = if view == "Inbox" && late { format!("Overdue · {when}") } else { format!("{name} {when}") };
             parts.push(format!("{caption}{origin}"));
-            if compact && planned && due.is_some() { return DateMark::default(); }
+            if compact && planned && due.is_some() && !conflict { return DateMark::default(); }
             DateMark {
                 text: if origin.is_empty() { caption } else { format!("↳ {caption}") }.into(),
                 tip: format!("{name} {date}{origin}").into(),
-                tone: if late { MarkTone::Late } else if !planned && date == day { MarkTone::Today } else { MarkTone::Plain },
+                tone: if late || conflict { MarkTone::Late } else if !planned && date == day { MarkTone::Today } else { MarkTone::Plain },
             }
         };
         let due_mark = date_mark(false, due.as_ref().map(|d| d.date()));
         let plan_mark = date_mark(true, ctx.dates.planned());
 
-        let mut flag_tip = if r.workflow.flagged { "Remove flag · this device" } else { "Flag on this device" }.to_owned();
+        let mut flag_tip = if r.workflow.flagged { "Remove flag" } else { "Flag task" }.to_owned();
         let flag = if let Some(j) = ctx.flag_from.filter(|&j| j != i) {
             let why = format!("Flagged by {}", m.items[j].task.summary);
             flag_tip = format!("{why} · click to flag directly");

@@ -1,4 +1,4 @@
-//! Folders, tag definitions and personal order stay local. Only an explicit
+//! Thurn manages folders, tag definitions and personal order. Only an explicit
 //! assignment, rename or deletion changes the categories at a provider.
 use super::*;
 use crate::ui::tasks::{TagChangeWindow, TagList, TaskChoiceWindow, TaskPlanner};
@@ -57,7 +57,7 @@ impl TaskWindow {
 
     pub(super) fn folder(self: &Rc<Self>, id: Option<String>) {
         let initial = id.as_ref().and_then(|k| self.prefs.borrow().organize.folders.get(k).cloned()).unwrap_or_default();
-        self.ask("Project Folder", "Name on this device", &initial, "Save", move |w, s| {
+        self.ask("Project Folder", "Folder name", &initial, "Save", move |w, s| {
             if !w.prefs.borrow().organize.folder_name_available(id.as_deref(), s) { return w.say("Choose a unique folder name."); }
             let key = id.clone().unwrap_or_else(thurn_base::ids::new_uid);
             w.reorganize(|c| { c.folders.insert(key, s.into()); });
@@ -203,7 +203,7 @@ impl TaskWindow {
                 new_task(target),
                 command("New Tag Inside…", move |w| w.name_tag(None, inside.clone())),
                 command("Rename Tag…", move |w| w.name_tag(Some(rename.clone()), String::new())),
-                command(if dropped { "Restore Tag" } else { "Drop Tag on This Device" }, move |w| {
+                command(if dropped { "Restore Tag" } else { "Drop Tag" }, move |w| {
                     if !w.ready() { return; }
                     w.prefs.borrow_mut().view = "Tags".into();
                     w.reorganize(|c| {
@@ -257,19 +257,20 @@ impl TaskWindow {
         let entries = self.prefs.borrow().organize.destinations(id, project);
         let names = entries.iter().map(|(_, name)| name.clone()).collect();
         let key = id.to_owned();
-        self.choose_place("Move on This Device", "", names, "Change local organization", move |w, i| {
+        self.choose_place("Move in Thurn", "", names, "Move", "Change task organization", move |w, i| {
             let Some((k, _)) = entries.get(i) else { return };
             w.reorganize(|c| c.place(&key, project, k));
         });
     }
 
     /// Small window with one list of destinations.
-    pub(super) fn choose_place(self: &Rc<Self>, title: &str, caption: &str, names: Vec<String>, tip: &str, done: impl Fn(&Rc<Self>, usize) + 'static) {
+    pub(super) fn choose_place(self: &Rc<Self>, title: &str, caption: &str, names: Vec<String>, action: &str, tip: &str, done: impl Fn(&Rc<Self>, usize) + 'static) {
         let Some(g) = self.gui.upgrade() else { return };
         let Ok(d) = TaskChoiceWindow::new() else { return };
         d.set_heading(title.into());
         d.set_caption(caption.into());
         d.set_tip(tip.into());
+        d.set_action(action.into());
         d.set_choices(ModelRc::new(VecModel::from_iter(names.into_iter().map(Into::into))));
         let frame = Rc::downgrade(&g.open_modal(&d, self.frame.borrow().as_ref()));
         let weak = Rc::downgrade(self);

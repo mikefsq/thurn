@@ -16,7 +16,7 @@ pub(crate) fn background_finished(g: &Gui, failed: bool) {
         return;
     }
     refresh_status(g, failed);
-    const WARNING: &str = "Background sync or backup failed. Choose Sync Now for details.";
+    const WARNING: &str = "Background sync failed. Choose Sync Now for details.";
     if failed && !w.get_status_error() {
         say(g, WARNING, true);
     } else if !failed && w.get_status() == WARNING {
@@ -32,11 +32,7 @@ fn progress_text(event: Progress) -> String {
             current,
             total,
         } => ("Checking", area, current, total),
-        Progress::Backup {
-            area,
-            current,
-            total,
-        } => ("Backing up", area, current, total),
+        Progress::Backup => return "Backing up account settings and sync data…".into(),
         Progress::Syncing {
             area,
             current,
@@ -52,12 +48,12 @@ fn progress_text(event: Progress) -> String {
 
 fn area_name(area: &str) -> &str {
     match area {
-        "accounts" => "account settings",
         "mail" => "mail display settings",
         "annotations" => "mail annotations",
         "preferences" => "mail preferences",
         "contacts" => "local contacts",
         "local-tasks" => "local tasks",
+        "profiles" => "account settings",
         "subscriptions" => "calendar subscriptions",
         "calendar" => "calendar defaults",
         "visibility" => "calendar visibility",
@@ -76,26 +72,19 @@ fn refresh_status(gui: &Gui, failed: bool) {
         return;
     };
     let Ok(selected) = sync::selection(&gui.store) else {
-        return say(gui, "Unable to read private sync settings.", true);
+        return say(gui, "Unable to read sync settings.", true);
     };
     let here = selected.as_ref().is_some_and(|s| s.storage == storage.id);
     let elsewhere = selected.is_some() && !here;
-    let extra = selected
-        .as_ref()
-        .filter(|_| here)
-        .map(|s| s.extra)
-        .unwrap_or_default();
     let backups = if here {
-        sync::backup_status(&gui.store, gui.services, storage.tasks_database)
-            .unwrap_or_else(|_| "Backup status unavailable".into())
+        sync::backup_status(&gui.store).unwrap_or_else(|_| "Backup status unavailable".into())
     } else {
         String::new()
     };
-    let description = match selected {
+    let description = match &selected {
         None if storage.read_only => "This storage account is read only.".into(),
         None => {
-            "Choose which data to sync across devices. You can back up account settings separately."
-                .to_owned()
+            "Devices using the same profile share account additions, edits and removals.".to_owned()
         }
         Some(_) if elsewhere => {
             "Another storage account is in use. Turn off sync there before switching.".into()
@@ -104,10 +93,13 @@ fn refresh_status(gui: &Gui, failed: bool) {
         Some(_) => sync::summary(&gui.store, gui.services, storage.tasks_database, failed)
             .unwrap_or_else(|_| "Last check unavailable".into()),
     };
+    let profile = match sync::profile_name(&gui.store, &storage.id) {
+        Ok(name) => name,
+        Err(e) => return say(gui, &e.to_string(), true),
+    };
     global(gui, |a| {
+        a.set_sync_profile(profile.into());
         a.set_sync_here(here);
-        a.set_sync_automatic(extra.automatic);
-        a.set_sync_account_backup(extra.account_backup);
         a.set_backup_status(backups.into());
         a.set_sync_elsewhere(elsewhere);
         a.set_sync_description(description.into());
@@ -115,66 +107,62 @@ fn refresh_status(gui: &Gui, failed: bool) {
 }
 
 enum Action {
-    Enable(MasterPassword, bool, sync::Options),
+    Enable(String, Option<MasterPassword>),
     Join(Box<sync::JoinReview>, Vec<usize>),
     Sync,
     Disable,
     Usage,
     Compact,
-    Backup(sync::BackupScope),
-    Daily { accounts: bool, enabled: bool },
-    Snapshots,
-    Review(String),
-    Restore(Box<sync::Review>),
-    Delete(String),
+    Backup,
 }
 
 enum Outcome {
+    ChooseProfile,
     Join(Box<sync::JoinReview>),
     Done(&'static str),
     Usage(String),
-    Snapshots(Vec<String>),
-    Review(Box<sync::Review>),
 }
 
 fn perform(g: &Rc<Gui>, id: String, action: Action) {
     let initial = match action {
-        Action::Disable => "Turning off private sync…",
-        Action::Join(..) => "Joining private sync…",
+        Action::Disable => "Turning off sync…",
+        Action::Join(..) => "Joining sync profile…",
         Action::Enable(..) => "Checking storage and passphrase…",
         Action::Sync => "Syncing private data…",
         Action::Usage => "Checking storage usage…",
         Action::Compact => "Checking and compacting history…",
-        Action::Backup(_) => "Saving backup…",
-        Action::Daily { .. } => "Updating the daily backup schedule…",
-        Action::Snapshots => "Loading snapshots…",
-        Action::Review(_) => "Reviewing snapshot…",
-        Action::Restore(_) => "Restoring snapshot…",
-        Action::Delete(_) => "Deleting snapshot…",
+        Action::Backup => "Backing up sync data and account settings…",
     };
     let paths = g.paths.clone();
     let services = g.services;
     run_job(g, id.clone(), initial, move |report| match action {
         Action::Disable => {
             sync::disable_for(&paths, Some(&id))?;
-            Ok(Outcome::Done("Private sync is off on this device."))
+            Ok(Outcome::Done("Sync is off on this device."))
         }
-        Action::Enable(pass, mail, extra) => {
-            let review = sync::review_enable(&paths, &id, mail, extra, &pass, report)?;
+        Action::Enable(profile, pass) => {
+            let review = if let Some(pass) = pass {
+                sync::review_profile(&paths, &id, &profile, &pass, report)?
+            } else if let Some(review) = sync::review_saved_profile(&paths, &id, &profile, report)?
+            {
+                review
+            } else {
+                return Ok(Outcome::ChooseProfile);
+            };
             if review.joining() {
                 return Ok(Outcome::Join(Box::new(review)));
             }
             let choices = review.choices();
             review.confirm(&paths, &choices)?;
             sync::sync_with_progress(&paths, &id, services, false, report)
-                .map_err(|e| e.context("Private sync is enabled. The first run needs attention"))?;
-            Ok(Outcome::Done("Private sync is on. First sync complete."))
+                .map_err(|e| e.context("Sync is enabled. The first run needs attention"))?;
+            Ok(Outcome::Done("First sync complete."))
         }
         Action::Join(review, choices) => {
             review.confirm(&paths, &choices)?;
             sync::sync_with_progress(&paths, &id, services, false, report)
-                .map_err(|e| e.context("Private sync is enabled. The first run needs attention"))?;
-            Ok(Outcome::Done("Private sync is on. First sync complete."))
+                .map_err(|e| e.context("Sync is enabled. The first run needs attention"))?;
+            Ok(Outcome::Done("First sync complete."))
         }
         Action::Usage => Ok(Outcome::Usage(sync::usage(&paths, services, Some(&id))?)),
         Action::Compact => {
@@ -183,38 +171,15 @@ fn perform(g: &Rc<Gui>, id: String, action: Action) {
                 "History checked and compacted where possible.",
             ))
         }
-        Action::Backup(scope) => {
-            sync::backup_with_progress(&paths, services, Some(&id), scope, report)?;
-            Ok(Outcome::Done("Backup saved and verified."))
-        }
-        Action::Daily { accounts, enabled } => {
-            sync::set_daily(&paths, &id, accounts, enabled)?;
-            Ok(Outcome::Done("Daily backup schedule updated."))
-        }
-        Action::Snapshots => Ok(Outcome::Snapshots(sync::snapshots(
-            &paths,
-            services,
-            Some(&id),
-        )?)),
-        Action::Review(name) => Ok(Outcome::Review(Box::new(sync::preview(
-            &paths,
-            services,
-            Some(&id),
-            &name,
-        )?))),
-        Action::Restore(review) => {
-            sync::restore(&paths, services, Some(&id), *review)?;
+        Action::Backup => {
+            sync::backup_with_progress(&paths, services, Some(&id), report)?;
             Ok(Outcome::Done(
-                "Restored. Changes will be sent at the next sync.",
+                "Sync data and account settings backed up and verified.",
             ))
-        }
-        Action::Delete(name) => {
-            sync::delete_snapshot(&paths, services, Some(&id), &name)?;
-            Ok(Outcome::Done("Recovery snapshot deleted."))
         }
         Action::Sync => {
             sync::sync_with_progress(&paths, &id, services, false, report)?;
-            Ok(Outcome::Done("Private sync complete."))
+            Ok(Outcome::Done("Sync complete."))
         }
     });
 }
@@ -266,6 +231,14 @@ fn run_job(
         refresh_status(&g, !matches!(result, Ok(Ok(_))));
         match result {
             Ok(Ok(Outcome::Done(text))) => say(&g, text, false),
+            Ok(Ok(Outcome::ChooseProfile)) => {
+                say(
+                    &g,
+                    "Choose a profile and save its password before enabling sync.",
+                    false,
+                );
+                edit_profile(&g, selected, true);
+            }
             Ok(Ok(Outcome::Join(review))) => {
                 say(&g, "", false);
                 if let Some(choices) = review_join(&g, &review).await
@@ -277,49 +250,6 @@ fn run_job(
             Ok(Ok(Outcome::Usage(report))) => {
                 say(&g, "", false);
                 g.alert_in(frame(&g).as_ref(), "Storage Usage", &report);
-            }
-            Ok(Ok(Outcome::Snapshots(names))) => {
-                say(&g, "", false);
-                if let Some((kind, name)) =
-                    super::transfer::stored_choice(&g, false, false, names, true).await
-                {
-                    if kind == "delete" {
-                        if g.choose(
-                            frame(&g).as_ref(),
-                            "Delete this recovery snapshot?",
-                            &format!(
-                                "{name}\nThis removes the stored recovery copy for every device."
-                            ),
-                            &["Cancel", "Delete"],
-                            None,
-                        )
-                        .await
-                            == 1
-                        {
-                            perform(&g, selected, Action::Delete(name));
-                        }
-                    } else {
-                        perform(&g, selected, Action::Review(name));
-                    }
-                }
-            }
-            Ok(Ok(Outcome::Review(review))) => {
-                say(&g, "", false);
-                if review.changes == 0 {
-                    g.alert_in(frame(&g).as_ref(), "No changes to restore", &review.detail);
-                } else if g
-                    .choose(
-                        frame(&g).as_ref(),
-                        "Restore this snapshot?",
-                        &review.detail,
-                        &["Cancel", "Restore"],
-                        None,
-                    )
-                    .await
-                    == 1
-                {
-                    perform(&g, selected, Action::Restore(review));
-                }
             }
             Ok(Err(e)) => say(&g, &format!("{e:#}"), true),
             Err(e) => say(&g, &e, true),
@@ -346,6 +276,16 @@ async fn review_join(g: &Gui, review: &sync::JoinReview) -> Option<Vec<usize>> {
             .join(", ")
             .into(),
     );
+    dialog.set_accounts(super::list(review.account_plan().iter().map(|a| {
+        area::JoinAccount {
+            title: a.title.as_str().into(),
+            login: a.login.as_str().into(),
+            services: a.services.as_str().into(),
+            action: a.action.into(),
+            paused: a.paused,
+        }
+    })));
+    dialog.set_show_links(review.needs_data_review());
     dialog.set_legacy(review.legacy);
     let mut choices = review.choices();
     let update = |choices: &[usize]| match review.unmatched(choices) {
@@ -378,6 +318,21 @@ async fn review_join(g: &Gui, review: &sync::JoinReview) -> Option<Vec<usize>> {
         match rx.recv().await.ok()? {
             Event::Cancel => return None,
             Event::Pick(i, value) => {
+                // Reopening the disclosure recreates the combo boxes from this model.
+                use slint::Model;
+                let rows = dialog.get_rows();
+                let mut row = rows.row_data(i)?;
+                let original = review.rows.get(i)?;
+                row.selected = value as i32;
+                row.status = if value == original.selected {
+                    original.status.as_str()
+                } else if value == 0 {
+                    "Skipped"
+                } else {
+                    "Manual choice"
+                }
+                .into();
+                rows.set_row_data(i, row);
                 *choices.get_mut(i)? = value;
                 update(&choices);
             }
@@ -390,116 +345,203 @@ async fn review_join(g: &Gui, review: &sync::JoinReview) -> Option<Vec<usize>> {
     }
 }
 
+fn show_profiles(d: &area::ProfileNameWindow, result: Result<Vec<String>, String>) {
+    d.set_searching(false);
+    d.set_offline(result.is_err());
+    d.set_creating(false);
+    d.set_message("".into());
+    let mut labels = vec!["Choose a profile…".into()];
+    let mut selected = 0;
+    match result {
+        Ok(names) if names.is_empty() => {
+            d.set_message("No remote profiles found.".into());
+            if d.get_name().is_empty() {
+                d.set_name(d.get_current());
+            }
+            d.set_creating(d.get_writable());
+        }
+        Ok(names) => {
+            let current = d.get_current();
+            if d.get_name() == current {
+                d.set_name("".into());
+            }
+            for name in names {
+                if name == current.as_str() {
+                    selected = labels.len() as i32;
+                }
+                labels.push(name.into());
+            }
+        }
+        Err(message) => {
+            d.set_message(message.into());
+            d.set_name(d.get_current());
+        }
+    }
+    d.set_profiles(super::list(labels));
+    d.set_selected(selected);
+}
+
+fn edit_profile(g: &Rc<Gui>, id: String, writable: bool) {
+    let Ok(dialog) = area::ProfileNameWindow::new() else {
+        return;
+    };
+    let name = match sync::profile_name(&g.store, &id) {
+        Ok(name) => name,
+        Err(e) => return say(g, &e.to_string(), true),
+    };
+    dialog.set_current(name.into());
+    dialog.set_writable(writable);
+    let opened = g.open_modal(&dialog, frame(g).as_ref());
+    let weak = dialog.as_weak();
+    *opened.may_close.borrow_mut() = Some(Rc::new(move || {
+        !weak.upgrade().is_some_and(|d| d.get_saving())
+    }));
+    let opened = Rc::downgrade(&opened);
+    let (weak, paths, storage) = (dialog.as_weak(), g.paths.clone(), id.clone());
+    dialog.on_find(move || {
+        let Some(d) = weak.upgrade() else { return };
+        if d.get_searching() || d.get_saving() {
+            return;
+        }
+        d.set_searching(true);
+        let (weak, paths, storage) = (weak.clone(), paths.clone(), storage.clone());
+        runtime::spawn(async move {
+            let result = jobs::work("list-profiles", move || {
+                sync::list_profiles(&paths, &storage).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .and_then(|r| r);
+            if let Some(d) = weak.upgrade() {
+                show_profiles(&d, result);
+            }
+        });
+    });
+    let (weak, dialog_weak) = (g.weak(), dialog.as_weak());
+    dialog.on_save(move || {
+        use slint::Model;
+        let (Some(g), Some(d)) = (weak.upgrade(), dialog_weak.upgrade()) else {
+            return;
+        };
+        if d.get_searching() || d.get_saving() {
+            return;
+        }
+        let offline = d.get_offline();
+        let creating = d.get_creating();
+        let name = if offline || creating {
+            d.get_name()
+        } else {
+            let index = d.get_selected();
+            let Some(name) = d
+                .get_profiles()
+                .row_data(index as usize)
+                .filter(|_| index > 0)
+            else {
+                return;
+            };
+            name
+        };
+        if let Err(e) = sync::validate_profile(&name) {
+            return d.set_message(e.to_string().into());
+        }
+        let password = MasterPassword::new(d.get_password().into());
+        if !offline && let Err(e) = sync::check_password(&password) {
+            return d.set_message(e.to_string().into());
+        }
+        d.set_saving(true);
+        let (opened, paths, id, name) = (
+            opened.clone(),
+            g.paths.clone(),
+            id.clone(),
+            name.to_string(),
+        );
+        runtime::spawn(async move {
+            let result = jobs::work("choose-profile", move || {
+                let choice = if offline {
+                    sync::ProfileChoice::Local
+                } else if creating {
+                    sync::ProfileChoice::Create(&password)
+                } else {
+                    sync::ProfileChoice::Existing(&password)
+                };
+                sync::choose_profile(&paths, &id, &name, choice).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .and_then(|r| r);
+            d.set_saving(false);
+            let Some(opened) = opened.upgrade().filter(|f| f.is_open()) else {
+                return;
+            };
+            if let Err(message) = result {
+                return d.set_message(message.into());
+            }
+            d.set_password("".into());
+            opened.close();
+            refresh(&g);
+            say(
+                &g,
+                if offline {
+                    "Profile name saved locally."
+                } else {
+                    "Profile selected and password saved."
+                },
+                false,
+            );
+        });
+    });
+    dialog.invoke_find();
+}
+
 pub(super) fn action(g: &Rc<Gui>, action: &str) {
     let Some(storage) = g.settings.accounts.page.borrow().storage.clone() else {
         return;
     };
     let id = storage.id;
     match action {
+        "profile" => edit_profile(g, id, storage.enabled && !storage.read_only),
         "now" => perform(g, id, Action::Sync),
         "usage" => perform(g, id, Action::Usage),
-        "daily-on" | "daily-off" | "accounts-on" | "accounts-off" => perform(
-            g,
-            id,
-            Action::Daily {
-                accounts: action.starts_with("accounts-"),
-                enabled: action.ends_with("-on"),
-            },
-        ),
-        "backup" | "recover" => {
-            let backing_up = action == "backup";
-            let g = g.clone();
-            runtime::spawn(async move {
-                let parent = frame(&g);
-                if backing_up {
-                    let choice = g.choose(parent.as_ref(), "What would you like to back up?",
-                        "Sync data includes the selected areas on this device. Account settings exclude passwords and sign-ins.",
-                        &["Cancel", "Sync Data", "Settings", "Both"], Some(3)).await;
-                    let scope = match choice {
-                        1 => sync::BackupScope::SyncData,
-                        2 => sync::BackupScope::AccountSettings,
-                        3 => sync::BackupScope::Both,
-                        _ => return,
-                    };
-                    perform(&g, id, Action::Backup(scope));
-                } else {
-                    match g.choose(parent.as_ref(), "Restore or manage backups",
-                        "Choose a backup to preview or delete. You can also download account settings to a file.",
-                        &["Cancel", "Sync Data", "Account Settings"], None).await {
-                        1 => perform(&g, id, Action::Snapshots),
-                        2 => super::transfer::storage_backup(&g, "fetch"),
-                        _ => {}
-                    }
-                }
-            });
-        }
+        "backup" => perform(g, id, Action::Backup),
         "compact" => {
             let gui = g.clone();
-            g.confirm_in(frame(g).as_ref(),"Compact private sync history?","Thurn will sync first, verify a new checkpoint and remove the older batches it replaces. Recovery snapshots stay in storage.","Compact",move||perform(&gui,id,Action::Compact));
+            g.confirm_in(frame(g).as_ref(),"Compact sync history?","Thurn will sync first, verify a new checkpoint and remove the older batches it replaces. Recovery snapshots stay in storage.","Compact",move||perform(&gui,id,Action::Compact));
         }
         "disable" => {
             let gui = g.clone();
-            g.confirm_in(frame(g).as_ref(), "Turn off private sync on this device?",
-                "Your local data and encrypted changes in storage will stay in place. Other devices can continue syncing.",
+            g.confirm_in(frame(g).as_ref(), "Turn off sync on this device?",
+                "Your data and saved profile password will stay in place. Other devices can continue syncing.",
                 "Turn Off", move || perform(&gui, id, Action::Disable));
         }
         "setup" => {
+            let Some(w) = window(g) else { return };
+            let profile = match sync::profile_name(&g.store, &id) {
+                Ok(name) => name,
+                Err(e) => return say(g, &e.to_string(), true),
+            };
+            if !w.global::<area::Account>().get_sync_here() {
+                return perform(g, id, Action::Enable(profile, None));
+            }
             let Ok(dialog) = area::PassphraseWindow::new() else {
                 return;
             };
-            dialog.set_heading("Set Up Private Sync".into());
-            dialog.set_private_sync(true);
-            dialog.set_task_database(storage.tasks_database);
-            if let Some(s) = sync::selection(&g.store).ok().flatten() {
-                dialog.set_configuring(true);
-                dialog.set_heading("Configure Private Sync".into());
-                dialog.set_task_database(s.task_details(storage.tasks_database));
-                dialog.set_sync_mail(s.mail);
-                dialog.set_sync_annotations(s.extra.annotations);
-                dialog.set_sync_preferences(s.extra.preferences);
-                dialog.set_sync_calendar(s.extra.calendar);
-                dialog.set_sync_visibility(s.extra.visibility);
-                dialog.set_sync_subscriptions(s.extra.subscriptions);
-                dialog.set_sync_links(s.extra.links);
-                dialog.set_sync_local_tasks(s.extra.local_tasks);
-                dialog.set_sync_contacts(s.extra.contacts);
-                dialog.set_sync_automatic(s.extra.automatic);
-                dialog.set_sync_account_backup(s.extra.account_backup);
-            }
-            dialog.set_caption("Use the same private storage and passphrase on each device. Enter at least 12 characters. Thurn saves the passphrase in your credential store.".into());
+            dialog.set_configuring(true);
+            dialog.set_heading("Configure Sync".into());
+            dialog.set_caption(format!("Profile · {profile}\n\nEnter this profile’s existing password to verify it and sync now.").into());
             let opened = Rc::downgrade(&g.open_modal(&dialog, frame(g).as_ref()));
             let (weak, d) = (g.weak(), dialog.as_weak());
-            dialog.on_accepted(move |first, again, mail| {
+            dialog.on_accepted(move |first, _, _| {
                 let (Some(g), Some(d), Some(opened)) =
                     (weak.upgrade(), d.upgrade(), opened.upgrade())
                 else {
                     return;
                 };
-                let tasks = d.get_task_database();
-                let extra = sync::Options {
-                    task_details: Some(tasks),
-                    annotations: d.get_sync_annotations(),
-                    preferences: d.get_sync_preferences(),
-                    calendar: d.get_sync_calendar(),
-                    visibility: d.get_sync_visibility(),
-                    subscriptions: d.get_sync_subscriptions(),
-                    links: tasks && d.get_sync_links(),
-                    local_tasks: tasks && d.get_sync_local_tasks(),
-                    contacts: d.get_sync_contacts(),
-                    automatic: d.get_sync_automatic(),
-                    account_backup: d.get_sync_account_backup(),
-                };
-                if !mail && !tasks && !extra.any() {
-                    return d.set_error("Choose what to sync first.".into());
-                }
-                if let Err(e) = sync::check_password(&first, &again) {
+                if let Err(e) = sync::check_password(&first) {
                     return d.set_error(e.to_string().into());
                 }
                 opened.close();
                 perform(
                     &g,
                     id.clone(),
-                    Action::Enable(MasterPassword::new(first.into()), mail, extra),
+                    Action::Enable(profile.clone(), Some(MasterPassword::new(first.into()))),
                 );
             });
         }
@@ -532,11 +574,62 @@ mod tests {
         let w = s.window::<area::SettingsWindow>();
         settings::set_tab(&s.gui, "Sync & Backup");
         s.settle();
-        s.click(&w, "Enable Private Sync");
-        let dialog = s.window::<area::PassphraseWindow>();
-        // The progress text and final result must appear after modal dismissal
-        // without any manual focus change, click, or settings navigation.
-        dialog.global::<area::Frame>().invoke_close();
+        let account = w.global::<area::Account>();
+        assert_eq!(account.get_sync_profile(), "Default");
+        s.click(&w, "Choose Profile…");
+        let picker = s.window::<area::ProfileNameWindow>();
+        // The test keychain is thread-local, so the worker cannot connect.
+        s.wait(|| !picker.get_searching());
+        assert!(picker.get_offline());
+        s.labelled(&picker, "Refresh");
+        picker.set_name("../bad".into());
+        s.click(&picker, "Save Locally");
+        assert!(!picker.get_message().is_empty());
+        picker.set_name("Work".into());
+        s.click(&picker, "Save Locally");
+        s.wait(|| account.get_sync_profile() == "Work");
+        assert_eq!(account.get_sync_profile(), "Work");
+        assert_eq!(sync::storage_profile(&s.gui.paths, &storage.id)?, "Work");
+        assert!(sync::selection(&s.db)?.is_none());
+        s.click(&w, "Choose Profile…");
+        let picker = s.window::<area::ProfileNameWindow>();
+        s.wait(|| !picker.get_searching());
+        assert_eq!(picker.get_name(), "Work");
+        show_profiles(&picker, Ok(vec!["Personal".into(), "Work".into()]));
+        s.settle();
+        assert_eq!(picker.get_selected(), 2);
+        s.labelled(&picker, "Use Profile");
+        s.labelled(&picker, "Profile password");
+        s.shot(&picker, "choose-profile");
+        picker.set_password("short".into());
+        s.click(&picker, "Use Profile");
+        assert!(picker.get_message().contains("12"));
+        picker.set_selected(1);
+        s.settle();
+        assert!(picker.get_password().is_empty());
+        picker.set_password("existing password".into());
+        s.click(&picker, "Show Text");
+        s.labelled(&picker, "Hide Text");
+        s.click(&picker, "New profile");
+        s.labelled(&picker, "Show Text");
+        assert!(picker.get_message().is_empty());
+        assert!(picker.get_creating());
+        assert!(picker.get_password().is_empty());
+        s.labelled(&picker, "Create and Use");
+        picker.set_name("Other".into());
+        picker.set_password("new password".into());
+        s.shot(&picker, "create-profile");
+        picker.set_password("short".into());
+        s.click(&picker, "Create and Use");
+        assert!(picker.get_message().contains("12"));
+        show_profiles(&picker, Ok(vec![]));
+        s.settle();
+        assert!(picker.get_creating());
+        assert_eq!(picker.get_name(), "Other");
+        s.click(&picker, "Cancel");
+        refresh(&s.gui);
+        assert_eq!(account.get_sync_profile(), "Work");
+        // Progress and outcome remain visible without any focus change.
         let parent = frame(&s.gui).unwrap();
         let (finish, release) = std::sync::mpsc::channel();
         run_job(
@@ -544,11 +637,7 @@ mod tests {
             storage.id.clone(),
             "Checking storage…",
             move |report| {
-                report(Progress::Backup {
-                    area: "accounts",
-                    current: 2,
-                    total: 2,
-                });
+                report(Progress::Backup);
                 release.recv_timeout(std::time::Duration::from_secs(15))?;
                 report(Progress::Publishing);
                 Ok(Outcome::Done("First sync complete."))
@@ -556,14 +645,14 @@ mod tests {
         );
         assert!(w.get_busy() && w.global::<area::Account>().get_sync_working());
         assert_eq!(w.get_status(), "Checking storage…");
-        s.wait(|| w.get_status().contains("2 of 2") || !w.get_busy());
-        assert_eq!(w.get_status(), "Backing up account settings… (2 of 2)");
+        s.wait(|| w.get_status().contains("Backing up") || !w.get_busy());
+        assert_eq!(w.get_status(), "Backing up account settings and sync data…");
         s.labelled(&w, &w.get_status());
         s.shot(&w, "sync-progress");
         assert!(parent.is_open() && !parent.blocked());
         s.db.set_state(
             "",
-            "private.sync.v1",
+            "private.sync.v1.named",
             Some(&format!(
                 r#"{{"storage":"{}","target":"test","tasks":true,"mail":false}}"#,
                 storage.id
@@ -571,7 +660,7 @@ mod tests {
         )?;
         s.db.set_state(
             "",
-            "private.sync.v1.test.tasks.check",
+            "private.sync.v1.named.test.tasks.check",
             Some(r#"{"last":1798236000,"records":10,"bytes":515,"sent":3}"#),
         )?;
         finish.send(())?;
@@ -588,22 +677,21 @@ mod tests {
                 .contains("10 records (515 B)")
         );
         s.shot(&w, "sync-complete");
-        s.click(&w, "Back Up Now…");
-        let choices = s.window::<crate::ui::dialogs::MessageDialog>();
-        s.labelled(&choices, "Both");
-        s.click(&choices, "Cancel");
-        s.click(&w, "Restore or Manage…");
-        let choices = s.window::<crate::ui::dialogs::MessageDialog>();
-        s.labelled(&choices, "Account Settings");
-        s.click(&choices, "Cancel");
-        s.click(&w, "Enable Private Sync");
+        s.click(&w, "Enable Sync");
         let confirm = s.window::<crate::ui::dialogs::MessageDialog>();
         s.labelled(&confirm, "Turn Off");
         s.click(&confirm, "Cancel");
         assert!(w.global::<area::Account>().get_sync_here());
         s.click(&w, "Configure…");
         let config = s.window::<area::PassphraseWindow>();
-        assert!(config.get_task_database());
+        assert!(config.get_configuring());
+        s.labelled(&config, "Verify and Sync");
+        s.labelled(&config, "Passphrase");
+        assert!(
+            crate::testing::ElementHandle::find_by_accessible_label(&config, "Passphrase again")
+                .next()
+                .is_none()
+        );
         s.click(&config, "Cancel");
         background_finished(&s.gui, true);
         assert!(w.get_status_error());
@@ -619,14 +707,28 @@ mod tests {
         assert!(!w.global::<area::Account>().get_sync_working());
         background_finished(&s.gui, false);
         assert_eq!(w.get_status(), "Storage unavailable");
+
+        // One field reaches the existing-profile check, even with no confirmation.
+        s.click(&w, "Configure…");
+        let config = s.window::<area::PassphraseWindow>();
+        config.invoke_accepted("fixture passphrase".into(), "".into(), false);
+        s.wait(|| !w.get_busy() && w.get_status().contains("Turn off sync on this device"));
+
+        // One click reaches the backup worker. This fixture's target is intentionally invalid.
+        s.click(&w, "Back Up Now");
+        s.wait(|| !w.get_busy() && w.get_status().contains("Storage destination changed"));
+        assert!(w.get_status_error() && !parent.blocked());
+        // With thread-local test credentials the listing fails in the worker.
+        // Reaching it immediately verifies that no type chooser is in the way.
+        s.click(&w, "Restore or Manage…");
+        s.wait(|| !w.get_busy() && w.get_status().contains("secret key"));
+        assert!(!parent.blocked());
         Ok(())
     }
 
-    #[test]
-    fn existing_sync_waits_for_the_review_and_cancel_leaves_it_off() -> anyhow::Result<()> {
+    fn mock_storage() -> anyhow::Result<(tokio::runtime::Runtime, Settings)> {
         use std::sync::{Arc, Mutex};
         use thurn_mail::sharing::testing::{Bucket, mock};
-        let session = Session::new(0)?;
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let bucket = Arc::new(Mutex::new(Bucket::default()));
@@ -643,6 +745,86 @@ mod tests {
         rt.spawn(async move {
             mock(tokio::net::TcpListener::from_std(listener).unwrap(), served).await
         });
+        Ok((rt, storage))
+    }
+
+    #[test]
+    fn join_groups_services_and_recognizes_paused_accounts() -> anyhow::Result<()> {
+        use slint::Model;
+        let session = Session::new(0)?;
+        let (_rt, storage) = mock_storage()?;
+        let g = &session.gui;
+        let setup = r#"[[account]]
+name="Work"
+identity=[{address="work@example.org"}]
+imap={host="imap.fastmail.com",user="work@example.org"}
+auth={method="password"}
+dav={url="https://carddav.fastmail.com/"}
+cal={url="https://caldav.fastmail.com/"}
+[[account]]
+name="Personal"
+identity=[{address="personal@example.org"}]
+imap={host="imap.gmail.com",user="personal@example.org"}
+auth={method="password"}
+cal={url="https://caldav.googleapis.com/"}
+[[dav]]
+name="Team"
+kind="carddav"
+user="work@example.org"
+url="https://contacts.example.org/"
+"#;
+        let pass = "temporary test phrase";
+        Accounts::save(&g.paths, storage.clone(), "fixture")?;
+        std::fs::write(&g.paths.config_file, setup)?;
+        sync::enable_selected(&g.paths, "Storage", true, sync::Options::all_data(), pass)?;
+        sync::now(&g.paths)?;
+        sync::disable(&g.paths)?;
+        std::fs::write(
+            &g.paths.config_file,
+            setup.replace("name=\"Personal\"", "name=\"Personal\"\nenabled=false"),
+        )?;
+        let review = sync::review_full_setup(&g.paths, "Storage", pass, &|_| {})?;
+        assert!(review.joining());
+        settings::show(
+            g,
+            &format!("{}{}", super::super::STORAGE_PREFIX, storage.id),
+        );
+        let gui = g.clone();
+        runtime::spawn(async move {
+            assert!(review_join(&gui, &review).await.is_none());
+        });
+        let dialog = session.window::<area::JoinWindow>();
+        let accounts = dialog.get_accounts();
+        assert_eq!(accounts.row_count(), 3);
+        assert!(accounts.iter().all(|a| a.action == "Matched"));
+        let work = accounts.row_data(0).unwrap();
+        assert_eq!(work.title, "Work · Fastmail");
+        assert_eq!(
+            work.services,
+            "Mail (IMAP) · Calendar (CalDAV) · Tasks · Contacts (CardDAV)"
+        );
+        assert!(accounts.row_data(1).unwrap().paused);
+        assert_eq!(accounts.row_data(2).unwrap().services, "Contacts (CardDAV)");
+        assert!(dialog.get_unmatched().is_empty());
+        assert!(!dialog.get_show_links());
+        session.shot(&dialog, "join-accounts");
+        session.click(&dialog, "Review Data Links…");
+        assert!(dialog.get_show_links());
+        dialog.invoke_pick(0, 0);
+        session.settle();
+        session.click(&dialog, "Hide Data Links");
+        session.click(&dialog, "Review Data Links…");
+        let link = dialog.get_rows().row_data(0).unwrap();
+        assert_eq!(link.selected, 0);
+        assert_eq!(link.status, "Skipped");
+        session.click(&dialog, "Cancel");
+        Ok(())
+    }
+
+    #[test]
+    fn existing_sync_waits_for_the_review_and_cancel_leaves_it_off() -> anyhow::Result<()> {
+        let session = Session::new(0)?;
+        let (_rt, storage) = mock_storage()?;
         let g = &session.gui;
         let dir = tempfile::tempdir()?;
         let peer = thurn_base::Paths {

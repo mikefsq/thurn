@@ -354,14 +354,15 @@ fn run() -> Result<()> {
             use thurn_app::{private_sync, pim::Services};
             match args.get(1).map(String::as_str) {
                 Some("enable") => {
-                    let opts = accounts_ui::parse_args(&args[2..], &[], &["tasks", "mail", "annotations", "preferences", "calendar", "visibility", "subscriptions", "links", "local-tasks", "contacts", "automatic", "account-backup"], 1)?;
+                    let opts = accounts_ui::parse_args(&args[2..], &["profile"], &["tasks", "mail", "profiles", "annotations", "preferences", "calendar", "visibility", "subscriptions", "links", "local-tasks", "contacts"], 1)?;
                     let name = opts.arg(0, "storage")?;
                     let paths = profile.open()?;
                     let prompt = |label| rpassword::prompt_password(label).map(thurn_auth::secrets::MasterPassword::new);
-                    let password = prompt("Private sync passphrase (at least 12 characters): ")?;
+                    let password = prompt("Sync passphrase (at least 12 characters): ")?;
                     anyhow::ensure!(password == prompt("Repeat passphrase: ")?, "Passphrases differ");
                     let extra=private_sync::Options {
                         task_details: opts.has("tasks").then_some(true),
+                        profiles: true,
                         annotations: opts.has("annotations"),
                         preferences: opts.has("preferences"),
                         calendar: opts.has("calendar"),
@@ -370,22 +371,34 @@ fn run() -> Result<()> {
                         links: opts.has("links"),
                         local_tasks: opts.has("local-tasks"),
                         contacts: opts.has("contacts"),
-                        automatic: opts.has("automatic"),
-                        account_backup: opts.has("account-backup"),
                     };
-                    let review = private_sync::review_enable(&paths, name, opts.has("mail"), extra, &password, &|_| {})?;
+                    let profile_name = match opts.get("profile") {
+                        Some(profile) => profile,
+                        None => private_sync::storage_profile(&paths, name)?,
+                    };
+                    let review = private_sync::review_named(&paths, name, &profile_name, opts.has("mail"), extra, &password, &|_| {})?;
                     let Some(choices) = accounts_ui::review_sync(&review)? else { return Ok(()); };
                     review.confirm(&paths, &choices)?;
                     println!("{}", private_sync::status(&paths)?);
                 }
+                Some("profile") if (3..=4).contains(&args.len()) => {
+                    let paths = profile.open()?;
+                    if let Some(name) = args.get(3) {
+                        private_sync::set_profile_name(&paths, &args[2], name)?;
+                    }
+                    println!("{}", private_sync::storage_profile(&paths, &args[2])?);
+                }
+                Some("profiles") if args.len() == 3 => {
+                    for name in private_sync::list_profiles(&profile.open()?, &args[2])? { println!("{name}"); }
+                }
                 Some("disable") if args.len() == 2 => {
                     private_sync::disable(&profile.open()?)?;
-                    println!("Private sync disabled on this device. Stored objects are unchanged.");
+                    println!("Sync disabled on this device. Stored objects are unchanged.");
                 }
                 Some("status") if args.len() == 2 => println!("{}", private_sync::status(&profile.open()?)?),
                 Some("now") if args.len() == 2 => {
                     private_sync::now(&profile.open()?)?;
-                    println!("Private sync complete.");
+                    println!("Sync complete.");
                 }
                 Some("usage") if args.len()==2 => println!("{}", private_sync::usage(&profile.open()?, Services::ALL, None)?),
                 Some("compact") if args.len()==2 => {
@@ -393,8 +406,8 @@ fn run() -> Result<()> {
                     println!("History checked and compacted where possible.");
                 }
                 Some("backup") if args.len()==2 => {
-                    let n=private_sync::backup(&profile.open()?, Services::ALL, None)?;
-                    println!("Saved and verified {n} recovery snapshots.");
+                    private_sync::backup(&profile.open()?, Services::ALL, None)?;
+                    println!("Saved and verified one backup of account settings and sync data.");
                 }
                 Some("snapshots") if args.len()==2 => {
                     for name in private_sync::snapshots(&profile.open()?, Services::ALL, None)? { println!("{name}"); }

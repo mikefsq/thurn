@@ -80,7 +80,6 @@ pub fn outline(m: &Model, view: &str, query: &str, sort: u32, prefs: &Prefs, tod
         !query.is_empty(),
         sort,
         prefs,
-        today,
         (0..m.items.len()).map(matches).collect(),
     )
 }
@@ -91,7 +90,6 @@ pub fn hierarchy(
     filtering: bool,
     sort: u32,
     prefs: &Prefs,
-    today: Date,
     hit: Vec<bool>,
 ) -> Vec<(usize, bool)> {
     let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
@@ -142,7 +140,7 @@ pub fn hierarchy(
                     p => p,
                 }),
                 _ if view == "Today" => {
-                    group.sort_by_key(|&i| !m.context[i].dates.due().is_some_and(|d| d.date() < today))
+                    group.sort_by_key(|&i| !m.context[i].overdue)
                 }
                 _ => {}
             }
@@ -249,6 +247,22 @@ fn filters_keep_context_and_separate_deadlines_from_planned_work() -> Result<()>
     };
     assert!(outline(&m, "Today", "", 0, &prefs, today).is_empty());
     assert_eq!(outline(&m, "All Tasks", "", 0, &prefs, today).len(), 6);
+    // A meeting deadline can expire before the day ends. Every surface
+    // must classify it and its children at the same instant.
+    let mut m = m;
+    let at = today.at(9, 45, 0, 0);
+    let now = cal::Tz::LOCAL.resolve(at).unwrap();
+    m.items[0].task.deadline = Some(TaskDate::Time { local: at, zone: None });
+    m.items[1].task.deadline = None;
+    m.items[2].task.done = true;
+    assert!(!cal::task_context(&m.items, now - 1.minute())[1].overdue);
+    m.context = cal::task_context(&m.items, now + 1.minute());
+    assert!(m.context[1].overdue && !m.context[2].overdue);
+    assert!(search::matches(&m, 1, &search::terms("is:overdue due:overdue"), today));
+    let counts = m.counts(&Prefs::default(), today);
+    assert_eq!(counts.views[VIEWS.iter().position(|v| *v == "Today").unwrap()].late, 5);
+    m.items[0].task.deadline = Some(TaskDate::Day(today));
+    assert!(!cal::task_context(&m.items, now + 1.minute())[1].overdue);
     drop(db);
     std::fs::remove_dir_all(dir)?;
     Ok(())
@@ -280,7 +294,7 @@ impl Model {
     pub fn counts(&self, prefs: &Prefs, today: Date) -> Counts {
         let mut n = Counts::default();
         for (i, r) in self.items.iter().enumerate() {
-            let late = !r.finished() && self.context[i].dates.due().is_some_and(|v| v.date() < today);
+            let late = self.context[i].overdue;
             for (count, view) in n.views.iter_mut().zip(VIEWS) {
                 if (matches!(view, "Completed" | "Changed") || !r.finished())
                     && prefs.includes(view, r)

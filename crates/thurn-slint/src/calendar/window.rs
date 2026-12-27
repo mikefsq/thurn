@@ -19,7 +19,7 @@ pub fn show(g: &Gui) {
     let open = g.calendar.frame.borrow().clone();
     if let Some(frame) = open {
         // Another client may have added a calendar since this window was shown.
-        if !jobs::busy(g) && !editor::has_edits(g) { reload(g); }
+        if !jobs::busy(g) && !editor::has_edits(g) { load_window(g); }
         return frame.present();
     }
     let window = match ui::CalendarWindow::new() {
@@ -57,7 +57,7 @@ pub fn show(g: &Gui) {
         g.calendar.frame.take();
         g.calendar.window.take();
     });
-    reload(g);
+    load_window(g);
     frame.present();
     let cfg = g.cfg();
     if (!cal::accounts(&cfg).is_empty() || !cfg.subscriptions.is_empty()) && g.calendar_sync.request_view() {
@@ -65,10 +65,15 @@ pub fn show(g: &Gui) {
     }
 }
 
-/// Read calendars again and draw everything.
+/// Calendar data changed. Refresh both views, even if Calendar is closed.
 pub fn reload(g: &Gui) {
-    let state = &g.calendar;
     g.refresh_tasks();
+    load_window(g);
+}
+
+// Merely opening Calendar must not rebuild the Tasks agenda that launched it.
+fn load_window(g: &Gui) {
+    let state = &g.calendar;
     if state.window.borrow().is_none() { return; }
     let cfg = g.cfg();
     let cals = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
@@ -109,6 +114,11 @@ fn clear_search(g: &Gui) { if let Some(w) = screen(g) { w.set_search("".into());
 /// Go to an event and open it.
 pub fn show_saved_event(g: &Gui, event: &Occurrence) {
     show(g);
+    open_event(g, event);
+}
+
+// The caller has already loaded and raised Calendar for the lookup.
+fn open_event(g: &Gui, event: &Occurrence) {
     let state = &g.calendar;
     let hidden = state.hidden.borrow().contains(&event.calendar);
     if hidden {
@@ -135,7 +145,7 @@ pub fn show_occurrence(g: &Gui, id: i64, uid: &str, instant: Timestamp) {
         cal::occurrences(&objects, start, end).into_iter().find(|o| o.uid == uid && o.start.instant == instant)
     });
     match event {
-        Some(event) => show_saved_event(g, &event),
+        Some(event) => open_event(g, &event),
         None => status(g, "This event has moved or is no longer available."),
     }
 }
@@ -143,7 +153,6 @@ pub fn show_occurrence(g: &Gui, id: i64, uid: &str, instant: Timestamp) {
 /// Open the stored event of an invitation. False when it is gone.
 pub fn show_invitation(g: &Gui, calendar: i64, id: i64, invitation: &invite::Invite) -> bool {
     show(g);
-    reload(g);
     let event = feed::calendar(g, calendar).and_then(|c| {
         let objects = cal::lookup(&g.store, std::slice::from_ref(&c), cal::Lookup::Uid(&invitation.uid)).ok()?;
         // Exchange may have supplied the original since the mail banner was drawn.
@@ -154,7 +163,7 @@ pub fn show_invitation(g: &Gui, calendar: i64, id: i64, invitation: &invite::Inv
         invite::saved_occurrence(invitation, object, g.calendar.tz.get())
     });
     match event {
-        Some(event) => { show_saved_event(g, &event); true }
+        Some(event) => { open_event(g, &event); true }
         None => { status(g, "This event is no longer available in the selected calendar."); false }
     }
 }

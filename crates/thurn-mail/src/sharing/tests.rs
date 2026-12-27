@@ -863,6 +863,7 @@ async fn stored(paths: &Paths, s: Settings) -> Result<(Storage<Fake>, Object)> {
     let mut storage = Storage {
         s,
         remote: Fake::default(),
+        profile: DEFAULT_PROFILE.into(),
     };
     let (obj, uploaded) = storage.upload_private(paths, &file).await?;
     assert!(uploaded);
@@ -1025,12 +1026,12 @@ fn service_policy_applies_to_all_or_selected_accounts_and_overrides_are_scoped()
 async fn settings_backups_are_private_bounded_and_preserve_local_files_on_failure() -> Result<()> {
     let (_dir, paths, _, mut s, _) = fixture()?;
     s.prefix = "work".into();
-    let mut storage = Storage { s, remote: Fake::default() };
+    let mut storage = Storage { s, remote: Fake::default(), profile: DEFAULT_PROFILE.into() };
     let input = paths.data_dir.join("sent.backup");
     let output = paths.data_dir.join("fetched.backup");
     fs::write(&input, b"encrypted-backup")?;
     storage.send_settings_backup(&input, "test_20261224T120000000000000Z.backup").await?;
-    let key = "work/thurn/application/test_20261224T120000000000000Z.backup";
+    let key = "work/thurn/application/profiles/Default/test_20261224T120000000000000Z.backup";
     assert_eq!(storage.remote.read(key)?.1, b"encrypted-backup");
     assert_eq!(storage.remote.data.lock().unwrap().len(), 1);
     storage.s.read_only = true;
@@ -1053,7 +1054,7 @@ async fn settings_backups_are_private_bounded_and_preserve_local_files_on_failur
 #[tokio::test]
 async fn named_settings_backups_coexist_list_and_delete_only_the_selected_backup() -> Result<()> {
     let (_dir, paths, _, s, _) = fixture()?;
-    let mut storage = Storage { s, remote: Fake::default() };
+    let mut storage = Storage { s, remote: Fake::default(), profile: DEFAULT_PROFILE.into() };
     let input = paths.data_dir.join("local.backup");
     fs::write(&input, b"encrypted")?;
     let first = settings_backup_filename("home-pc", "2026-12-24T12:00:00Z".parse()?)?;
@@ -1062,9 +1063,9 @@ async fn named_settings_backups_coexist_list_and_delete_only_the_selected_backup
     storage.send_settings_backup(&input, &first).await?;
     storage.send_settings_backup(&input, &second).await?;
     assert!(storage.send_settings_backup(&input, &first).await.is_err());
-    storage.remote.store("thurn/application/settings.backup", Fields::new(), b"legacy".to_vec());
+    storage.remote.store("thurn/application/profiles/Default/settings.backup", Fields::new(), b"legacy".to_vec());
     storage.remote.store("thurn/files/keep.backup", Fields::new(), b"shared".to_vec());
-    storage.remote.store("thurn/application/subdir/ignore.backup", Fields::new(), vec![]);
+    storage.remote.store("thurn/application/profiles/Default/subdir/ignore.backup", Fields::new(), vec![]);
     assert_eq!(storage.list_settings_backups().await?, vec![second.clone(), first.clone(), "settings.backup".into()]);
     storage.delete_settings_backup(&first).await?;
     assert_eq!(storage.list_settings_backups().await?, vec![second.clone(), "settings.backup".into()]);
@@ -1087,7 +1088,7 @@ async fn named_settings_backups_coexist_list_and_delete_only_the_selected_backup
 #[tokio::test]
 async fn private_changes_are_bounded_isolated_and_addressed_by_ciphertext() -> Result<()> {
     let (_dir, paths, _, s, _) = fixture()?;
-    let mut storage = Storage { s, remote: Fake::default() };
+    let mut storage = Storage { s, remote: Fake::default(), profile: DEFAULT_PROFILE.into() };
     let id = storage.put_change(&paths, "tasks", b"encrypted").await?;
     assert_eq!(storage.list_changes("tasks").await?, std::slice::from_ref(&id));
     assert!(storage.list_changes("mail").await?.is_empty());

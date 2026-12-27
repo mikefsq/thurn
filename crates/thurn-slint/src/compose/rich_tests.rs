@@ -338,18 +338,31 @@ fn menu_wheel_scale_and_focus() -> anyhow::Result<()> {
     b.e.check_spelling(b.s.dir.path(), Some("test"));
     b.s.wait(|| b.e.state.borrow().doc.paras[99].bad.len() == 1);
     let send = |event| b.w.window().dispatch_event(event);
+    // Menu items report positions within the popup. Click the suggestion at
+    // its expected window coordinates so a displaced popup fails this test.
+    let correct = |point: LogicalPosition, shot: &str| {
+        send(WindowEvent::PointerPressed { position: point, button: PointerEventButton::Right });
+        send(WindowEvent::PointerReleased { position: point, button: PointerEventButton::Right });
+        b.s.settle();
+        b.s.shot(&b.w, shot);
+        b.s.labelled(&b.w, "Add “wrold” to Dictionary");
+        let item = b.s.labelled(&b.w, "world");
+        let offset = item.absolute_position();
+        let position = LogicalPosition::new(point.x + offset.x + item.size().width / 2., point.y + offset.y + item.size().height / 2.);
+        send(WindowEvent::PointerMoved { position });
+        send(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        send(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        b.s.settle();
+    };
     let position = b.point(20., 16.);
-    send(WindowEvent::PointerPressed { position, button: PointerEventButton::Right });
-    send(WindowEvent::PointerReleased { position, button: PointerEventButton::Right });
-    b.s.settle();
-    b.s.shot(&b.w, "menu");
-    b.s.labelled(&b.w, "Add “wrold” to Dictionary");
-    b.s.click(&b.w, "world");
+    correct(position, "menu");
     assert!(b.e.text().starts_with("world 0\nwrold 1"));
     let scroll = || -b.w.global::<ui::RichText>().get_scroll();
     send(WindowEvent::PointerScrolled { position, delta_x: 0., delta_y: -200. });
     b.s.wait(|| scroll() > 100.);
     b.s.wait(|| (b.e.state.borrow().view.scroll - scroll()).abs() < 1.);
+    correct(b.point(28., 64.), "menu-scrolled");
+    assert_eq!(b.e.text().matches("world ").count(), 2);
     // Dragging below the edge keeps scrolling.
     let from = scroll();
     send(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });

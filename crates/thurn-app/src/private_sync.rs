@@ -2,17 +2,19 @@
 //! log of immutable batches. A durable local outbox survives failed or ambiguous PUTs.
 mod annotations;
 mod mapping;
-pub use mapping::{MatchRow, JoinReview};
+mod profiles;
+pub use mapping::{JoinReview, MatchRow};
+pub use profiles::AccountReview;
 mod checkpoint;
 mod checks;
 mod local;
 mod options;
 mod records;
 mod recovery;
-pub(crate) use recovery::forget_account_backup;
+pub(crate) use recovery::{BackupData, forget_backup};
 pub use recovery::{
-    BackupScope, Review, backup, backup_status, backup_with_progress, delete_snapshot, preview,
-    restore, snapshots, summary, usage,
+    Review, backup, backup_status, backup_with_progress, delete_snapshot, preview, restore,
+    snapshots, summary, usage,
 };
 mod relationships;
 mod settings;
@@ -27,7 +29,7 @@ use crate::{
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
-pub use options::Options;
+pub use options::{LinkSharing, Options};
 use records::{Records, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,12 +39,134 @@ use std::{
 };
 use uuid::Uuid;
 
-const ENROLLMENT: &str = "private.sync.v1";
-const KEY_KIND: &str = "private-sync-v1";
+pub use crate::sharing::{DEFAULT_PROFILE, validate_profile};
+
+const ENROLLMENT: &str = "private.sync.v1.named";
+
+fn default_profile() -> String {
+    DEFAULT_PROFILE.into()
+}
+
+pub fn profile_target(s: &Settings, paths: &Paths, profile: &str) -> Result<String> {
+    validate_profile(profile)?;
+    Ok(crate::store::sha_hex(
+        format!("{}\n{profile}", s.key(paths)).as_bytes(),
+    ))
+}
+
+fn storage_account<'a>(accounts: &'a Accounts, storage: &str) -> Result<&'a Settings> {
+    let mut matches = accounts
+        .storage
+        .iter()
+        .filter(|s| s.id == storage || s.name == storage);
+    let s = matches.next().context("Unknown file storage account")?;
+    ensure!(
+        matches.next().is_none(),
+        "Ambiguous storage name. Use the storage account ID."
+    );
+    Ok(s)
+}
+
+// The destination for manual backups is a local preference, even when
+// this device is not enrolled in sync. Never infer it from a remote listing.
+fn profile_key(id: &str) -> String {
+    format!("{ENROLLMENT}.profile.{id}")
+}
+
+pub fn profile_name(db: &Store, id: &str) -> Result<String> {
+    if let Some(entry) = enrolled(db)?.filter(|e| e.storage == id) {
+        return Ok(entry.profile);
+    }
+    let name = db
+        .state("", &profile_key(id))?
+        .unwrap_or_else(default_profile);
+    validate_profile(&name)?;
+    Ok(name)
+}
+
+pub fn storage_profile(paths: &Paths, storage: &str) -> Result<String> {
+    let accounts = Accounts::load(paths)?;
+    let s = storage_account(&accounts, storage)?;
+    profile_name(&Store::open_index(paths, false)?, &s.id)
+}
+
+pub fn set_profile_name(paths: &Paths, storage: &str, name: &str) -> Result<()> {
+    choose_profile(paths, storage, name, ProfileChoice::Local)
+}
+
+#[derive(Clone, Copy)]
+pub enum ProfileChoice<'a> {
+    Local,
+    Existing(&'a str),
+    Create(&'a str),
+}
+
+pub fn choose_profile(
+    paths: &Paths,
+    storage: &str,
+    name: &str,
+    choice: ProfileChoice<'_>,
+) -> Result<()> {
+    validate_profile(name)?;
+    let db = Store::open_index(paths, false)?;
+    let _guard = lock(paths)?;
+    let accounts = Accounts::load(paths)?;
+    let s = storage_account(&accounts, storage)?;
+    ensure!(
+        !enrolled(&db)?.is_some_and(|e| e.storage == s.id && e.profile != name),
+        "Turn off sync on this device before switching profiles."
+    );
+    let select = || db.set_state("", &profile_key(&s.id), Some(name));
+    let pass = match choice {
+        ProfileChoice::Local => return select(),
+        ProfileChoice::Existing(pass) | ProfileChoice::Create(pass) => pass,
+    };
+    check_password(pass)?;
+    let target = profile_target(s, paths, name)?;
+    let mut remote = s.open(paths)?.with_profile(name)?;
+    if matches!(choice, ProfileChoice::Existing(_)) && !block_on(remote.verify_profile(pass))? {
+        // A legacy profile may only have an encrypted account directory.
+        block_on(mapping::verify_directory(&remote, pass))?;
+    }
+    crate::accounts::publish_credential(KEY_KIND, &target, pass, || {
+        if matches!(choice, ProfileChoice::Create(_)) {
+            block_on(remote.create_profile(paths, pass))?;
+        }
+        select()
+    })
+}
+
+/// Enable uses only the credential saved for this exact storage destination
+/// and profile. A missing credential sends the user to Choose Profile.
+pub fn review_saved_profile(
+    paths: &Paths,
+    storage: &str,
+    profile: &str,
+    report: &dyn Fn(Progress),
+) -> Result<Option<JoinReview>> {
+    let accounts = Accounts::load(paths)?;
+    let s = storage_account(&accounts, storage)?;
+    let target = profile_target(s, paths, profile)?;
+    let Some(pass) = secrets::lookup(KEY_KIND, &target)?.map(secrets::MasterPassword::new) else {
+        return Ok(None);
+    };
+    let review = review_profile(paths, storage, profile, &pass, report)?;
+    Ok(Some(review.using_saved_password(&target)?))
+}
+
+pub fn list_profiles(paths: &Paths, storage: &str) -> Result<Vec<String>> {
+    let accounts = Accounts::load(paths)?;
+    let s = storage_account(&accounts, storage)?;
+    block_on(s.open(paths)?.profiles())
+}
+
+const KEY_KIND: &str = secrets::SYNC_PASSWORD;
 const INTERVAL: i64 = 900;
 
 #[derive(Serialize, Deserialize)]
 struct Enrollment {
+    #[serde(default = "default_profile")]
+    profile: String,
     storage: String,
     target: String,
     mail: bool,
@@ -59,10 +183,11 @@ fn enrolled(db: &Store) -> Result<Option<Enrollment>> {
 }
 
 fn lock(paths: &Paths) -> Result<crate::store::AccountLock> {
-    coordination::claim(paths, "private-sync")?.context("Private sync is already running")
+    coordination::claim(paths, "private-sync")?.context("Sync is already running")
 }
 
 pub struct Selection {
+    pub profile: String,
     pub storage: String,
     pub tasks: bool,
     pub mail: bool,
@@ -71,6 +196,7 @@ pub struct Selection {
 
 pub fn selection(store: &Store) -> Result<Option<Selection>> {
     Ok(enrolled(store)?.map(|e| Selection {
+        profile: e.profile,
         storage: e.storage,
         tasks: e.tasks,
         mail: e.mail,
@@ -78,12 +204,11 @@ pub fn selection(store: &Store) -> Result<Option<Selection>> {
     }))
 }
 
-pub fn check_password(first: &str, again: &str) -> Result<()> {
+pub fn check_password(first: &str) -> Result<()> {
     ensure!(
         first.chars().count() >= 12,
-        "Use at least 12 characters for private sync"
+        "Use at least 12 characters for sync"
     );
-    ensure!(first == again, "The passphrases do not match");
     Ok(())
 }
 
@@ -96,11 +221,7 @@ pub enum Progress {
         current: usize,
         total: usize,
     },
-    Backup {
-        area: &'static str,
-        current: usize,
-        total: usize,
-    },
+    Backup,
     CheckingRemote,
     Syncing {
         area: &'static str,
@@ -147,19 +268,32 @@ pub fn review_enable(
     passphrase: &str,
     report: &dyn Fn(Progress),
 ) -> Result<JoinReview> {
+    review_named(
+        paths,
+        storage,
+        &storage_profile(paths, storage)?,
+        mail,
+        extra,
+        passphrase,
+        report,
+    )
+}
+
+pub fn review_named(
+    paths: &Paths,
+    storage: &str,
+    profile: &str,
+    mail: bool,
+    extra: Options,
+    passphrase: &str,
+    report: &dyn Fn(Progress),
+) -> Result<JoinReview> {
+    validate_profile(profile)?;
     let db = Store::open(paths)?;
     let _guard = lock(paths)?;
-    check_password(passphrase, passphrase)?;
+    check_password(passphrase)?;
     let accounts = Accounts::load(paths)?;
-    let mut matches = accounts
-        .storage
-        .iter()
-        .filter(|s| s.id == storage || s.name == storage);
-    let s = matches.next().context("Unknown file storage account")?;
-    ensure!(
-        matches.next().is_none(),
-        "Ambiguous storage name. Use the storage account ID."
-    );
+    let s = storage_account(&accounts, storage)?;
     ensure!(
         s.enabled && !s.read_only,
         "Choose an enabled, writable storage account"
@@ -175,8 +309,8 @@ pub fn review_enable(
     );
     if let Some(current) = enrolled(&db)? {
         ensure!(
-            current.storage == s.id && current.target == s.key(paths),
-            "Turn off private sync on this device before changing its storage location."
+            current.storage == s.id && current.target == profile_target(s, paths, profile)?,
+            "Turn off sync on this device before changing its storage location or profile."
         );
         // Changing the selected areas can leave no overlap with the old logs.
         // Do not silently start using a second key for the same profile.
@@ -185,20 +319,22 @@ pub fn review_enable(
         {
             ensure!(
                 saved.as_str() == passphrase,
-                "Use the existing private sync passphrase when changing setup"
+                "Use the existing sync passphrase when changing setup"
             );
         }
     }
     let entry = Enrollment {
         storage: s.id.clone(),
-        target: s.key(paths),
+        profile: profile.to_owned(),
+        target: profile_target(s, paths, profile)?,
         mail,
         tasks,
         extra,
     };
     // Verify an existing log before changing an enrolled device's passphrase.
-    let storage = s.open(paths)?;
+    let storage = s.open(paths)?.with_profile(profile)?;
     let history = block_on(async {
+        storage.check_profile_marker(passphrase).await?;
         let mut found = false;
         let areas = entry.areas(Services::ALL, true);
         for (i, &area) in areas.iter().enumerate() {
@@ -207,6 +343,10 @@ pub fn review_enable(
                 current: i + 1,
                 total: areas.len(),
             });
+            if area == "profiles" {
+                // Read and authenticate the complete profile log when projecting the join.
+                continue;
+            }
             if let Some(id) = storage.list_changes(area).await?.first() {
                 decode(passphrase, area, &storage.get_change(area, id).await?)?;
                 found = true;
@@ -217,22 +357,39 @@ pub fn review_enable(
     mapping::review(paths, &db, entry, passphrase, &storage, history)
 }
 
-/// Changing a schedule does not require re-entering the sync passphrase.
-pub fn set_daily(paths: &Paths, id: &str, accounts: bool, enabled: bool) -> Result<()> {
-    let db = Store::open(paths)?;
-    let _guard = lock(paths)?;
-    let mut entry = enrolled(&db)?.context("Enable private sync first")?;
-    ensure!(
-        entry.storage == id,
-        "Sync setup changed. Reopen File Storage."
-    );
-    validate_target(Accounts::load(paths)?.find(id)?, paths, &entry)?;
-    if accounts {
-        entry.extra.account_backup = enabled;
-    } else {
-        entry.extra.automatic = enabled;
-    }
-    db.set_state("", ENROLLMENT, Some(&serde_json::to_string(&entry)?))
+/// Desktop setup enables all supported areas.
+/// Existing enrollments keep their previous scope until the user confirms.
+pub fn review_full_setup(
+    paths: &Paths,
+    storage: &str,
+    passphrase: &str,
+    report: &dyn Fn(Progress),
+) -> Result<JoinReview> {
+    review_profile(
+        paths,
+        storage,
+        &storage_profile(paths, storage)?,
+        passphrase,
+        report,
+    )
+}
+
+pub fn review_profile(
+    paths: &Paths,
+    storage: &str,
+    profile: &str,
+    passphrase: &str,
+    report: &dyn Fn(Progress),
+) -> Result<JoinReview> {
+    review_named(
+        paths,
+        storage,
+        profile,
+        true,
+        Options::all_data(),
+        passphrase,
+        report,
+    )
 }
 
 pub fn disable(paths: &Paths) -> Result<()> {
@@ -245,10 +402,13 @@ pub fn disable_for(paths: &Paths, storage: Option<&str>) -> Result<()> {
     if let Some(entry) = enrolled(&db)? {
         ensure!(
             storage.is_none_or(|id| id == entry.storage),
-            "Private sync settings changed. Reopen File Storage."
+            "Sync settings changed. Reopen File Storage."
         );
-        db.set_state("", ENROLLMENT, None)?;
-        secrets::delete(KEY_KIND, &entry.target)?;
+        // The password belongs to the selected profile, independently of enrollment.
+        db.transaction(|db| {
+            db.set_state("", &profile_key(&entry.storage), Some(&entry.profile))?;
+            db.set_state("", ENROLLMENT, None)
+        })?;
     }
     Ok(())
 }
@@ -256,7 +416,7 @@ pub fn disable_for(paths: &Paths, storage: Option<&str>) -> Result<()> {
 pub fn status(paths: &Paths) -> Result<String> {
     let db = Store::open(paths)?;
     let Some(entry) = enrolled(&db)? else {
-        return Ok("Private sync disabled".into());
+        return Ok("Sync disabled".into());
     };
     let accounts = Accounts::load(paths)?;
     let s = accounts.find(&entry.storage)?;
@@ -265,26 +425,25 @@ pub fn status(paths: &Paths) -> Result<String> {
     let enabled = areas.join(", ");
     let stats = checks::summary(&db, &entry, &areas)?;
     Ok(format!(
-        "Private sync · {} · {}\n{stats}\nDaily snapshots: {} · Daily account settings backups: {}",
+        "Sync · {} · {} · {}\n{stats}",
         s.name,
+        entry.profile,
         if enabled.is_empty() {
             "paused"
         } else {
             &enabled
         },
-        entry.extra.automatic,
-        entry.extra.account_backup
     ))
 }
 
 fn validate_target(s: &Settings, paths: &Paths, e: &Enrollment) -> Result<()> {
     ensure!(
-        s.key(paths) == e.target,
-        "Storage destination changed. Enable private sync again."
+        profile_target(s, paths, &e.profile)? == e.target,
+        "Storage destination changed. Enable sync again."
     );
     ensure!(
         s.enabled && !s.read_only,
-        "Private sync storage is disabled or read only"
+        "Sync storage is disabled or read only"
     );
     Ok(())
 }
@@ -310,7 +469,7 @@ fn decode(passphrase: &str, area: &str, bytes: &[u8]) -> Result<Changes> {
     let batch: Batch = serde_json::from_slice(&plain)?;
     ensure!(
         batch.format == format!("thurn-sync-v1/{area}"),
-        "Unexpected private sync payload"
+        "Unexpected sync payload"
     );
     Ok(batch.changes)
 }
@@ -435,7 +594,7 @@ impl Log {
             if size > limit {
                 ensure!(
                     !batch.changes.is_empty(),
-                    "A single {area} record exceeds the private sync size limit"
+                    "A single {area} record exceeds the sync size limit"
                 );
                 break;
             }
@@ -458,7 +617,7 @@ struct Sync<'a> {
 fn notify(db: &Store, area: &str) -> Result<()> {
     let channel = match area {
         "local-tasks" | "links" => "tasks",
-        "preferences" | "calendar" | "subscriptions" => "config",
+        "profiles" | "preferences" | "calendar" | "subscriptions" => "config",
         _ => area,
     };
     db.set_state(
@@ -493,12 +652,12 @@ impl Sync<'_> {
         check.last = now;
         if check.quick {
             log::debug!(
-                "Private sync {area}: unchanged local revision and remote manifest, skipping snapshot"
+                "Sync {area}: unchanged local revision and remote manifest, skipping snapshot"
             );
             return checks::write(self.db, &check_key, &check);
         }
         log::info!(
-            "Private sync {area}: manual={manual} full={full} local_changed={local_changed} remote_changed={remote_changed} pending={} waiting={}",
+            "Sync {area}: manual={manual} full={full} local_changed={local_changed} remote_changed={remote_changed} pending={} waiting={}",
             check.pending,
             check.waiting
         );
@@ -537,12 +696,21 @@ impl Sync<'_> {
         // No HTTP, key derivation or encryption while holding a database lock.
         {
             // Serialize configuration edits against Settings. Acquire this lock before SQLite.
-            let file = matches!(area, "preferences" | "calendar" | "subscriptions")
-                .then(|| crate::config::edit::ConfigEdit::open(&self.paths.config_file))
-                .transpose()?;
+            let file = matches!(
+                area,
+                "profiles" | "preferences" | "calendar" | "subscriptions"
+            )
+            .then(|| crate::config::edit::ConfigEdit::open(&self.paths.config_file))
+            .transpose()?;
             let cfg = Config::existing(&self.paths.config_file)?;
             self.db.transaction(|db| {
-                let local = Snapshot::read(db, &cfg, area, self.local_tasks)?;
+                let local = if area == "profiles" {
+                    let (_, doc) = file.as_ref().context("Missing account settings")?;
+                    let values = profiles::read(&cfg, &doc.to_string(), &log)?;
+                    Snapshot::profiles(values, &self.target)
+                } else {
+                    Snapshot::read(db, &cfg, area, self.local_tasks)?
+                };
                 let previously_applied = log.applied.clone();
                 let merged = log.merge(&local, incoming)?;
                 let changed = local.values != merged;
@@ -616,7 +784,7 @@ impl Sync<'_> {
             })?;
         check.objects = log.seen.len();
         log::info!(
-            "Private sync {area}: {} records, {} batches fetched, {} uploaded, {} in history",
+            "Sync {area}: {} records, {} batches fetched, {} uploaded, {} in history",
             check.records,
             check.received,
             check.sent,
@@ -662,18 +830,18 @@ fn process(
 ) -> Result<bool> {
     let db = Store::open(paths)?;
     let Some(_guard) = coordination::claim(paths, "private-sync")? else {
-        ensure!(!manual, "Private sync is already running");
+        ensure!(!manual, "Sync is already running");
         return Ok(false);
     };
     let Some(entry) = enrolled(&db)? else {
-        ensure!(!manual, "Enable private sync first");
+        ensure!(!manual, "Enable sync first");
         return Ok(false);
     };
     let accounts = Accounts::load(paths)?;
     let s = accounts.find(&entry.storage)?;
     ensure!(
         storage.is_none_or(|id| id == entry.storage),
-        "Private sync settings changed. Reopen File Storage."
+        "Sync settings changed. Reopen File Storage."
     );
     if !manual && (s.read_only || !s.enabled) {
         return Ok(false);
@@ -702,26 +870,24 @@ fn process(
     if due.is_empty() {
         return Ok(false);
     }
-    let password = secrets::MasterPassword::new(
-        secrets::lookup(KEY_KIND, &entry.target)?
-            .context("Enable private sync again to set the passphrase")?,
-    );
-    let mut sync = Sync {
-        paths,
-        report,
-        db: &db,
-        local_tasks: entry.extra.local_tasks,
-        storage: s.open(paths)?,
-        password,
-        target: entry.target.clone(),
-    };
     block_on(async {
-        let backup = sync.scheduled(&due, entry.extra, now).await;
+        let password = secrets::MasterPassword::new(
+            secrets::lookup(KEY_KIND, &entry.target)?
+                .context("Open Choose Profile to save the profile password")?,
+        );
+        let mut sync = Sync {
+            paths,
+            report,
+            db: &db,
+            local_tasks: entry.extra.local_tasks,
+            storage: s.open(paths)?.with_profile(&entry.profile)?,
+            password,
+            target: entry.target.clone(),
+        };
         let mut failure = None;
         report(Progress::CheckingRemote);
         let (mut index, fallback) = checks::Index::probe(&sync, manual).await?;
         let retry = index.pending || fallback;
-        mapping::directory(&db, paths, &entry, s.tasks_database, &sync.password, &mut index)?;
         let total = due.len();
         for (i, (area, last)) in due.into_iter().enumerate() {
             report(Progress::Syncing {
@@ -733,14 +899,24 @@ fn process(
                 .reconcile(area, &mut index, now, manual, compact, retry)
                 .await
             {
-                log::warn!("Private sync failed for {area}, retry scheduled");
+                log::warn!("Sync failed for {area}, retry scheduled");
                 if failure.is_none() {
-                    failure = Some(error.context(format!("Private sync failed for {area}")));
+                    failure = Some(error.context(format!("Sync failed for {area}")));
                 }
                 continue;
             }
             db.set_state("", &last, Some(&now.to_string()))?;
         }
+        // Publish the account list after reconciliation so new accounts and
+        // renames are visible in the very same sync pass.
+        mapping::directory(
+            &db,
+            paths,
+            &entry,
+            s.tasks_database,
+            &sync.password,
+            &mut index,
+        )?;
         if index.pending {
             report(Progress::Publishing);
         }
@@ -748,7 +924,6 @@ fn process(
         if let Some(error) = failure {
             return Err(error);
         }
-        backup.context("Sync completed, but a recovery copy failed")?;
         Ok(true)
     })
 }
@@ -780,7 +955,7 @@ impl App {
                             let failed = !matches!(result, Ok(Ok(true)));
                             if failed {
                                 next = Duration::from_secs(300);
-                                app.record_activity("Private sync failed. Check File Storage or run thurn-cli private-sync now for details.", true);
+                                app.record_activity("Sync failed. Check File Storage or run thurn-cli private-sync now for details.", true);
                             }
                             app.ui(|ui| ui.private_sync_finished(failed));
                         }
@@ -922,7 +1097,7 @@ mod tests {
             let server = bucket.lock().unwrap();
             assert_eq!(server.uploads, 2);
             assert!(server.data.iter().all(|(path, (_, bytes))| {
-                path.contains("/thurn/application/sync/v1/")
+                path.contains("/thurn/application/profiles/Default/sync/v1/")
                     && !String::from_utf8_lossy(bytes).contains("Secret project")
             }));
         }

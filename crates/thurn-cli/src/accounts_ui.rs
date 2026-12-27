@@ -91,20 +91,31 @@ pub fn review_sync(review: &thurn_app::private_sync::JoinReview) -> Result<Optio
     if review.legacy {
         println!("Older data has no account list. Sync the original device with the latest Thurn first or use the original login spelling and server.");
     }
-    for (r, choice) in review.rows.iter().zip(&mut choices) {
+    for a in review.account_plan() {
+        let state = if a.paused { " · Paused" } else { "" };
+        println!("{} · {} · {}{state}\n  {}", a.action, a.title, a.login, a.services);
+    }
+    if review.needs_data_review() || (!review.rows.is_empty() && yes("Review data links?", false)) {
+        review_data_links(review, &mut choices)?;
+    }
+    println!("Stored values take precedence on first sync. New local records will be shared.");
+    Ok(yes("Join existing sync?", false).then_some(choices))
+}
+
+fn review_data_links(review: &thurn_app::private_sync::JoinReview, choices: &mut [usize]) -> Result<()> {
+    for (r, choice) in review.rows.iter().zip(choices.iter_mut()) {
         println!("{} ({}) · {}", r.account, r.login, r.status);
         for (i, text) in r.choices.iter().enumerate() {
             println!("  {i}  {text}");
         }
         *choice = ask("Sync account number", &choice.to_string()).parse()?;
     }
-    let unmatched = review.unmatched(&choices)?;
+    let unmatched = review.unmatched(choices)?;
     if !unmatched.is_empty() { println!("Unmatched in storage · {}", unmatched.join(", ")); }
-    for (r, &i) in review.rows.iter().zip(&choices) {
+    for (r, &i) in review.rows.iter().zip(choices.iter()) {
         println!("{} → {}", r.account, r.choices[i]);
     }
-    println!("Stored values take precedence on first sync. New local records will be shared.");
-    Ok(yes("Join existing sync?", false).then_some(choices))
+    Ok(())
 }
 
 fn security(s: &str) -> Result<Security> {

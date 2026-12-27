@@ -63,7 +63,7 @@ impl Capabilities {
     pub fn limits(&self, disabled: &[&str]) -> String {
         let mut info = String::new();
         if self.providers.iter().any(|c| !c.planned) {
-            info.push_str("Planned dates stay on this device. ");
+            info.push_str("Thurn stores planned dates separately from this list. ");
         }
         if !self.timed {
             info.push_str("Dates only. ");

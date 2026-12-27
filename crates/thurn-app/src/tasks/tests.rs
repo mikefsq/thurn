@@ -262,3 +262,92 @@ fn drop_targets_and_inline_controls_share_task_rules() -> Result<()> {
     assert!(flow.flagged && !flow.from_completion && !flow.skip_missed);
     Ok(())
 }
+
+#[test]
+fn workload_accounts_for_overlap_estimates_deadlines_and_reservations() -> Result<()> {
+    let (s, m) = setup()?;
+    let day = jiff::civil::date(2027, 1, 12);
+    let at = |h, min| cal::Tz::LOCAL.resolve(day.at(h, min, 0, 0)).unwrap();
+    let now = at(9, 0);
+    // Both meetings together occupy 10:00–11:30. The transparent meeting is free.
+    for (uid, start, transparency) in [
+        ("A", "1000", "OPAQUE"),
+        ("B", "1030", "OPAQUE"),
+        ("C", "0900", "TRANSPARENT"),
+    ] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{uid}\nSUMMARY:{uid}\nDTSTART:20270112T{start}00\nDURATION:PT1H\nTRANSP:{transparency}\nEND:VEVENT\nEND:VCALENDAR"
+        );
+        s.db.put_event(m.lists[0].id, uid, "1", &ics)?;
+    }
+    let events = planner::read_events(&s.app.paths, &s.app.cfg(), day, day)?;
+    let task = |name: &str, minutes: Option<u16>, start: Option<Timestamp>| {
+        TaskAction::Create(
+            m.lists[0].task_list_id(),
+            TaskEdit {
+                title: Some(name.into()),
+                planned: Some(Some(day)),
+                ..Default::default()
+            },
+            cal::Workflow {
+                estimate_minutes: minutes,
+                work_block: start.map(|t| cal::WorkBlock {
+                    start: t.as_second(),
+                    minutes: 30,
+                }),
+                ..Default::default()
+            },
+        )
+    };
+    let mut m = save(
+        &s,
+        &[
+            task("Brief", Some(45), None),
+            task("Large", Some(120), None),
+            task("Unestimated", None, None),
+            task("Conflict", Some(30), Some(at(11, 15))),
+            task("Too late", Some(30), None),
+            task("Waiting", Some(15), None),
+            task("Done", Some(60), Some(at(9, 15))),
+        ],
+    )?;
+    for row in &mut m.items {
+        match row.task.summary.as_str() {
+            "Too late" => {
+                row.task.deadline = Some(TaskDate::Time {
+                    local: day.at(9, 20, 0, 0),
+                    zone: None,
+                })
+            }
+            "Waiting" => row.workflow.assignment = cal::Assignment::Waiting("Alex".into()),
+            "Done" => row.task.done = true,
+            _ => {}
+        }
+    }
+    m.context = cal::task_context(&m.items, now);
+    let p = Prefs::default();
+    let plan = workload::today(&m, &p, now, (9, 12), &events)?;
+    assert_eq!(plan.free_minutes, 75);
+    // The 11:15 reservation loses 15 minutes to the overlapping meeting.
+    assert_eq!(plan.unscheduled_minutes, 210);
+    assert_eq!((plan.unestimated, plan.reserved), (1, 1));
+    assert_eq!(plan.gap, Some((now, at(10, 0))));
+    assert_eq!(events[plan.next_event.unwrap()].summary, "A");
+    assert_eq!(plan.fits.len(), 1);
+    assert_eq!(m.items[plan.fits[0]].task.summary, "Brief");
+    assert_eq!(plan.conflicts.len(), 1);
+    assert_eq!(m.items[plan.conflicts[0]].task.summary, "Conflict");
+    let hidden = Prefs {
+        exclude_today: HashSet::from([m.lists[0].task_list_id().id.to_string()]),
+        ..Default::default()
+    };
+    let excluded = workload::today(&m, &hidden, now, (9, 12), &events)?;
+    assert_eq!(
+        (excluded.free_minutes, excluded.unscheduled_minutes),
+        (75, 0)
+    );
+    assert!(excluded.fits.is_empty() && excluded.conflicts.is_empty());
+    let after = workload::today(&m, &p, at(13, 0), (9, 12), &events)?;
+    assert!(after.gap.is_none() && after.fits.is_empty());
+    Ok(())
+}

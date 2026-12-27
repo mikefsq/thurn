@@ -29,7 +29,19 @@ pub fn writable(storage: &Settings) -> Result<()> {
     Ok(())
 }
 
-pub async fn list_backups(paths: Paths, account: Settings) -> Result<Vec<String>> {
+#[derive(Clone)]
+pub struct Destination {
+    pub account: Settings,
+    pub profile: String,
+}
+
+impl Destination {
+    fn open(&self, paths: &Paths) -> Result<crate::sharing::Storage> {
+        self.account.open(paths)?.with_profile(&self.profile)
+    }
+}
+
+pub async fn list_backups(paths: Paths, account: Destination) -> Result<Vec<String>> {
     jobs::work("list-backups", move || {
         block_on(async { account.open(&paths)?.list_settings_backups().await })
     })
@@ -39,7 +51,7 @@ pub async fn list_backups(paths: Paths, account: Settings) -> Result<Vec<String>
 
 pub async fn review_stored(
     paths: Paths,
-    account: Settings,
+    account: Destination,
     filename: String,
     passphrase: String,
     mode: RestoreMode,
@@ -52,8 +64,8 @@ pub async fn review_stored(
     .map_err(anyhow::Error::msg)?
 }
 
-pub async fn delete_backup(paths: Paths, account: Settings, filename: String) -> Result<()> {
-    writable(&account)?;
+pub async fn delete_backup(paths: Paths, account: Destination, filename: String) -> Result<()> {
+    writable(&account.account)?;
     jobs::work("delete-backup", move || {
         block_on(async {
             account
@@ -61,7 +73,7 @@ pub async fn delete_backup(paths: Paths, account: Settings, filename: String) ->
                 .delete_settings_backup(&filename)
                 .await
         })?;
-        crate::private_sync::forget_account_backup(&paths, &account, &filename)
+        crate::private_sync::forget_backup(&paths, &account.account, &account.profile, &filename)
             .context("Backup deleted. Could not update the local backup status")
     })
     .await
@@ -70,13 +82,13 @@ pub async fn delete_backup(paths: Paths, account: Settings, filename: String) ->
 
 pub async fn transfer_backup(
     paths: Paths,
-    storage: Settings,
+    storage: Destination,
     file: PathBuf,
     filename: String,
     export: Option<String>,
 ) -> Result<()> {
     if export.is_some() {
-        writable(&storage)?;
+        writable(&storage.account)?;
     }
     jobs::work("storage-backup", move || {
         transfer(&paths, storage, &file, &filename, export)
@@ -87,13 +99,13 @@ pub async fn transfer_backup(
 
 fn transfer(
     paths: &Paths,
-    storage: Settings,
+    storage: Destination,
     file: &Path,
     filename: &str,
     export: Option<String>,
 ) -> Result<()> {
     if let Some(pass) = export {
-        super::export(paths, file, &pass)?;
+        super::export_snapshot(paths, file, &pass)?;
         block_on(async {
             storage
                 .open(paths)?

@@ -631,6 +631,11 @@ fn narrow_planner_with_multiple_lists() -> Result<()> {
     w.window.window().set_size(LogicalSize::new(520., 540.));
     s.wait(|| w.narrow.get());
     w.back();
+    let shell = w.window.global::<TaskShell>();
+    assert!(!shell.get_show_side());
+    w.act("toggle-nav");
+    assert!(shell.get_show_side());
+    w.act("toggle-nav");
     for view in ["Tags", "Upcoming", "Review"] {
         d.view(view);
         s.shot(&w.window, &format!("narrow-{}", view.to_lowercase()));

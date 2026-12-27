@@ -1,5 +1,4 @@
-//! Task lists, views and edits. The provider owns the tasks; views, tags and
-//! personal order stay local.
+//! Task lists, views and edits. Sync can carry personal organization separately.
 use anyhow::{Context, Result, ensure};
 use jiff::{Timestamp, ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
@@ -26,6 +25,7 @@ pub mod review;
 pub mod scheduling;
 pub mod search;
 pub mod views;
+pub mod workload;
 #[cfg(test)]
 mod tests;
 

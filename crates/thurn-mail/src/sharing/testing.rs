@@ -67,7 +67,7 @@ impl Bucket {
         let mut req = headers.split_whitespace();
         let method = req.next().unwrap();
         let url = Url::parse(&format!("http://mock{}", req.next().unwrap())).unwrap();
-        let path = url.path().to_owned();
+        let path = url.path().replace("%20", " ");
         let header = |key: &str| headers.lines().find_map(|h| h.strip_prefix(key));
         let missing = ("404 Not Found", String::new(), vec![]);
         let ok = ("200 OK", String::new(), vec![]);
@@ -104,12 +104,19 @@ impl Bucket {
             }
             return ("200 OK",format!("ETag: {etag}\r\n"),vec![]);
         }
+        if method == "PUT" && path.ends_with("/profile.v1") {
+            assert_eq!(header("if-none-match: "), Some("*"));
+            if self.data.contains_key(&path) { return ("412 Precondition Failed", String::new(), vec![]); }
+            if std::mem::take(&mut self.fail_upload) { return ("403 Forbidden", String::new(), vec![]); }
+            self.data.insert(path, (String::new(), bytes));
+            return ok;
+        }
         if method=="PUT" && (path.contains("/sync/v1/manifests/")||path.contains("/thurn/application/backups/")||path.ends_with(".backup")) {
             self.hints+=1;
             self.data.insert(path,(String::new(),bytes));
             return ok;
         }
-        if method == "PUT" && path.contains("/thurn/application/sync/v1/") {
+        if method == "PUT" && path.contains("/sync/v1/") {
             assert!(!headers.contains("x-amz-meta-thurn-"));
             assert!(path.ends_with(&sha_hex(&bytes)));
             if std::mem::take(&mut self.fail_upload) { return ("403 Forbidden", String::new(), vec![]); }

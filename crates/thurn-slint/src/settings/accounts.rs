@@ -25,7 +25,7 @@ pub use auth::sign_in;
 pub use setup::setup;
 pub use storage::{PREFIX as STORAGE_PREFIX, file_sharing};
 
-screen!(crate::ui::settings => SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, JoinWindow, BackupWindow, VerifyWindow, ArchiveWindow);
+screen!(crate::ui::settings => SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow, ProfileNameWindow, JoinWindow, BackupWindow, VerifyWindow, ArchiveWindow);
 
 const PRIVACY_URL: &str = "https://www.6l6.us/thurn/privacy/";
 const GRAPH: &str = "https://graph.microsoft.com";
@@ -565,6 +565,12 @@ pub fn remove(gui: &Gui) {
     } else {
         "Removes saved sign-ins, the local index, cached contacts and calendars, and pending changes. Server data, shared files and local archives stay in place.".to_owned()
     };
+    if !cfg.local.iter().any(|l| l.name == name)
+        && let Ok(Some(sync)) = thurn_app::private_sync::selection(&gui.store)
+        && sync.extra.profiles
+    {
+        detail.push_str(&format!("\n\nThis also removes the account from other devices using the {} sync profile. To stop using it only here, disable the account instead.", sync.profile));
+    }
     if let Some(acct) = mail {
         let Some(path) = &removal.path else { return say(gui, "Unable to verify the Maildir location.", true) };
         detail.push_str(&format!("\n\nScheduled sends to cancel: {}. Other outbox records to clear: {}.\n\nMaildir: {}\nRemove keeps this folder. Remove and Delete Maildir permanently deletes it and local outbox recovery copies.",

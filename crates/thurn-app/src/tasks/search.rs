@@ -79,13 +79,14 @@ pub fn matches(m: &Model, i: usize, words: &[String], today: Date) -> bool {
                 }
                 false
             }
+            Some(("due", "overdue")) => m.context[i].overdue,
             Some(("due", v)) => date_matches(m.context[i].dates.due().map(|d| d.date()), v, today),
             Some(("planned", v)) => date_matches(m.context[i].dates.planned(), v, today),
             Some(("priority", v)) => v.parse::<u8>() == Ok(t.priority),
             Some(("has", "mail")) => r.workflow.source.is_some(),
             Some(("has", "notes")) => !t.description.is_empty(),
             Some(("has", "tag")) => !t.categories.is_empty(),
-            Some(("is", "overdue")) => !r.finished() && m.context[i].dates.due().is_some_and(|v| v.date() < today),
+            Some(("is", "overdue")) => m.context[i].overdue,
             Some(("is", "repeating")) => {
                 r.workflow.repeat_days > 0 || t.repeat_rule.is_some() || !t.exceptions.is_empty()
             }

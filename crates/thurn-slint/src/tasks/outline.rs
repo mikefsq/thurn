@@ -470,7 +470,7 @@ impl TaskWindow {
             if v.outline() {
                 let mut matched = vec![false; m.items.len()];
                 for (i, _) in hits { matched[i] = true; }
-                hierarchy(&m, &view, !query.is_empty() || v.filtered(), sort as u32, &prefs, day, matched)
+                hierarchy(&m, &view, !query.is_empty() || v.filtered(), sort as u32, &prefs, matched)
             } else {
                 hits
             }

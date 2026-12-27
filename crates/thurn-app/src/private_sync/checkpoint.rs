@@ -68,7 +68,7 @@ impl Sync<'_> {
         check.retired += old.difference(&saved).count();
         log.seen = saved;
         log::info!(
-            "Private sync {area}: checkpoint verified, {} batches replaced by {}",
+            "Sync {area}: checkpoint verified, {} batches replaced by {}",
             old.len(),
             log.seen.len()
         );

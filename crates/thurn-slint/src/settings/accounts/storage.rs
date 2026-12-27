@@ -188,7 +188,7 @@ pub fn run(gui: &Gui, test: bool) {
 
 pub fn remove(gui: &Gui, id: &str) {
     if thurn_app::private_sync::selection(&gui.store).ok().flatten().is_some_and(|s| s.storage == id) {
-        return say(gui, "Turn off private sync in Sync & Backup before removing this account.", true);
+        return say(gui, "Turn off sync before removing this storage account.", true);
     }
     let Ok(accounts) = Accounts::load(&gui.paths) else { return };
     let Ok(bucket) = accounts.find(id) else { return };

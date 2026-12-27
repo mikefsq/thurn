@@ -181,7 +181,13 @@ impl App {
         let config = self.store.state("", "private.changed.config")?;
         if config.is_some() && config != *c.config_version.borrow() && !self.engine.applying.get() {
             let cfg = crate::config::Config::existing(&self.paths.config_file)?;
+            // A synced account can be removed or change connection details
+            // while the incoming mail worker still holds the old configuration.
+            let restart = self.services.mail && crate::engine::mail_changed(&self.cfg(), &cfg);
             self.ui(|ui| ui.refresh_settings(cfg, false));
+            if restart {
+                self.reload_sync(None);
+            }
             c.config_version.replace(config);
         }
         if self.services.mail {

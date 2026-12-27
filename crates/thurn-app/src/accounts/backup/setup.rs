@@ -47,7 +47,7 @@ fn rows<'a>(doc: &'a mut Table, kind: &str) -> impl Iterator<Item = &'a mut Tabl
 }
 
 fn same_mailbox(a: &Account, b: &Account) -> bool {
-    if a.user() != b.user() || a.user().is_empty() {
+    if a.user().to_lowercase() != b.user().to_lowercase() || a.user().is_empty() {
         return false;
     }
     if let (Some(x), Some(y)) = (&a.imap, &b.imap) {
@@ -221,7 +221,7 @@ pub(super) fn combine(paths: &Paths, text: &str) -> Result<(String, Reviewed)> {
                 other.name.as_str(),
                 d.kind == other.kind
                     && d.url.trim_end_matches('/') == other.url.trim_end_matches('/')
-                    && d.user == other.user,
+                    && d.user.to_lowercase() == other.user.to_lowercase(),
             )
         });
         if let Some((index, name)) = match_account(&d.name, matches)? {

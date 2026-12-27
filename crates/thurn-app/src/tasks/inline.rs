@@ -40,9 +40,9 @@ impl Model {
         let timed = !planned && ids.iter().all(|&i| caps(m, i).timed);
         if planned && ids.iter().any(|&i| !caps(m, i).planned) {
             title += if ids.iter().all(|&i| !caps(m, i).planned) {
-                " · on this device"
+                " · saved in Thurn"
             } else {
-                " · some plans stay local"
+                " · some plans saved in Thurn"
             };
         }
         if !planned && !timed {
