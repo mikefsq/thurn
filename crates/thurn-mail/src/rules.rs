@@ -5,14 +5,18 @@
 
 use crate::Paths;
 use crate::actions::Target;
-use crate::config::{Account, Config, Rule};
+use crate::config::{Account, Config, Rule, Window};
 use crate::store::{FLAGGED, SEEN, Store};
 use crate::sync::Remote;
 use anyhow::{Context, Result};
 
-/// Highest inbox row considered. Deferred messages have not run any actions.
+/// Highest inbox row considered. Deferred messages run again on next sync. `Store::reset_folder`
+/// clears both.
 const MARK: &str = "rules_mark";
 const DEFERRED: &str = "rules_deferred";
+/// Oldest arrival time a bounded header window could show. Wider window later adds mail from
+/// before it. That mail is existing mail, not new.
+const SINCE: &str = "rules_since";
 
 /// Apply rules to newly arrived inbox messages after sync. Log failures so one rule error cannot
 /// abort sync.
@@ -27,8 +31,12 @@ async fn process_inbox<R: Remote>(remote: &mut R, store: &mut Store, paths: &Pat
     let new = store.inbox_ids_after(account, mark.unwrap_or(0))?;
     let last = new.last().copied().or(mark).unwrap_or(0);
     if mark.is_none() {
-        // Only a genuinely new account should skip its existing mail.
-        return store.set_state(account, MARK, Some(&last.to_string()));
+        // Only a new account or a reset inbox should skip its existing mail.
+        let since = window_start(&Config::load(&paths.config_file)?, account, None);
+        return store.transaction(|s| {
+            s.set_state(account, SINCE, since.map(|t| t.to_string()).as_deref())?;
+            s.set_state(account, MARK, Some(&last.to_string()))
+        });
     }
     let pending = store.state(account, DEFERRED)?;
     if pending.is_none() && new.is_empty() { return Ok(()); }
@@ -36,8 +44,14 @@ async fn process_inbox<R: Remote>(remote: &mut R, store: &mut Store, paths: &Pat
         Some(json) => store.pending_inbox_ids(account, &serde_json::from_str::<Vec<i64>>(&json)?)?,
         None => Vec::new(),
     };
-    ids.extend(new);
+    let since = store.state(account, SINCE)?.map(|t| t.parse::<i64>()).transpose()?;
+    let old = match since {
+        Some(t) => store.inbox_ids_received_before(account, mark.unwrap_or(0), t)?,
+        None => Default::default(),
+    };
+    ids.extend(new.into_iter().filter(|id| !old.contains(id)));
     let cfg = Config::load(&paths.config_file)?;
+    let since = window_start(&cfg, account, since);
     let rules = rules_for(&cfg, account);
     let mut retry = vec![];
     for batch in ids.chunks(128) {
@@ -52,8 +66,29 @@ async fn process_inbox<R: Remote>(remote: &mut R, store: &mut Store, paths: &Pat
     let value = (!retry.is_empty()).then(|| serde_json::to_string(&retry)).transpose()?;
     store.transaction(|s| {
         s.set_state(account, DEFERRED, value.as_deref())?;
+        s.set_state(account, SINCE, since.map(|t| t.to_string()).as_deref())?;
         s.set_state(account, MARK, Some(&last.to_string()))
     })
+}
+
+/// Start of the account's header window, never earlier than `previous`.
+fn window_start(cfg: &Config, account: &str, previous: Option<i64>) -> Option<i64> {
+    let start = match cfg.account(account).ok()?.sync.headers {
+        w @ Window::Days(_) => w.since(),
+        Window::All | Window::None => None,
+    };
+    previous.max(start)
+}
+
+/// Server never answered, or refused only for now. Same action can work on next sync.
+fn temporary(e: &anyhow::Error) -> bool {
+    use async_imap::error::Error as Imap;
+    crate::sync::retry::classify(e) != crate::sync::retry::Class::Permanent
+        || e.chain().any(|c| {
+            matches!(c.downcast_ref(), Some(Imap::ConnectionLost | Imap::Io(_)))
+                || c.downcast_ref::<reqwest::Error>().is_some_and(|r| crate::sync::retry::transport(r).1)
+                || matches!(c.downcast_ref(), Some(jmap_client::Error::Transport(r)) if crate::sync::retry::transport(r).1)
+        })
 }
 
 /// The enabled rules for this account's inbox, in order.
@@ -110,9 +145,11 @@ async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
                     }
                 }
                 Err(e) => {
-                    // A remote action may already have taken effect. Do not
-                    // repeat it or let another rule move this message.
+                    // Do not let another rule move this message. Retry is safe:
+                    // repeated actions change nothing, next sync drops a message
+                    // already moved, an uncertain IMAP copy refuses a second copy.
                     finished.insert(id);
+                    if temporary(&e) { deferred.push(id); }
                     out.push(format!("{}: “{subject}”: {e:#}", rule.name));
                 }
             }
@@ -369,6 +406,100 @@ async fn installed_rules_are_optional_and_match_exact_senders() -> Result<()> {
     run(&mut Server::default(), &mut db, &cfg, "a", &enabled, ids.clone()).await;
     for (i, id) in ids.into_iter().enumerate() {
         assert_eq!(db.row(id)?.unwrap().flags, if i == 0 { FLAGGED } else { 0 });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn rule_fixture(headers: &str, rule: &str) -> Result<(tempfile::TempDir, crate::sync::Ctx, Store, i64)> {
+    let (dir, ctx, db, inbox, _, _) = crate::sync::testing::fixture();
+    write_config(&ctx.paths, headers, rule)?;
+    Ok((dir, ctx, db, inbox))
+}
+
+#[cfg(test)]
+fn write_config(paths: &Paths, headers: &str, rule: &str) -> Result<()> {
+    Ok(std::fs::write(&paths.config_file, format!(r#"
+        [[account]]
+        name = "a"
+        [[account.identity]]
+        address = "me@example.org"
+        [account.imap]
+        host = "unused.invalid"
+        user = "me"
+        [account.auth]
+        method = "password"
+        password = "unused"
+        [account.sync]
+        headers = "{headers}"
+        [[rule]]
+        name = "r"
+        when = "subject:notice"
+        {rule}
+    "#))?)
+}
+
+#[cfg(test)]
+fn arrive(db: &mut Store, inbox: i64, uid: u32, received: i64) -> Result<i64> {
+    db.insert_headers(inbox, &[crate::store::parse_header(uid, b"Subject: notice\r\n\r\n", Some(received), 20, 0)])?;
+    db.max_message_id()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mail_listed_again_after_a_reset_is_not_new() -> Result<()> {
+    let mut server = crate::sync::testing::Server::default();
+    let (_dir, ctx, mut db, inbox) = rule_fixture("all", "mark_read = true")?;
+    let now = jiff::Timestamp::now().as_second();
+    arrive(&mut db, inbox, 1, now)?;
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    db.reset_folder(inbox)?;
+    let old = arrive(&mut db, inbox, 1, now)?;
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    assert_eq!(db.row(old)?.unwrap().flags, 0);
+    let new = arrive(&mut db, inbox, 2, now)?;
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    assert_eq!(db.row(new)?.unwrap().flags, SEEN);
+    // Reset of another folder keeps inbox progress.
+    let archive = db.folder_named("a", "Archive")?.unwrap();
+    db.reset_folder(archive)?;
+    assert!(db.state("a", MARK)?.is_some());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mail_from_a_wider_window_is_not_new() -> Result<()> {
+    let mut server = crate::sync::testing::Server::default();
+    let rule = "mark_read = true";
+    let (_dir, ctx, mut db, inbox) = rule_fixture("30d", rule)?;
+    let now = jiff::Timestamp::now().as_second();
+    arrive(&mut db, inbox, 50, now)?;
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    write_config(&ctx.paths, "all", rule)?;
+    // New mail can come some syncs before the old mail.
+    for uid in [51, 52] {
+        let new = arrive(&mut db, inbox, uid, now)?;
+        let old = arrive(&mut db, inbox, uid - 50, now - 90 * 86400)?;
+        process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+        assert_eq!(db.row(new)?.unwrap().flags, SEEN);
+        assert_eq!(db.row(old)?.unwrap().flags, 0);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_a_temporary_failure_is_retried() -> Result<()> {
+    for (disconnect, moves) in [(true, 2), (false, 1)] {
+        let mut server = crate::sync::testing::Server { disconnect, ..Default::default() };
+        let (_dir, ctx, mut db, inbox) = rule_fixture("all", "move = \"Archive\"")?;
+        process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+        arrive(&mut db, inbox, 1, 1)?;
+        for _ in 0..3 { process_inbox(&mut server, &mut db, &ctx.paths, "a").await?; }
+        assert_eq!(server.moves.len(), moves);
+        assert!(db.state("a", DEFERRED)?.is_none());
+        assert_eq!(db.inbox_ids_after("a", 0)?.is_empty(), disconnect);
     }
     Ok(())
 }

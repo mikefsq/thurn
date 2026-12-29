@@ -84,9 +84,6 @@ impl Object {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "—".into())
     }
-    pub fn shared_date(&self) -> String {
-        date(self.shared)
-    }
     pub fn expiry_date(&self) -> String {
         if self.expires == 0 {
             "—".into()

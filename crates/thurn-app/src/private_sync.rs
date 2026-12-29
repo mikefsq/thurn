@@ -798,10 +798,6 @@ pub fn now(paths: &Paths) -> Result<()> {
     run(paths, Services::ALL, true, None)
 }
 
-pub fn now_for(paths: &Paths, storage: &str, services: Services) -> Result<()> {
-    run(paths, services, true, Some(storage))
-}
-
 fn run(paths: &Paths, services: Services, manual: bool, storage: Option<&str>) -> Result<()> {
     process(paths, services, manual, storage, false, &|_| {}).map(|_| ())
 }

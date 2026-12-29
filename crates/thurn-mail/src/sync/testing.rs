@@ -14,6 +14,7 @@ impl Remote for Server {
     async fn move_msg(&mut self, t: &CapturedTarget, to: &str, _: bool) -> Result<()> {
         self.moves.push((t.name.clone(), t.uid, to.into()));
         if self.moves.len() == 1 {
+            if self.disconnect { return Err(async_imap::error::Error::ConnectionLost.into()); }
             anyhow::bail!("injected move failure");
         }
         Ok(())

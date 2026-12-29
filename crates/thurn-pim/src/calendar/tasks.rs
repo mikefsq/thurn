@@ -344,10 +344,6 @@ pub async fn change_task(acct: &Account, paths: &Paths, cal: &Calendar, task: &T
     update_task(acct,paths,cal,task,change,None,false).await
 }
 
-pub async fn edit_task(acct:&Account,paths:&Paths,cal:&Calendar,task:&Task,edit:&TaskEdit) -> Result<()> {
-    update_task(acct,paths,cal,task,TaskChange::SetDone(task.done),Some(edit),false).await
-}
-
 pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task, change:TaskChange, edit:Option<&TaskEdit>,offline:bool) -> Result<()> {
     let checked = task.for_edit(cal, edit)?;
     let task = checked.as_ref();

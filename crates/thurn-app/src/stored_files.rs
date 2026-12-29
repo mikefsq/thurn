@@ -312,27 +312,6 @@ pub fn submit(paths: &Paths, storage: Settings, secret: &str, test: bool) -> Res
     Ok(storage.id)
 }
 
-/// `mode` counts Disabled, Ask before sharing, Automatic, Manual only.
-pub fn rule_summary(mode: u32, storage: &str, megabytes: i32, days: i32) -> String {
-    let mut text = match mode {
-        1 => format!("Ask before sharing files of {megabytes} MB or more via {storage}."),
-        2 => format!(
-            "Automatically share files of {megabytes} MB or more via {storage} when sending."
-        ),
-        3 => format!(
-            "Use Share File in the composer to share via {storage}. Attach keeps files in the email."
-        ),
-        _ => "Files are attached directly. Sharing is off for this account.".to_string(),
-    };
-    if mode != 0 {
-        text.push_str(&format!(
-            " New links last {days} {}. Reused links keep their original expiry.",
-            if days == 1 { "day" } else { "days" }
-        ));
-    }
-    text
-}
-
 #[test]
 fn inventory_filters_intersect() {
     for (i, state) in [

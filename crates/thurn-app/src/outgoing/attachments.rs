@@ -164,15 +164,6 @@ pub fn include(draft: &mut Draft, file: Pending, replace: Option<usize>) -> Opti
     old
 }
 
-/// Prepare the private files for a composer that defers upload until send.
-pub fn prepare_deferred(
-    paths: &Paths,
-    settings: &Settings,
-    files: &[PathBuf],
-) -> Result<(Vec<Pending>, Vec<String>)> {
-    block_on(Pending::prepare(paths, settings, files))
-}
-
 pub fn forward(paths: &Paths, mail: &str, links: Vec<Link>) -> Result<(Vec<Pending>, String)> {
     block_on(crate::sharing::prepare_forward(paths, mail, links))
 }

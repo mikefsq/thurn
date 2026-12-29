@@ -19,7 +19,7 @@ Install Rust with Cargo, a C toolchain, and pkg-config. The default desktop buil
 On Debian 13, install the native build dependencies with:
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgpgme-dev libical-dev libclang-dev clang mold
+sudo apt install build-essential pkg-config libgpgme-dev libical-dev libclang-dev clang mold
 ```
 
 See the [Gentoo ebuild](packaging/gentoo/mail-client/thurn/thurn-9999.ebuild) for Gentoo package names.
@@ -29,7 +29,7 @@ Check the default native build and local install requirements without installing
 ./scripts/check-deps.sh
 ```
 
-The checker reports missing tools and development libraries, checks Rust 1.91+
+The checker reports missing tools and development libraries, checks Rust 1.96+
 and library versions, and exits unsuccessfully if requirements are missing.
 Custom toolchain overrides and cross-compilation are outside its scope.
 From the repository root, build with

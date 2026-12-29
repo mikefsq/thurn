@@ -350,8 +350,7 @@ fn storage_accounts_and_the_sharing_rule() -> anyhow::Result<()> {
     assert!(form().get("storage.mail_settings").is_none());
     s.labelled(&w, "Enable Sync");
     s.click(&w, "Enable Sync");
-    let dialog = s.window::<area::PassphraseWindow>();
-    s.labelled(&dialog, "Enable Sync");
+    let dialog = s.window::<area::ProfileNameWindow>();
     s.click(&dialog, "Cancel");
     assert!(!Accounts::load(&s.gui.paths)?.find(&id)?.tasks_database);
     assert_eq!(Accounts::load(&s.gui.paths)?.rule("first").mode, Mode::Automatic);

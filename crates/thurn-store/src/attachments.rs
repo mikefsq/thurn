@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use mail_parser::{MessageParser, MimeHeaders};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Attachment {
@@ -90,11 +91,19 @@ pub fn safe_name(name: &str) -> String {
     let cleaned: String = crate::visible_text(base).chars().map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c }).collect();
     let cleaned = cleaned.trim().trim_start_matches('.').to_string();
     let mut s = if cleaned.is_empty() { "attachment".to_string() } else { cleaned };
-    while s.len() > 200 {
-        s.pop();
+    if s.len() > MAX_NAME {
+        // Keep extension: desktop needs it to pick an app, open checks need it to refuse one.
+        let ext = s.rfind('.').filter(|&dot| dot > 0 && s.len() - dot <= 32).map(|dot| s.split_off(dot)).unwrap_or_default();
+        while s.len() + ext.len() > MAX_NAME {
+            s.pop();
+        }
+        s.push_str(&ext);
     }
     crate::platform::filesystem::portable_name(s)
 }
+
+/// In bytes. File systems stop at 255. Leaves room for a "-1" suffix.
+const MAX_NAME: usize = 200;
 
 /// Choose an unused filename if another attachment already exists in the directory.
 pub fn save(raw: &[u8], index: usize, dir: &Path) -> Result<PathBuf> {
@@ -121,8 +130,13 @@ fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result
         n += 1;
     }
     let mut f = crate::platform::permissions::private_file().create_new(true).open(&path)?;
-    std::io::Write::write_all(&mut f, part.contents())?;
+    let written = std::io::Write::write_all(&mut f, part.contents());
     drop(f);
+    if let Err(e) = written {
+        // Full disk: never leave half an attachment under the real name.
+        let _ = std::fs::remove_file(&path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     let _ = mark_from_mail(&path);
     Ok(path)
 }
@@ -166,6 +180,34 @@ fn desktop_copy(raw: &[u8], index: usize, tmp_root: &Path, launch: Option<Launch
     // The desktop handler may still be starting when the launcher exits.
     let _ = dir.keep();
     Ok(path)
+}
+
+/// Delete attachment copies made for other programs more than `age` ago. Runs at launch: no
+/// program reports when it is done with its copy. Keeps folders with a file saved later, that
+/// can be user's work.
+pub fn remove_old_copies(tmp_root: &Path, age: Duration) {
+    for entry in std::fs::read_dir(tmp_root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        // file_type does not follow links.
+        if ["open-", "drag-", "exchange-"].iter().any(|p| name.to_string_lossy().starts_with(p))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && unused_since(&entry.path(), age).unwrap_or(false)
+            && let Err(e) = std::fs::remove_dir_all(entry.path())
+        {
+            log::warn!("Could not remove an old attachment copy: {e}");
+        }
+    }
+}
+
+fn unused_since(dir: &Path, age: Duration) -> std::io::Result<bool> {
+    let created = dir.metadata()?.created()?;
+    if created.elapsed().unwrap_or_default() <= age { return Ok(false); }
+    for file in std::fs::read_dir(dir)? {
+        let file = file?;
+        // Finder writes .DS_Store on its own. Copy itself takes at most minutes.
+        if file.file_name() != ".DS_Store" && file.metadata()?.modified()? > created + Duration::from_secs(600) { return Ok(false); }
+    }
+    Ok(true)
 }
 
 pub fn open_path(path: &Path) -> Result<()> {
@@ -264,6 +306,35 @@ mod tests {
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o111, 0);
         let pdf = drag(MSG, 0, dir.path()).unwrap();
         assert_eq!(std::fs::read(pdf).unwrap(), b"PDFDATA");
+    }
+
+    #[test]
+    fn long_names_keep_their_extension() {
+        for stem in ["a".repeat(220), "報".repeat(70)] {
+            let name = safe_name(&format!("{stem}.pdf"));
+            assert!(name.ends_with(".pdf") && name.len() <= MAX_NAME, "{name}");
+            assert_eq!(safe_name(&name), name);
+        }
+        // No real extension: plain cut.
+        assert_eq!(safe_name(&format!("a.{}", "b".repeat(300))).len(), MAX_NAME);
+    }
+
+    #[test]
+    fn old_copies_go_but_edited_ones_stay() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let day = Duration::from_secs(86400);
+        let unused = drag(MSG, 0, root.path())?;
+        let edited = drag(MSG, 0, root.path())?;
+        std::fs::File::options().write(true).open(&edited)?.set_modified(std::time::SystemTime::now() + day)?;
+        let other = root.path().join("view-1.html");
+        std::fs::write(&other, "x")?;
+        remove_old_copies(root.path(), day);
+        assert!(unused.exists(), "too young");
+        std::thread::sleep(Duration::from_millis(20));
+        remove_old_copies(root.path(), Duration::ZERO);
+        assert!(!unused.parent().unwrap().exists());
+        assert!(edited.exists() && other.exists());
+        Ok(())
     }
 
     #[test]

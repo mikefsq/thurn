@@ -17,6 +17,23 @@ use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::address::Envelope;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Greeting, TLS, EHLO and sign-in together. lettre itself limits only TCP connect.
+const SETUP_LIMIT: Duration = Duration::from_secs(120);
+/// Reply to QUIT changes nothing. Do not wait long.
+const QUIT_LIMIT: Duration = Duration::from_secs(5);
+
+/// RFC 5321 gives server 10 minutes to accept data. Add upload time at 16 KiB/s, so slow line with
+/// big attachment never becomes an uncertain send.
+fn send_limit(bytes: usize) -> Duration {
+    Duration::from_secs(600 + bytes as u64 / (16 * 1024))
+}
+
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(limit, work).await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "the SMTP server stopped answering").into())
+}
 
 /// The account's SMTP sign-in: credentials and mechanisms (none for the
 /// plain-text test servers).
@@ -42,7 +59,8 @@ pub async fn test_smtp(acct: &Account, paths: &Paths) -> Result<()> {
     let smtp = acct.smtp.as_ref().context("no [account.smtp] configured")?;
     let host = smtp.security.connect_host(&smtp.host, "SMTP")?;
     let login = smtp_login(acct, paths).await?;
-    let _ = smtp_connect(smtp, host, &login).await?.quit().await;
+    let mut conn = within(SETUP_LIMIT, smtp_connect(smtp, host, &login)).await??;
+    let _ = within(QUIT_LIMIT, conn.quit()).await;
     Ok(())
 }
 
@@ -60,7 +78,7 @@ async fn smtp_connect(
     let wrapped = if smtp.security == Security::Tls { tls.clone() } else { None };
     let mut conn = AsyncSmtpConnection::connect_tokio1(
         (host, smtp.port()),
-        Some(std::time::Duration::from_secs(60)),
+        Some(Duration::from_secs(60)),
         &hello,
         wrapped,
         None,
@@ -115,11 +133,16 @@ pub async fn transmit(acct: &Account, paths: &Paths, built: &Built) -> Result<Ro
         Ok::<_, anyhow::Error>((smtp, host, envelope, smtp_login(acct, paths).await?))
     };
     let (smtp, host, envelope, login) = setup.await.map_err(|e| e.context(NotSent))?;
-    let sent = match smtp_connect(smtp, host, &login).await {
+    let via = || format!("sending via {}:{}", smtp.host, smtp.port());
+    let connected = within(SETUP_LIMIT, smtp_connect(smtp, host, &login)).await
+        .map_err(|e| e.context(NotSent).context(via()))?;
+    let sent = match connected {
         Err(e) => Err((e, true)),
         Ok(mut conn) => {
-            let sent = conn.send(&envelope, &built.message).await;
-            conn.abort().await;
+            // No NotSent on timeout: server may have accepted the message.
+            let sent = within(send_limit(built.message.len()), conn.send(&envelope, &built.message)).await
+                .with_context(via)?;
+            let _ = within(QUIT_LIMIT, conn.abort()).await;
             sent.map_err(|e| (e, false))
         }
     };
@@ -140,7 +163,7 @@ pub async fn transmit(acct: &Account, paths: &Paths, built: &Built) -> Result<Ro
             let e = anyhow::Error::new(e);
             let e = if permanent { e.context(Refused) } else { e };
             let e = if refused { e.context(NotSent) } else { e };
-            Err(e.context(format!("sending via {}:{}", smtp.host, smtp.port())))
+            Err(e.context(via()))
         }
     }
 }
@@ -752,6 +775,49 @@ mod tests {
         assert!(!not_sent(&e), "lost acknowledgement must stay uncertain: {e:#}");
         let (acct, built) = local(fake_smtp(Script::Accept).await);
         assert_eq!(transmit(&acct, &paths(), &built).await.unwrap(), Route::Smtp);
+    }
+
+    /// Server goes silent at one point: after connect, after message data, or after QUIT.
+    #[tokio::test]
+    async fn silent_smtp_server_times_out() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for (silent_at, unsent) in [("connect", Some(true)), (".", Some(false)), ("QUIT", None)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (acct, built) = local(listener.local_addr().unwrap().port());
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let (mut last, mut data) = ("connect".to_string(), false);
+                loop {
+                    if last == silent_at {
+                        // Skip the wait. Pause only now: paused time runs ahead of socket I/O.
+                        tokio::time::pause();
+                        std::future::pending::<()>().await;
+                    }
+                    let reply = match last.as_str() {
+                        "connect" => "220 fake\r\n",
+                        "DATA" => { data = true; "354 go\r\n" }
+                        "." => { data = false; "250 queued\r\n" }
+                        _ if data => "",
+                        _ => "250 ok\r\n",
+                    };
+                    w.write_all(reply.as_bytes()).await.unwrap();
+                    last = lines.next_line().await.unwrap().unwrap();
+                }
+            });
+            let result = transmit(&acct, &paths(), &built).await;
+            server.abort();
+            tokio::time::resume();
+            match unsent {
+                Some(unsent) => {
+                    let e = result.unwrap_err();
+                    assert!(format!("{e:#}").contains("stopped answering"), "{e:#}");
+                    assert_eq!(not_sent(&e), unsent, "{silent_at}: {e:#}");
+                }
+                None => assert_eq!(result.unwrap(), Route::Smtp),
+            }
+        }
     }
 
     #[test]

@@ -74,7 +74,8 @@ fn unsaved_event_asks_first() -> anyhow::Result<()> {
 #[test]
 fn outside_click_keeps_unsaved_event_until_confirmed() -> anyhow::Result<()> {
     let (s, w) = session(&["Personal"])?;
-    let day = feed::today(&s.gui);
+    // Monday: editor opens beside its column and leaves Tasks button clear. On Tuesday it covers it.
+    let day = cal::week_start(feed::today(&s.gui));
     put(&s, &event("edited", &format!("DTSTART:{}T100000\nDURATION:PT1H", day.strftime("%Y%m%d"))))?;
     s.click(&w, "Budget");
     let form = s.window::<ui::CalendarWindow>();

@@ -606,7 +606,8 @@ impl Store {
     }
 
     /// Forget stale rows after UIDVALIDITY changes or folder deletion. Preserve external files as
-    /// pending uploads.
+    /// pending uploads. Drop inbox rule progress: same mail returns with new row ids, rules must
+    /// treat it as existing mail.
     pub fn reset_folder(&self, folder: i64) -> Result<()> {
         let _lock = maildir_lock();
         let dir = self.dir(folder)?;
@@ -637,6 +638,11 @@ impl Store {
         }
         self.transaction(|s| {
             s.db.execute("DELETE FROM messages WHERE folder_id = ?1", [folder])?;
+            s.db.execute(
+                "DELETE FROM account_state WHERE key IN ('rules_mark', 'rules_deferred')
+                 AND account = (SELECT account FROM folders WHERE id = ?1 AND special = 'inbox')",
+                [folder],
+            )?;
             s.finish_graph_baseline(folder)?;
             s.db.execute(
                 "UPDATE folders SET imap_mailbox_id = NULL, uidvalidity = 0, highestmodseq = 0, server_exists = 0, scan_mtime = 0 WHERE id = ?1",
@@ -1314,6 +1320,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Inbox rows above a local ID that server received before `before`. Zero means time unknown.
+    pub fn inbox_ids_received_before(&self, account: &str, after: i64, before: i64) -> Result<HashSet<i64>> {
+        let mut stmt = self.db.prepare(
+            "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE f.account = ?1 AND f.special = 'inbox' AND m.id > ?2 AND m.received > 0 AND m.received < ?3",
+        )?;
+        let rows = stmt.query_map(params![account, after, before], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Deferred mail may have been moved or deleted since the last sync.
     pub fn pending_inbox_ids(&self, account: &str, pending: &[i64]) -> Result<Vec<i64>> {
         let mut stmt = self.db.prepare(
@@ -1836,16 +1852,6 @@ impl Store {
     pub fn senders(&self) -> Result<Vec<(String, String, u32, i64)>> {
         let mut stmt = self.db.prepare(Self::SENDERS_SQL)?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Recipients of everything in Sent folders: (To + Cc as written, date).
-    pub fn sent_recipients(&self) -> Result<Vec<(String, i64)>> {
-        let mut stmt = self.db.prepare(
-            "SELECT m.recipients, m.date FROM messages m JOIN folders f ON f.id = m.folder_id
-             WHERE f.special = 'sent' AND m.recipients != ''",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

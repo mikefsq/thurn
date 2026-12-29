@@ -129,6 +129,10 @@ impl App {
         let store = Store::open(&paths)?;
         #[cfg(unix)]
         crate::store::privacy::upgrade_in_background(&paths);
+        if services.mail {
+            let tmp = paths.tmp();
+            std::thread::spawn(move || crate::attachments::remove_old_copies(&tmp, std::time::Duration::from_secs(24 * 60 * 60)));
+        }
         let launched = jiff::Timestamp::now().as_second();
         // Hold ownership across engine restarts, including the gap during storage edits.
         let (owner, engine, notified_upto, synced_inboxes) = if services.mail {

@@ -18,23 +18,11 @@ cat >"$XDG_RUNTIME_DIR/bus.conf" <<'EOF'
 EOF
 case "${1:-}" in
     ""|--blitz-tests) exec_test="sh scripts/test-blitz.sh" ;;
-    --gtk-tests|--gtk-smoke) exec_test="/usr/bin/python3 -I -u scripts/e2e_background.py $1" ;;
     *) exit 2 ;;
 esac
 if command -v weston >/dev/null; then
-    # Headless Weston has no input seat for popup grabs or the clipboard.
-    # Give Weston a virtual X display for the GTK suite. Thurn stays on Wayland.
-    case "${1:-}" in
-        # Leave room for the 1440×900 window tests and compositor decorations.
-        --gtk-*) set -- xvfb-run -a -s "-screen 0 1920x1200x24 -nolisten tcp" ;;
-        *) set -- ;;
-    esac
-    dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- "$@" sh -ec '
-        if [ -n "${DISPLAY:-}" ]; then
-            weston --backend=x11 --width=1800 --height=1120 --renderer=pixman --socket=thurn-test --idle-time=0 &
-        else
-            weston --backend=headless --socket=thurn-test --idle-time=0 &
-        fi
+    dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- sh -ec '
+        weston --backend=headless --socket=thurn-test --idle-time=0 &
         pid=$!
         trap "kill $pid || true" EXIT
         unset DISPLAY XAUTHORITY
