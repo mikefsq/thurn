@@ -7,6 +7,7 @@ pub struct Server {
     pub message: Vec<u8>,
     pub uploads: Vec<Vec<u8>>,
     pub disconnect: bool,
+    pub refuse: bool,
     pub gate: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 
@@ -15,6 +16,7 @@ impl Remote for Server {
         self.moves.push((t.name.clone(), t.uid, to.into()));
         if self.moves.len() == 1 {
             if self.disconnect { return Err(async_imap::error::Error::ConnectionLost.into()); }
+            if self.refuse { return Err(async_imap::error::Error::No("over quota".into()).into()); }
             anyhow::bail!("injected move failure");
         }
         Ok(())

@@ -206,6 +206,8 @@ pub use target::{EditDelta, KeywordEdit};
 pub struct Store {
     downloads: downloads::Shared,
     incoming: RefCell<Vec<i64>>,
+    /// Old mail files, unlinked only after commit. Row that names a deleted file reads as user deletion.
+    unlink: RefCell<Vec<PathBuf>>,
     pub db: Connection,
     write_depth: std::cell::Cell<u32>,
     calendar_changed: std::cell::Cell<bool>,
@@ -364,7 +366,7 @@ impl Store {
         check_schema(&db, false)?;
         register_functions(&db)?;
         let roots = paths.mail_roots();
-        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), unlink: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
     }
 
     /// A list worker may publish reusable thread membership. Ordinary readers
@@ -377,7 +379,7 @@ impl Store {
         register_functions(&db)?;
         db.busy_timeout(std::time::Duration::from_millis(100))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), unlink: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: RefCell::new(paths.mail_roots()), invites: paths.invites() })
     }
 
@@ -397,7 +399,7 @@ impl Store {
     fn index_only(paths: &Paths, db: Connection) -> Result<Self> {
         register_functions(&db)?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), unlink: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: Default::default(), invites: paths.invites() })
     }
 
@@ -449,7 +451,7 @@ impl Store {
         db.pragma_update(None, "temp_store", "MEMORY")?;
         initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
-        let s = Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
+        let s = Self { db, downloads: downloads::shared(paths), incoming: Default::default(), unlink: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
             s.move_mail(paths)?;
             s.resume_remote_renames()?;
@@ -790,11 +792,15 @@ impl Store {
         self.scan_changed.set(false);
         self.calendar_changed.set(false);
         self.incoming.borrow_mut().clear();
+        self.unlink.borrow_mut().clear();
         let value = f(self)?;
         if self.calendar_changed.get() {
             event_index::flush(&tx)?;
         }
         tx.commit()?;
+        for old in self.unlink.borrow_mut().drain(..) {
+            let _ = std::fs::remove_file(old);
+        }
         if !self.incoming.borrow().is_empty() {
             let mut ids = self.incoming.borrow_mut();
             if let Some(tx) = &lock(&self.downloads).incoming {

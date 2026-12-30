@@ -9,6 +9,10 @@ pub(super) async fn run_idle(ctx: &Ctx, folder: &str, kick: &UnboundedSender<Kic
     let mut session = c.session;
     session.select(folder).await?;
     *attempt = 0;
+    // Mail that came while no IDLE was up gets no notice. Check now.
+    if kick.send(Kick::Folder(folder.to_string())).is_err() {
+        return Ok(true);
+    }
     loop {
         let mut h = session.idle();
         h.init().await?;

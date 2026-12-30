@@ -625,6 +625,25 @@ mod tests {
     }
 
     #[test]
+    fn rolled_back_batch_keeps_the_files_its_rows_name() -> Result<()> {
+        let (_tmp, _, store, fid, dir) = fixture()?;
+        store.store_partial(fid, 1, b"Subject: delivery\r\n\r\nplaceholder")?;
+        let file = || store.db.query_row("SELECT file FROM messages WHERE folder_id = ?1 AND uid = 1", [fid], |r| r.get::<_, String>(0));
+        let partial = dir.join(file()?);
+        // Later message of same batch fails. Whole transaction rolls back.
+        let failed: Result<()> = store.transaction(|s| {
+            s.store_body(fid, 1, RAW)?;
+            s.delete_uids(fid, &[1])?;
+            anyhow::bail!("indexing failed")
+        });
+        assert!(failed.is_err() && partial.exists());
+        assert!(store.scan("a")?.deleted.is_empty());
+        store.store_body(fid, 1, RAW)?;
+        assert!(!partial.exists() && dir.join(file()?).exists());
+        Ok(())
+    }
+
+    #[test]
     fn scan_clears_forwarded_removed_from_filename() -> Result<()> {
         let (_tmp, _, store, fid, dir) = fixture()?;
         let id = store.ids_for_uids(fid, &[2])?[0];

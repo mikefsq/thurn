@@ -116,7 +116,7 @@ impl Store {
                 lock(&self.downloads).expect_file(&self.db, folder, &dir, id, None, &entry);
                 maildir::deliver_download(&dir, &entry, raw, None)?;
                 if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
-                    let _ = std::fs::remove_file(dir.join(old));
+                    self.unlink.borrow_mut().push(dir.join(old));
                 }
                 self.db.execute(
                     "UPDATE messages SET file = ?2, sha256 = NULL, partial_sha256 = ?3, body_state = 3 WHERE id = ?1",
@@ -145,7 +145,7 @@ impl Store {
             lock(&self.downloads).expect_file(&self.db, folder, &dir, id, None, &entry);
             maildir::deliver_download(&dir, &entry, raw, twin.as_deref())?;
             if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
-                let _ = std::fs::remove_file(dir.join(old));
+                self.unlink.borrow_mut().push(dir.join(old));
             }
             self.db.execute(
                 "UPDATE messages SET file = ?2, sha256 = ?3, partial_sha256 = NULL, body_state = 1 WHERE id = ?1",

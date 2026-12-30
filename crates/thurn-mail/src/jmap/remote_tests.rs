@@ -83,6 +83,25 @@ async fn partial_set_acks_only_confirmed_ids() -> Result<()> {
 }
 
 #[tokio::test]
+async fn move_of_a_message_gone_on_the_server_counts_as_done() -> Result<()> {
+    let (_dir, ctx, store, inbox, archive, _events) = crate::sync::testing::fixture();
+    store.set_folder_remote(inbox, "in")?;
+    store.set_folder_remote(archive, "ar")?;
+    let uid = store.uid_for(inbox, "message")?;
+    store.insert_headers(inbox, &[store::parse_header(uid, b"Subject: test\r\n\r\n", None, 20, 0)])?;
+    let t = store.capture(store.max_message_id()?, IdentityKind::Remote)?.unwrap();
+    let mut kind = "notFound";
+    let port = fake_jmap(move |_, _| Ok(json!({"accountId":"a","oldState":"s","newState":"s",
+        "notUpdated":{"message":{"type":std::mem::replace(&mut kind, "forbidden")}}}))).await;
+    let mut remote = JmapRemote::connect(&account(port), &ctx.paths).await?;
+    remote.move_msg(&t, "Archive", false).await?;
+    // Other refusal stays an error, with its type kept for push_local.
+    let refused = remote.move_msg(&t, "Archive", false).await.unwrap_err();
+    assert!(matches!(refused.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Set(_))), "{refused:#}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn mailbox_moves_and_keyword_removals_send_membership_patches() {
     let (_dir, ctx, mut store, inbox, _, _events) = crate::sync::testing::fixture();
     let spam = store.upsert_folder("a", "Spam", None, Some("junk"), true).unwrap();

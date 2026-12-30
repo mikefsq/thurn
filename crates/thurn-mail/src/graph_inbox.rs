@@ -234,7 +234,7 @@ impl Remote for GraphRemote {
 
     async fn move_msg(&mut self, t: &CapturedTarget, to: &str, _: bool) -> Result<()> {
         let (_, mailbox) = self.index.mailbox(&t.name)?;
-        self.change(
+        let moved = self.change(
             Operation::Post,
             &[
                 "mailFolders",
@@ -245,8 +245,12 @@ impl Remote for GraphRemote {
             ],
             Some(&json!({"destinationId":self.index.mailbox(to)?.1})),
         )
-        .await?;
-        Ok(())
+        .await;
+        match moved {
+            // Other client removed it first. Same as delete_msg: already gone.
+            Err(e) if is_not_found(&e) => Ok(()),
+            other => other.map(|_| ()),
+        }
     }
 
     async fn delete_msg(&mut self, t: &CapturedTarget) -> Result<()> {

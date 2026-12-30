@@ -159,8 +159,10 @@ async fn slow_backfill_does_not_restart_a_one_shot_check() {
     assert!(!full_check_due(true, deadline, &[Kick::All]));
 }
 
-async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Result<(Vec<(i64, String)>, bool)> {
-    let names: Vec<_> = link.c.session.list(Some(""), Some("*")).await?.try_collect().await?;
+pub(super) async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Result<(Vec<(i64, String)>, bool)> {
+    let names = imap::replies::list(&mut link.c.session).await?;
+    // Every account has INBOX. List without it is broken reply: keep cached folders.
+    anyhow::ensure!(names.iter().any(|n| n.name().eq_ignore_ascii_case("INBOX")), "IMAP folder list has no INBOX");
     let roles: Vec<(String, Option<&str>)> = names
         .iter()
         .map(|n| {
@@ -184,7 +186,7 @@ async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Res
         .collect();
     // Apply the same subscription filter to sync and display.
     let skip: std::collections::HashSet<&str> = if crate::actions::subscribed_only(store, &acct.name) {
-        let l: Vec<_> = link.c.session.lsub(Some(""), Some("*")).await?.try_collect().await?;
+        let l = imap::replies::lsub(&mut link.c.session).await?;
         crate::actions::unsubscribed(&roles, &l.iter().map(|n| n.name().to_string()).collect())
     } else {
         Default::default()
@@ -307,6 +309,9 @@ pub(super) async fn sync_folder(
     let next = mb.uid_next.unwrap_or(0);
     let seq = mb.highest_modseq.unwrap_or(0);
     let all = ctx.acct.sync.headers == Window::All;
+    let window_key = format!("imap.window.{fid}");
+    let window = format!("{:?}", ctx.acct.sync.headers);
+    let rewindow = store.state(account, &window_key)?.as_deref() != Some(&window);
     let prefix = format!("{}:{}:{}:", st.uidvalidity, st.highestmodseq, st.server_exists);
     let previous = saved.as_deref().and_then(|v| v.strip_prefix(&prefix)).and_then(|v| v.parse::<u32>().ok());
     let verified = all && !fresh && link.c.condstore && st.highestmodseq > 0 && seq >= st.highestmodseq
@@ -350,23 +355,26 @@ pub(super) async fn sync_folder(
         let reason = if fresh { "new or replaced mailbox" } else if !verified { "no verifiable snapshot" } else { "mailbox changed" };
         log::info!(account, folder = name; "IMAP UID inventory: reason={reason}");
         requests += 1;
-        let mut server = link.c.session.uid_search("ALL").await?;
+        let mut server = imap::replies::uid_search(&mut link.c.session, "ALL").await?;
         let mut cached = store.uids(fid)?;
         cached.retain(|uid| !server.remove(uid));
         expunged = Some(cached);
         sorted(server)
     } else if mb.exists == 0 {
         vec![]
-    } else if max_uid == 0 {
+    } else if max_uid == 0 || rewindow {
+        // Changed window can hold UIDs below the highest cached one. List window once.
         let q = match ctx.acct.sync.headers.since() {
             None => "ALL".to_string(),
             Some(ts) => format!("SINCE {}", imap_date(ts)),
         };
         requests += 1;
-        sorted(link.c.session.uid_search(q).await?)
+        let mut found = imap::replies::uid_search(&mut link.c.session, &q).await?;
+        for uid in store.uids(fid)? { found.remove(&uid); }
+        sorted(found)
     } else {
         requests += 1;
-        sorted(link.c.session.uid_search(format!("UID {}:*", max_uid + 1)).await?)
+        sorted(imap::replies::uid_search(&mut link.c.session, &format!("UID {}:*", max_uid + 1)).await?)
             .into_iter()
             .filter(|u| *u > max_uid)
             .collect()
@@ -378,7 +386,7 @@ pub(super) async fn sync_folder(
         let headers: Vec<Header> = fetches
             .iter()
             .filter_map(|f| {
-                let received = f.internal_date().map(|date| date.timestamp());
+                let received = f.internal_date();
                 let mut h = store::parse_header(
                     f.uid?,
                     f.header().unwrap_or(b""),
@@ -454,7 +462,7 @@ pub(super) async fn sync_folder(
             gone
         } else {
             requests += 1;
-            let server = link.c.session.uid_search("ALL").await?;
+            let server = imap::replies::uid_search(&mut link.c.session, "ALL").await?;
             store.uids(fid)?.into_iter().filter(|u| !server.contains(u)).collect()
         };
         if !gone.is_empty() {
@@ -470,6 +478,7 @@ pub(super) async fn sync_folder(
     st.highestmodseq = seq;
     store.transaction(|s| {
         if snapshot != saved { s.set_state(account, &marker, snapshot.as_deref())?; }
+        if rewindow { s.set_state(account, &window_key, Some(&window))?; }
         s.set_folder_state(fid, st)?;
         if let Some(id) = &mb.mailbox_id { s.set_imap_mailbox_id(fid, id)?; }
         Ok(())
@@ -672,11 +681,21 @@ async fn fetch_without_attachments(link: &mut Link, batch: &[u32], limit: u64, a
     Ok(out)
 }
 
+async fn download(ctx: &Ctx, link: &mut Link, uids: &[u32], allowed: u64) -> Result<Downloaded> {
+    match ctx.acct.sync.attachments {
+        crate::config::Attachments::All => {
+            let fetches = ctx.network.read(link.uid_fetch_limited(&uid_set(uids), "(UID BODY.PEEK[])", allowed)).await?;
+            Ok(fetches.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec(), false))).collect())
+        }
+        crate::config::Attachments::UpTo(limit) => ctx.network.read(fetch_without_attachments(link, uids, limit, allowed)).await,
+    }
+}
+
 type Writer = tokio::task::JoinHandle<Result<usize>>;
 
 /// Overlap downloading the next batch with storing the previous one. Limit work per call so push
 /// notifications can interrupt backfill.
-async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, progress: &mut OfflineProgress) -> Result<usize> {
+pub(super) async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, progress: &mut OfflineProgress) -> Result<usize> {
     let policy = &ctx.acct.sync;
     let limit = BODY_BATCH_MAX * BODY_BATCHES_PER_CALL;
     let mut missing = store.downloads_due(fid, policy.bodies.since(), policy.max_body_size, limit, false)?.into_iter().map(|(uid, _, size)| (uid, size)).collect::<Vec<_>>();
@@ -708,15 +727,26 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
         batch.sort_unstable();
         // Allow for servers whose listed sizes run somewhat short.
         let allowed = claimed.saturating_mul(2).saturating_add(BATCH_SLACK);
-        let requested = store.capture_uids(fid, &batch, IdentityKind::Imap)?;
+        let mut requested = store.capture_uids(fid, &batch, IdentityKind::Imap)?;
         let Some(first) = requested.values().next() else { continue };
         link.check_epoch(name, first.epoch()?).await?;
-        let bodies = match policy.attachments {
-            crate::config::Attachments::All => {
-                let fetches = ctx.network.read(link.uid_fetch_limited(&uid_set(&batch), "(UID BODY.PEEK[])", allowed)).await?;
-                fetches.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec(), false))).collect()
+        let bodies = match download(ctx, link, &batch, allowed).await {
+            Err(e) if imap::replies::refused(&e) => {
+                // Refusal is no proof message is gone. Ask one by one, count failed try only for refused ones.
+                log::warn!(account = ctx.acct.name.as_str(), folder = name, imap_error = brief(&e); "Server refused {} messages, asking one by one", batch.len());
+                let mut got = vec![];
+                for &uid in &batch {
+                    match download(ctx, link, &[uid], allowed).await {
+                        Ok(body) => got.extend(body),
+                        Err(e) if imap::replies::refused(&e) => {
+                            if let Some(t) = requested.remove(&uid) { super::body_batch::record_failure(store, &t)?; }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                got
             }
-            crate::config::Attachments::UpTo(limit) => ctx.network.read(fetch_without_attachments(link, &batch, limit, allowed)).await?,
+            other => other?,
         };
         if let Some(h) = writer.take() {
             progress.advance(ctx, name, h.await??);

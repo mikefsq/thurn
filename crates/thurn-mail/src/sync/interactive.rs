@@ -6,12 +6,15 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
         Err(e) => return ctx.error(e),
     };
     let mut connection = ctx.network.subscribe();
+    let mut last_use = Instant::now();
     while let Some(cmd) = rx.recv().await {
         if let Cmd::BatchEnd(done) = cmd { let _ = done.send(()); continue; }
         if connection.has_changed().unwrap_or(false) {
             remote = None;
             connection.borrow_and_update();
         }
+        // Server or NAT drops quiet IMAP connection without notice, and move is not safe to repeat.
+        if R::KIND == IdentityKind::Imap && last_use.elapsed() > STALE_AFTER { remote = None; }
         if ctx.offline_command(&store, &cmd) { continue; }
         let r = match cmd {
             Cmd::Transmit(built) => crate::send::transmit(&ctx.acct, &ctx.paths, &built)
@@ -108,8 +111,11 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
             remote = None;
             ctx.error_detail("Interactive command failed", format!("{e:#}"));
         }
+        last_use = Instant::now();
     }
 }
+
+const STALE_AFTER: Duration = Duration::from_secs(240);
 
 pub(crate) async fn finish_compose(
     ctx: &Ctx,

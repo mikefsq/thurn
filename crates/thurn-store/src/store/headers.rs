@@ -95,9 +95,9 @@ impl Store {
         let dir = self.dir(folder)?;
         anyhow::ensure!(file.contains('/'), "bad pending path");
         let from = Entry::from_rel(file);
-        let (local, synced, reset): (u8, u8, bool) = self.db.query_row(
-            "SELECT m.flags, m.synced_flags, p.uploaded = 2 FROM messages m, pending p WHERE m.id = ?1 AND p.id = ?2",
-            params![id, pending], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let (local, synced, reset, old): (u8, u8, bool, Option<String>) = self.db.query_row(
+            "SELECT m.flags, m.synced_flags, p.uploaded = 2, m.file FROM messages m, pending p WHERE m.id = ?1 AND p.id = ?2",
+            params![id, pending], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         let dirty = local ^ synced;
         let flags = if reset { local } else { (from.flags() & !dirty) | (local & dirty) };
@@ -116,6 +116,10 @@ impl Store {
         )?;
         self.index_body(id, &raw)?;
         self.db.execute("DELETE FROM pending WHERE id = ?1", [pending])?;
+        // Partial copy the row named before has no row now.
+        if let Some(old) = old.filter(|o| *o != to.rel()) {
+            self.unlink.borrow_mut().push(dir.join(old));
+        }
         Ok(())
     }
 

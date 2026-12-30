@@ -17,6 +17,26 @@ pub(crate) async fn push<R: Remote>(remote: &mut R, store: &mut Store,
     Ok(())
 }
 
+/// Server answered and refused this one message. Connection and sign-in are fine.
+fn refused(e: &anyhow::Error) -> bool {
+    use async_imap::error::Error as ImapError;
+    matches!(e.downcast_ref::<ImapError>(), Some(ImapError::No(_) | ImapError::Bad(_)))
+        || matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Set(_)))
+        || e.downcast_ref::<reqwest::StatusCode>().is_some_and(|s| s.is_client_error() && !matches!(s.as_u16(), 401 | 403 | 408 | 429))
+}
+
+/// True when message stays as is: change held, or refused by server. Refusal repeats
+/// on every pass, so it must not stop the rest of the account. Other errors end the pass.
+fn kept(ctx: &Ctx, result: Result<()>) -> Result<bool> {
+    match moves::held(ctx, result) {
+        Err(e) if refused(&e) => {
+            log::warn!(account = ctx.acct.name.as_str(), detail = brief(&e); "Server refused a local change. Skipped, tried again next pass.");
+            Ok(true)
+        }
+        other => other,
+    }
+}
+
 /// Tell the server what other clients did in the Maildir: deletions, moves,
 /// new files. Returns folders that need a flag push / resync.
 pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut Store) -> Result<Vec<i64>> {
@@ -69,7 +89,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
             LocalDelete::Trash if trash.as_deref() != Some(name) => remote.move_msg(&t, trash.as_deref().unwrap(), false).await,
             _ => remote.delete_msg(&t).await,
         };
-        if moves::held(ctx, result)? { continue; }
+        if kept(ctx, result)? { continue; }
         store.transaction(|s| if s.still_current(&t)? { s.forget(*fid, *uid) } else { Ok(()) })?;
         touched.push(*fid);
         applied += 1;
@@ -79,7 +99,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
         ctx.network.check()?;
         let Some(source) = store.move_source(*fid, *uid, to)? else { continue };
         let Some(t) = store.capture(source, R::KIND)? else { continue };
-        if (t.folder, t.uid) != (*fid, *uid) || moves::held(ctx, remote.move_msg(&t, to, false).await)? { continue; }
+        if (t.folder, t.uid) != (*fid, *uid) || kept(ctx, remote.move_msg(&t, to, false).await)? { continue; }
         store.finish_move(source)?;
         applied += 1;
         touched.extend(store.folder_named(&ctx.acct.name, to)?);

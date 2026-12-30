@@ -163,7 +163,7 @@ impl Store {
                 let mut del = self.db.prepare_cached("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
                 for uid in uids {
                     if let Some(Some(file)) = get.query_row(params![folder, uid], |r| r.get::<_, Option<String>>(0)).optional()? {
-                        let _ = std::fs::remove_file(dir.join(file));
+                        self.unlink.borrow_mut().push(dir.join(file));
                     }
                     del.execute(params![folder, uid])?;
                 }

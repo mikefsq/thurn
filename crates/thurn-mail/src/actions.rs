@@ -223,7 +223,6 @@ pub struct ServerFolder {
 
 /// Every folder on the server, subscribed or not.
 pub async fn server_folders(acct: &Account, paths: &Paths) -> Result<Vec<ServerFolder>> {
-    use futures::TryStreamExt;
     if acct.receives_graph() {
         return Ok(crate::graph_inbox::folders(acct, paths).await?.into_iter().map(|f|
             ServerFolder { name: f.name, delim: Some("/".into()), subscribed: true, selectable: true, id: Some(f.id) }).collect());
@@ -239,8 +238,8 @@ pub async fn server_folders(acct: &Account, paths: &Paths) -> Result<Vec<ServerF
     }
     let mut link = crate::sync::Link::connect(acct, paths).await?;
     let session = link.session();
-    let all: Vec<async_imap::types::Name> = session.list(Some(""), Some("*")).await?.try_collect().await?;
-    let sub: Vec<async_imap::types::Name> = session.lsub(Some(""), Some("*")).await?.try_collect().await?;
+    let all = crate::imap::replies::list(session).await?;
+    let sub = crate::imap::replies::lsub(session).await?;
     let subscribed: std::collections::HashSet<&str> = sub.iter().map(|n| n.name()).collect();
     let mut v: Vec<ServerFolder> = all
         .iter()

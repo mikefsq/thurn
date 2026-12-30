@@ -160,6 +160,27 @@ async fn plain_move_retries_after_restart_and_preserves_the_partial() {
 }
 
 #[tokio::test]
+async fn refused_move_is_skipped_and_the_rest_still_goes() -> Result<()> {
+    let (_dir, ctx, mut store, inbox, archive, _) = fixture();
+    for uid in [7, 8] {
+        let raw = format!("Subject: {uid}\r\n\r\nbody");
+        store.insert_headers(inbox, &[store::parse_header(uid, raw.as_bytes(), None, 20, 0)])?;
+        store.store_body(inbox, uid, raw.as_bytes())?;
+    }
+    store.scan("a")?;
+    let (src, dest) = (store.dir(inbox)?, store.dir(archive)?);
+    for e in maildir::list(&src)? {
+        std::fs::rename(src.join(e.rel()), dest.join(e.rel()))?;
+    }
+    let mut server = Server { refuse: true, ..Default::default() };
+    push_local(&ctx, &mut server, &mut store).await?;
+    assert_eq!((server.moves.len(), store.uids(inbox)?.len()), (2, 1));
+    push_local(&ctx, &mut server, &mut store).await?;
+    assert_eq!((server.moves.len(), store.uids(inbox)?.len()), (3, 0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejected_upload_is_held_once_without_blocking_other_files() {
     let (_dir, ctx, mut store, _, archive, events) = fixture();
     let dir = store.dir(archive).unwrap().join("new");
@@ -321,6 +342,105 @@ async fn verified_flags_only_then_refused_qresync_reconciles_even_on_targeted_po
     let commands = transcript.await?;
     assert_eq!(commands.len(), 6, "{commands:?}");
     assert_eq!(db.uids(fid)?, vec![7]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_or_broken_replies_remove_nothing_cached() -> Result<()> {
+    let (_dir, mut ctx, mut db, fid, _, _events) = fixture();
+    ctx.acct.sync.headers = Window::All;
+    target(&mut db, fid, 5)?;
+    target(&mut db, fid, 7)?;
+    db.set_folder_state(fid, FolderState { uidvalidity: 1, server_exists: 2, highestmodseq: 0 })?;
+    let mut lists = 0;
+    let (mut link, _transcript) = script(&ctx, true, true, move |cmd| Some(match cmd.split(' ').next().unwrap() {
+        "SELECT" => "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] epoch\r\n* OK [UIDNEXT 8] next\r\nOK selected",
+        "LIST" if std::mem::replace(&mut lists, 1) == 1 => "* LIST () \"/\" Archive\r\nOK listed",
+        _ => "NO busy",
+    }.into())).await?;
+    assert!(imap_sync::sync_folder(&ctx, &mut link, &mut db, fid, "INBOX", true).await.is_err());
+    // First LIST is refused. Second lists no INBOX.
+    for _ in 0..2 {
+        assert!(imap_sync::list_folders(&mut link, &mut db, &ctx.acct).await.is_err());
+    }
+    assert_eq!(db.uids(fid)?, vec![5, 7]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_body_fetch_is_narrowed_and_stays_pending() -> Result<()> {
+    let (_dir, mut ctx, mut db, fid, _, _events) = fixture();
+    ctx.acct.sync.bodies = Window::All;
+    ctx.acct.sync.attachments = crate::config::Attachments::All;
+    let (got, refused) = (target(&mut db, fid, 5)?, target(&mut db, fid, 7)?);
+    let raw = "Subject: example\r\n\r\nhello";
+    let (mut link, transcript) = script(&ctx, true, true, move |cmd| Some(
+        if cmd.starts_with("SELECT") { "* 2 EXISTS\r\n* OK [UIDVALIDITY 1] epoch\r\nOK selected".into() }
+        else if cmd == "UID FETCH 5 (UID BODY.PEEK[])" { format!("* 1 FETCH (UID 5 BODY[] {{{}}}\r\n{raw})\r\nOK fetched", raw.len()) }
+        else { "NO refused".into() }
+    )).await?;
+    imap_sync::fetch_bodies(&ctx, &mut link, &mut db, fid, "INBOX", &mut OfflineProgress::default()).await?;
+    drop(link);
+    assert_eq!(transcript.await?.len(), 4);
+    assert_eq!(db.pending_body_attempts(got.id, fid, 5)?, None);
+    assert_eq!(db.pending_body_attempts(refused.id, fid, 7)?, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_window_lists_it_once_and_fetches_older_mail() -> Result<()> {
+    let (_dir, mut ctx, mut db, fid, _, _events) = fixture();
+    ctx.acct.sync.headers = Window::Days(30);
+    target(&mut db, fid, 7)?;
+    db.set_folder_state(fid, FolderState { uidvalidity: 1, server_exists: 1, highestmodseq: 0 })?;
+    db.set_state(&ctx.acct.name, &format!("imap.window.{fid}"), Some("Days(7)"))?;
+    let (mut link, transcript) = script(&ctx, true, true, |cmd| Some(
+        if cmd.starts_with("SELECT") { "* 2 EXISTS\r\n* OK [UIDVALIDITY 1] epoch\r\n* OK [UIDNEXT 8] next\r\nOK selected" }
+        else if cmd.starts_with("UID SEARCH SINCE ") { "* SEARCH 3 7\r\nOK found" }
+        else if cmd.starts_with("UID FETCH 3 ") { "* 1 FETCH (UID 3 FLAGS () RFC822.SIZE 20)\r\nOK fetched" }
+        else { "OK done" }.into()
+    )).await?;
+    for _ in 0..2 {
+        imap_sync::sync_folder(&ctx, &mut link, &mut db, fid, "INBOX", false).await?;
+    }
+    drop(link);
+    let commands = transcript.await?;
+    assert_eq!(commands.iter().filter(|c| c.starts_with("UID SEARCH SINCE ")).count(), 1, "{commands:?}");
+    assert_eq!(db.uids(fid)?, vec![3, 7]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn renaming_the_open_folder_never_closes_it() -> Result<()> {
+    let (_dir, ctx, _db, _, _, _events) = fixture();
+    let (mut link, transcript) = script(&ctx, true, true, |cmd| Some(if cmd.starts_with("SELECT") { selected(1) } else { "OK done".into() })).await?;
+    link.select("Old").await?;
+    link.rename_folder("Old", "New", "New").await?;
+    assert_eq!(link.selected.as_deref(), Some("INBOX"));
+    drop(link);
+    let commands = transcript.await?;
+    assert!(!commands.iter().any(|c| c == "CLOSE"), "{commands:?}");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_imap_connection_is_replaced_before_the_next_command() -> Result<()> {
+    let (_dir, mut ctx, mut store, fid, _, _events) = fixture();
+    let t = target(&mut store, fid, 7)?;
+    let (link, transcript) = script(&ctx, true, true, |_| Some("OK done".into())).await?;
+    // Closed port: replacement connection fails fast.
+    let im = ctx.acct.imap.as_mut().unwrap();
+    im.host = "127.0.0.1".into();
+    im.port = Some(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port());
+    im.security = crate::config::Security::Plain;
+    let (tx, rx) = unbounded_channel();
+    let (kick, _receiver) = unbounded_channel();
+    let worker = tokio::spawn(interactive(ctx, rx, kick, Some(link)));
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    tx.send(Cmd::SetFlag { id: t.id, flag: store::SEEN, on: true }).unwrap();
+    drop(tx);
+    worker.await?;
+    assert!(transcript.await?.is_empty());
     Ok(())
 }
 
@@ -800,7 +920,8 @@ fn delayed_network_recovery_reconnects_with_bounded_attempts() -> Result<()> {
                 peer.read_line(&mut line).await.unwrap();
                 let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
                 let data = match cmd.split_whitespace().next().unwrap() {
-                    "LOGIN" | "LIST" | "LSUB" => "",
+                    "LOGIN" | "LSUB" | "SELECT" => "",
+                    "LIST" => "* LIST () \"/\" INBOX\r\n",
                     "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
                     _ => panic!("unexpected {cmd}"),
                 };

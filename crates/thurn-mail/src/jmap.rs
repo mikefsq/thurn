@@ -38,7 +38,7 @@ use crate::store::{CapturedTarget, EditDelta, IdentityKind};
 #[cfg(test)] use crate::sync::Cmd;
 use crate::sync::{Ctx, Event, Kick, OfflineProgress, Remote, push, push_local};
 use crate::{Paths, oauth};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 #[cfg(test)] use jmap_client::client::Credentials;
 use jmap_client::core::{changes::ChangesRequest, get::GetRequest, query::QueryRequest, set::SetRequest};

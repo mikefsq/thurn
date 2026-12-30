@@ -327,7 +327,7 @@ fn decrypt(p: Protocol, cipher: &[u8], report: &mut Report) -> Result<(Vec<SigIn
 
 /// Decoded content of a single MIME entity (headers + body).
 fn entity_content(entity: &[u8]) -> Vec<u8> {
-    MessageParser::default().parse(entity).and_then(|m| Some(thurn_render::mime::contents(&m.root_part()).into_owned())).unwrap_or_default()
+    MessageParser::default().parse(entity).map(|m| thurn_render::mime::contents(&m.root_part()).into_owned()).unwrap_or_default()
 }
 
 fn from_addr(raw: &[u8]) -> Option<String> {

@@ -20,50 +20,21 @@ pub struct MessageIds {
 }
 
 async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>)) -> Result<Option<(u32, u32, u32)>> {
-    let tag = conn.run_command(cmd).await?;
-    loop {
-        let data = conn
-            .read_response()
-            .await?
-            .context("IMAP connection closed")?;
-        match data.parsed() {
-            Response::Done {
-                tag: got,
-                status,
-                outcome,
-            } if got == &tag => {
-                if *status == Status::No {
-                    anyhow::bail!(async_imap::error::Error::No(format!("{outcome:?}")));
-                }
-                if *status == Status::Bad {
-                    anyhow::bail!(async_imap::error::Error::Bad(format!("{outcome:?}")));
-                }
-                ensure!(*status == Status::Ok, "IMAP command failed: {status:?} {outcome:?}");
-                use async_imap::imap_proto::rfc4315::UidSetMember::*;
-                let one = |items: &[_]| match items {
-                    [Uid(n)] => Some(*n),
-                    [UidRange(r)] if r.start() == r.end() => Some(*r.start()),
-                    _ => None,
-                };
-                return Ok(match &outcome.code {
-                    Some(ResponseCode::CopyUid(epoch, src, dest)) => one(src).zip(one(dest)).map(|(a,b)| (*epoch,a,b)),
-                    _ => None,
-                });
-            }
-            Response::Data {
-                status: Status::Bye,
-                ..
-            } => anyhow::bail!("IMAP server closed the session"),
-            resp => visit(resp),
-        }
-    }
+    let done = super::replies::run(conn, cmd, |data| visit(data.parsed())).await?;
+    let Response::Done { outcome, .. } = done.parsed() else { return Ok(None) };
+    use async_imap::imap_proto::rfc4315::UidSetMember::*;
+    let one = |items: &[_]| match items {
+        [Uid(n)] => Some(*n),
+        [UidRange(r)] if r.start() == r.end() => Some(*r.start()),
+        _ => None,
+    };
+    Ok(match &outcome.code {
+        Some(ResponseCode::CopyUid(epoch, src, dest)) => one(src).zip(one(dest)).map(|(a,b)| (*epoch,a,b)),
+        _ => None,
+    })
 }
 
-// Only a tagged refusal permits falling back on this connection.
-fn refused(e: &anyhow::Error) -> bool {
-    use async_imap::error::Error;
-    matches!(e.downcast_ref::<Error>(), Some(Error::No(_) | Error::Bad(_)))
-}
+use super::replies::refused;
 
 pub async fn enable_qresync(conn: &mut Conn) -> Result<bool> {
     let mut enabled = false;

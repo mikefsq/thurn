@@ -61,7 +61,8 @@ impl JmapRemote {
 
 fn check_set(resp: &mut EmailSetResponse, ids: &[String]) -> Result<()> {
     for id in ids {
-        resp.updated(id).map_err(|e| anyhow!("server refused change to {id}: {e}"))?;
+        // Keep error type: callers tell refusal of one message from broken connection.
+        resp.updated(id).map_err(|e| anyhow::Error::new(e).context(format!("server refused change to {id}")))?;
     }
     Ok(())
 }
@@ -110,7 +111,12 @@ impl Remote for JmapRemote {
         let (_, to_mb) = self.index.mailbox(to)?;
         let rid = t.rid()?.to_owned();
         if from_mb == to_mb { return Ok(()); }
-        self.patch_emails(&[rid], membership_patch("mailboxIds", [to_mb.as_str()], [from_mb.as_str()])).await
+        match self.patch_emails(&[rid], membership_patch("mailboxIds", [to_mb.as_str()], [from_mb.as_str()])).await {
+            // Other client removed it first. Same as delete_msg: already gone.
+            Err(e) if matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Set(s))
+                if *s.error() == jmap_client::core::set::SetErrorType::NotFound) => Ok(()),
+            other => other,
+        }
     }
 
     async fn delete_msg(&mut self, t: &CapturedTarget) -> Result<()> {
