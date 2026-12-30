@@ -1,40 +1,39 @@
 //! Filter decoded CSS tokens, retaining the original spelling of harmless styles.
-use cssparser::{Parser, ParserInput, Token};
+use cssparser::{ParseError, Parser, Token};
 
 pub(crate) fn inert(css: &str) -> (String, bool) {
     filter(css, None).unwrap_or_else(|| (String::new(), true))
 }
 
 pub(crate) fn filter(css: &str, mut budget: Option<&mut usize>) -> Option<(String, bool)> {
-    let mut input = ParserInput::new(css);
     let mut out = String::with_capacity(css.len());
     let mut removed = false;
-    match walk(&mut Parser::new(&mut input), &mut out, &mut removed, 0, &mut budget) {
+    match walk(&mut Parser::new(css), &mut out, &mut removed, 0, &mut budget) {
         Ok(()) => Some((out, removed)),
         Err(_) if budget.is_some_and(|left| *left == 0) => None,
         Err(_) => Some((String::new(), true)),
     }
 }
 
-fn skip_block<'i>(p: &mut Parser<'i, '_>) -> Result<(), cssparser::ParseError<'i, ()>> {
+fn skip_block(p: &mut Parser) -> Result<(), ParseError<()>> {
     p.parse_nested_block(|nested| {
         while nested.next_including_whitespace_and_comments().is_ok() {}
         Ok(())
     })
 }
 
-fn walk<'i>(p: &mut Parser<'i, '_>, out: &mut String, removed: &mut bool, depth: u8, budget: &mut Option<&mut usize>)
-    -> Result<(), cssparser::ParseError<'i, ()>>
+fn walk(p: &mut Parser, out: &mut String, removed: &mut bool, depth: u8, budget: &mut Option<&mut usize>)
+    -> Result<(), ParseError<()>>
 {
     if depth > 64 {
         if let Some(left) = budget.as_deref_mut() { *left = 0; }
-        return Err(p.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
     loop {
         let start = p.position();
         let Ok(token) = p.next_including_whitespace_and_comments() else { return Ok(()) };
         if let Some(left) = budget.as_deref_mut() {
-            if *left == 0 { return Err(p.new_custom_error(())); }
+            if *left == 0 { return Err(ParseError::custom(())); }
             *left -= 1;
         }
         let closer = match token {
@@ -70,7 +69,7 @@ fn walk<'i>(p: &mut Parser<'i, '_>, out: &mut String, removed: &mut bool, depth:
                 out.push(' ');
                 continue;
             }
-            t if t.is_parse_error() => return Err(p.new_custom_error(())),
+            t if t.is_parse_error() => return Err(ParseError::custom(())),
             _ => None,
         };
         out.push_str(p.slice_from(start));

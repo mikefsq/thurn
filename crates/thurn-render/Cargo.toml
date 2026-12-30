@@ -15,7 +15,7 @@ blitz = []
 [dependencies]
 html-escape = "0.2.15"
 ammonia = "4.2.5"
-cssparser = { version = "0.36", default-features = false }
+cssparser = { version = "0.38", default-features = false }
 psl = "2"
 base64.workspace = true
 html2text = "0.17.4"

@@ -34,7 +34,7 @@ fn append_reference(text: &mut String, reference: BytesRef<'_>) -> Result<()> {
     if let Some(ch) = reference.resolve_char_ref()? {
         text.push(ch);
     } else {
-        text.push_str(resolve_xml_entity(&reference.decode()?).context("Unknown DAV XML entity")?);
+        text.push_str(resolve_xml_entity(&reference).context("Unknown DAV XML entity")?);
     }
     Ok(())
 }
@@ -57,10 +57,10 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
         let (ns, event) = reader.read_resolved_event().context("Invalid DAV XML")?;
         match event {
             Event::Start(e) => {
-                let name = std::str::from_utf8(e.local_name().as_ref())?.to_owned();
+                let name = e.local_name().as_ref().to_owned();
                 if path.is_empty() {
                     ensure!(
-                        !root_seen && name == "multistatus" && ns == ResolveResult::Bound(Namespace(b"DAV:")),
+                        !root_seen && name == "multistatus" && ns == ResolveResult::Bound(Namespace("DAV:")),
                         "Expected DAV multistatus"
                     );
                     root_seen = true;
@@ -70,7 +70,7 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                     name.as_str(),
                     "response" | "propstat" | "status" | "href" | "prop" | "collection" | "resourcetype" | "owner" | "current-user-privilege-set" | "privilege" | "getetag" | "sync-token"
                 ) {
-                    ensure!(ns == ResolveResult::Bound(Namespace(b"DAV:")), "Invalid namespace for DAV {name}");
+                    ensure!(ns == ResolveResult::Bound(Namespace("DAV:")), "Invalid namespace for DAV {name}");
                 }
                 match name.as_str() {
                     "response" => ensure!(parent == Some("multistatus"), "Misplaced DAV response"),
@@ -78,10 +78,10 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                     "status" => ensure!(matches!(parent, Some("response" | "propstat")), "Misplaced DAV status"),
                     "error" if parent == Some("multistatus") => anyhow::bail!("DAV listing contains an error"),
                     "calendar" | "calendar-data" | "supported-calendar-component-set" | "calendar-home-set" | "addressbook" | "address-data" | "addressbook-home-set" => {
-                        let uri: &[u8] = if name.starts_with("address") {
-                            b"urn:ietf:params:xml:ns:carddav"
+                        let uri: &str = if name.starts_with("address") {
+                            "urn:ietf:params:xml:ns:carddav"
                         } else {
-                            b"urn:ietf:params:xml:ns:caldav"
+                            "urn:ietf:params:xml:ns:caldav"
                         };
                         ensure!(ns == ResolveResult::Bound(Namespace(uri)), "Invalid namespace for {name}");
                     }
@@ -102,16 +102,16 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                         has_prop = true;
                     }
                     (Some("resourcetype"), _) => properties.types.push(name.clone()),
-                    (Some("privilege"), _) if ns == ResolveResult::Bound(Namespace(b"DAV:"))
+                    (Some("privilege"), _) if ns == ResolveResult::Bound(Namespace("DAV:"))
                         && path.iter().rev().nth(1).is_some_and(|p| p == "current-user-privilege-set") =>
                         properties.privileges.push(name.clone()),
                     (_, "comp") => {
                         for attr in e.attributes() {
                             let attr = attr?;
-                            if attr.key.local_name().as_ref() == b"name" {
+                            if attr.key.local_name().as_ref() == "name" {
                                 properties
                                     .components
-                                    .push(attr.decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())?.into_owned());
+                                    .push(attr.normalized_value(XmlVersion::Implicit1_0)?.into_owned());
                             }
                         }
                     }
@@ -121,9 +121,8 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                 text.clear();
             }
             Event::Text(t) => {
-                let value = t.decode()?;
-                ensure!(!path.is_empty() || value.trim().is_empty(), "Text outside DAV multistatus");
-                text.push_str(&value);
+                ensure!(!path.is_empty() || t.trim().is_empty(), "Text outside DAV multistatus");
+                text.push_str(&t);
             }
             Event::GeneralRef(reference) => {
                 ensure!(!path.is_empty(), "Reference outside DAV multistatus");
@@ -131,7 +130,7 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
             }
             Event::CData(t) => {
                 ensure!(!path.is_empty(), "CDATA outside DAV multistatus");
-                text.push_str(std::str::from_utf8(&t)?);
+                text.push_str(&t);
             }
             Event::End(_) => {
                 let name = path.pop().context("Unexpected DAV closing tag")?;
@@ -205,20 +204,20 @@ pub fn schedule_response(body: &str) -> Vec<(String, String)> {
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let name = e.local_name().as_ref().to_owned();
                 if name == "response" {
                     (who, data) = (String::new(), String::new());
                 }
                 path.push(name);
                 text.clear();
             }
-            Ok(Event::Text(t)) => text.push_str(&String::from_utf8_lossy(&t)),
+            Ok(Event::Text(t)) => text.push_str(&t),
             Ok(Event::GeneralRef(reference)) => {
                 if append_reference(&mut text, reference).is_err() {
                     break;
                 }
             }
-            Ok(Event::CData(t)) => text.push_str(&String::from_utf8_lossy(&t)),
+            Ok(Event::CData(t)) => text.push_str(&t),
             Ok(Event::End(_)) => {
                 let name = path.pop().unwrap_or_default();
                 match name.as_str() {
