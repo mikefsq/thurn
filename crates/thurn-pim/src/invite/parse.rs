@@ -24,18 +24,19 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
         inv
     };
     let mut incomplete = None;
-    for (index, part) in msg.parts.iter().enumerate() {
+    for (index, part) in msg.root().parts().enumerate() {
         let is_cal = part.is_content_type("text", "calendar")
             || part.is_content_type("application", "ics")
             || part.attachment_name().is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
         if !is_cal {
             continue;
         }
-        let text = String::from_utf8_lossy(part.contents());
+        let data = thurn_render::mime::contents(&part);
+        let text = String::from_utf8_lossy(&data);
         if let Some(mut inv) = parse(&text) {
             inv.part = msg.message_id().map(|mid| InviteSource {
                 account: receiving_account.to_owned(), message_id: mid.into(),
-                part: index, sha256: crate::store::digest(part.contents()),
+                part: index, sha256: crate::store::digest(&data),
             });
             return Some(InvitationPreview::Complete(identify(inv)));
         }

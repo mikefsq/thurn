@@ -61,8 +61,11 @@ component GoogleSignIn inherits VerticalLayout {
             Link { text: "Create an app password"; clicked => { Account.open-link("google-passwords"); } }
         }
     }
-    if Form.on(Form.rev, "google.use_password"): SecretRow { key: "auth.password"; label: "App password"; hint: Account.has-command ? "(from a command)" : "Save securely on this device"; }
-    if Form.on(Form.rev, "google.use_password"): HelpRow { text: "Mail authenticates with the app password each time it connects. No separate sign-in is needed for mail."; }
+    if Form.on(Form.rev, "google.use_password"): VerticalLayout {
+        spacing: 8px;
+        SecretRow { key: "auth.password"; label: "App password"; hint: Account.has-command ? "(from a command)" : "Save securely on this device"; }
+        HelpRow { text: "Mail authenticates with the app password each time it connects. No separate sign-in is needed for mail."; }
+    }
     Row {
         label: "Use OAuth for";
         inset: 1px;
@@ -87,6 +90,7 @@ component GoogleSignIn inherits VerticalLayout {
 }
 
 component GeneralPage inherits Page {
+    property <bool> token: Account.sign-in-kind == SignInKind.token;
     Section {
         TextRow { key: "display_name"; label: "Display name"; }
         InfoRow { label: "Type"; text: Account.type-label; }
@@ -114,22 +118,30 @@ component GeneralPage inherits Page {
     Section {
         title: "Sign-in";
         if Account.sign-in-kind == SignInKind.google: GoogleSignIn { }
-        if Account.sign-in-kind == SignInKind.oauth: Row {
-            HorizontalLayout {
-                spacing: 8px;
-                Label { text: "Signs in with the provider's page (OAuth)."; wrap: word-wrap; }
-                Button { text: Account.signed-in ? "Sign In Again…" : "Sign In…"; clicked => { Account.sign-in-again(); } }
+        if Account.sign-in-kind == SignInKind.oauth: VerticalLayout {
+            spacing: 8px;
+            Row {
+                HorizontalLayout {
+                    spacing: 8px;
+                    Label { text: "Signs in with the provider's page (OAuth)."; wrap: word-wrap; }
+                    Button { text: Account.signed-in ? "Sign In Again…" : "Sign In…"; clicked => { Account.sign-in-again(); } }
+                }
+            }
+            Registration { provider: Account.provider; }
+        }
+        if root.token || Account.sign-in-kind == SignInKind.password: VerticalLayout {
+            spacing: 8px;
+            SecretRow {
+                key: root.token ? "auth.token" : "auth.password";
+                label: root.token ? "Token" : Account.type == AccountType.icloud ? "App-specific password" : "Password";
+                hint: "Save securely on this device";
+            }
+            TextRow {
+                key: root.token ? "auth.token_cmd" : "auth.password_cmd";
+                label: "Or a command";
+                hint: root.token ? "e.g. pass show mail/fastmail-token  (preferred)" : "e.g. pass show mail/work  (preferred)";
             }
         }
-        if Account.sign-in-kind == SignInKind.oauth: Registration { provider: Account.provider; }
-        if Account.sign-in-kind == SignInKind.token: SecretRow { key: "auth.token"; label: "Token"; hint: "Save securely on this device"; }
-        if Account.sign-in-kind == SignInKind.token: TextRow { key: "auth.token_cmd"; label: "Or a command"; hint: "e.g. pass show mail/fastmail-token  (preferred)"; }
-        if Account.sign-in-kind == SignInKind.password: SecretRow {
-            key: "auth.password";
-            label: Account.type == AccountType.icloud ? "App-specific password" : "Password";
-            hint: "Save securely on this device";
-        }
-        if Account.sign-in-kind == SignInKind.password: TextRow { key: "auth.password_cmd"; label: "Or a command"; hint: "e.g. pass show mail/work  (preferred)"; }
         if Account.sign-in-kind == SignInKind.password && Account.type == AccountType.icloud: Row {
             HorizontalLayout { alignment: start; Link { text: "Manage app-specific passwords"; clicked => { Account.open-link("apple"); } } }
         }
@@ -214,17 +226,26 @@ component DavService inherits Section {
     in property <string> what;
     if root.kind == ServiceKind.google || (root.kind == ServiceKind.dav && Account.type == AccountType.google): GoogleService { on: root.google-on; }
     if root.kind != ServiceKind.google && Account.type != AccountType.google: CheckRow { key: root.key + ".enabled"; label: "Use"; text: root.what; }
-    if root.kind == ServiceKind.microsoft: GraphServer { }
-    if root.kind == ServiceKind.microsoft: HelpRow { text: "Then sign in again (Account tab)."; }
-    if root.kind == ServiceKind.dav: TextRow {
-        key: root.key + ".url";
-        label: "Server";
-        hint: Account.type == AccountType.google ? "automatic (Google)" : "base URL, e.g. https://cloud.example.org/ (off when empty)";
+    if root.kind == ServiceKind.microsoft: VerticalLayout {
+        spacing: 8px;
+        GraphServer { }
+        HelpRow { text: "Then sign in again (Account tab)."; }
     }
-    if root.kind == ServiceKind.dav && Account.type != AccountType.google: TextRow { key: root.key + ".user"; label: "User"; hint: "mail user"; }
-    if root.kind == ServiceKind.dav && Account.type != AccountType.google: SecretRow { key: root.key + ".password"; label: "App password"; hint: "mail password"; }
-    if root.kind == ServiceKind.dav && Account.type != AccountType.google: TextRow { key: root.key + ".password_cmd"; label: "Or a command"; hint: "pass show dav"; }
-    if root.kind == ServiceKind.dav: TextRow { key: root.key + ".allowed_origins"; label: "Allowed origins"; hint: "Additional trusted origins, comma separated"; }
+    if root.kind == ServiceKind.dav: VerticalLayout {
+        spacing: 8px;
+        TextRow {
+            key: root.key + ".url";
+            label: "Server";
+            hint: Account.type == AccountType.google ? "automatic (Google)" : "base URL, e.g. https://cloud.example.org/ (off when empty)";
+        }
+        if Account.type != AccountType.google: VerticalLayout {
+            spacing: 8px;
+            TextRow { key: root.key + ".user"; label: "User"; hint: "mail user"; }
+            SecretRow { key: root.key + ".password"; label: "App password"; hint: "mail password"; }
+            TextRow { key: root.key + ".password_cmd"; label: "Or a command"; hint: "pass show dav"; }
+        }
+        TextRow { key: root.key + ".allowed_origins"; label: "Allowed origins"; hint: "Additional trusted origins, comma separated"; }
+    }
     if root.key == "cal" && Account.invitations: PickRow { key: "cal.mail_accounts"; label: "Invitations from"; }
 }
 
@@ -263,8 +284,11 @@ component QuantityRow inherits Row {
         alignment: start;
         spacing: 6px;
         if root.modes.length > 0: Choice { key: root.key; name: root.label; options: root.modes; }
-        if root.amount: TextField { width: 90px; key: root.key + ".n"; name: root.label; tip: root.tip; }
-        if root.amount: Choice { key: root.key + ".unit"; name: root.label + " unit"; tip: root.tip; }
+        if root.amount: HorizontalLayout {
+            spacing: 6px;
+            TextField { width: 90px; key: root.key + ".n"; name: root.label; tip: root.tip; }
+            Choice { key: root.key + ".unit"; name: root.label + " unit"; tip: root.tip; }
+        }
     }
 }
 
@@ -314,42 +338,45 @@ component AdvancedPage inherits Page {
     }
     Section {
         title: "Local storage";
-        if !Account.archived: ActivePath { }
-        if !Account.archived: Row {
-            label: "Maildir name";
-            HorizontalLayout {
-                spacing: 8px;
-                TextField {
-                    key: "maildir";
-                    name: "Maildir name";
-                    enabled: Account.path-ready && !Account.renaming;
-                    tip: Account.path-ready ? "" : "Wait for the storage change to finish before renaming.";
-                    accepted => { if (Account.can-rename) { Account.rename(); } }
-                }
-                Button { text: "Rename Now"; enabled: Account.can-rename && !Account.renaming; clicked => { Account.rename(); } }
-            }
-        }
-        if !Account.archived && Account.pending-path != "": InfoRow { label: "Pending location"; text: Account.pending-path; }
-        if !Account.archived: DirRow { key: "mail_dir"; label: "Parent folder"; hint: Account.parent-hint; }
-        if !Account.archived: HelpRow { text: Account.move-note; }
-        if !Account.archived && Account.mail-enabled: Row {
-            HorizontalLayout {
-                alignment: start;
-                spacing: 8px;
-                TipButton {
-                    text: "Verify Mail for Archiving…";
-                    tip: Account.path-ready ? "Check every message and attachment in the local Maildir." : "Wait for the storage change to finish before verifying.";
-                    enabled: Account.path-ready;
-                    clicked => { Account.verify(); }
-                }
-                TipButton {
-                    text: "Convert to Local Archive…";
-                    tip: "Verify mail first, then convert this Maildir to a local archive.";
-                    enabled: Account.verified;
-                    clicked => { Account.convert(); }
+        if !Account.archived: VerticalLayout {
+            spacing: 8px;
+            ActivePath { }
+            Row {
+                label: "Maildir name";
+                HorizontalLayout {
+                    spacing: 8px;
+                    TextField {
+                        key: "maildir";
+                        name: "Maildir name";
+                        enabled: Account.path-ready && !Account.renaming;
+                        tip: Account.path-ready ? "" : "Wait for the storage change to finish before renaming.";
+                        accepted => { if (Account.can-rename) { Account.rename(); } }
+                    }
+                    Button { text: "Rename Now"; enabled: Account.can-rename && !Account.renaming; clicked => { Account.rename(); } }
                 }
             }
-            if Account.verified: DimLabel { text: Account.verified-text; font-size: Theme.small; wrap: word-wrap; }
+            if Account.pending-path != "": InfoRow { label: "Pending location"; text: Account.pending-path; }
+            DirRow { key: "mail_dir"; label: "Parent folder"; hint: Account.parent-hint; }
+            HelpRow { text: Account.move-note; }
+            if Account.mail-enabled: Row {
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    TipButton {
+                        text: "Verify Mail for Archiving…";
+                        tip: Account.path-ready ? "Check every message and attachment in the local Maildir." : "Wait for the storage change to finish before verifying.";
+                        enabled: Account.path-ready;
+                        clicked => { Account.verify(); }
+                    }
+                    TipButton {
+                        text: "Convert to Local Archive…";
+                        tip: "Verify mail first, then convert this Maildir to a local archive.";
+                        enabled: Account.verified;
+                        clicked => { Account.convert(); }
+                    }
+                }
+                if Account.verified: DimLabel { text: Account.verified-text; font-size: Theme.small; wrap: word-wrap; }
+            }
         }
         AccountIdRow { }
     }

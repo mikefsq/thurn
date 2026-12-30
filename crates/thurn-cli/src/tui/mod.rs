@@ -1,7 +1,7 @@
 //! Terminal mail reader with folder navigation, a message list, and a preview pane.
 
 use anyhow::Result;
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
 use ratatui::crossterm::event::{
     self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };

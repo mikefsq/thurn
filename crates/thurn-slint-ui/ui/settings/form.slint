@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView, SpinBox } from "std-widgets.slint";
-import { DimLabel, FieldButton, Icons, Label, PeekButton, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { DimLabel, FieldButton, Icons, Label, PeekButton, Theme, Title, ToolButton, TipLayer, PopupFrame } from "../common/widgets.slint";
 import { SelectText, WrapCheck } from "widgets.slint";
 
 export struct Pick { label: string, on: bool }
@@ -48,32 +48,51 @@ export global Form {
     picks(rev, key) => { [] }
 }
 
+// Row has @children, so Slint pastes it at every use. Its optional parts are components to stay out of the copy.
+// Each part holds its own gap, so a hidden one takes no space.
+component RowTop inherits VerticalLayout {
+    in property <string> label;
+    property <bool> shown: Form.stacked && root.label != "";
+    vertical-stretch: 0;
+    max-height: root.shown ? 100000px : 0px;
+    padding-bottom: root.shown ? 4px : 0px;
+    if root.shown: DimLabel { text: root.label; wrap: word-wrap; }
+}
+
+component RowSide inherits VerticalLayout {
+    in property <string> label;
+    in property <length> inset;
+    width: Form.stacked ? 0px : Form.label-width + 12px;
+    padding-top: Form.stacked ? 0px : root.inset;
+    padding-right: Form.stacked ? 0px : 12px;
+    alignment: start;
+    if !Form.stacked: DimLabel { text: root.label; horizontal-alignment: right; wrap: word-wrap; }
+}
+
+component RowError inherits VerticalLayout {
+    in property <string> key;
+    property <bool> shown: root.key != "" && Form.error-key == root.key && Form.error != "";
+    padding-top: root.shown ? 4px : 0px;
+    if root.shown: Label { text: Form.error; color: Theme.error; wrap: word-wrap; }
+}
+
 /// Label on the left, controls on the right. On a narrow page the label goes above.
 export component Row inherits VerticalLayout {
     in property <string> label;
     in property <string> key;
     in property <length> inset: Theme.font * 0.4;
-    spacing: 4px;
     vertical-stretch: 0;
-    if Form.stacked && root.label != "": DimLabel { text: root.label; wrap: word-wrap; }
+    RowTop { label: root.label; }
     HorizontalLayout {
-        spacing: 12px;
-        if !Form.stacked: VerticalLayout {
-            width: Form.label-width;
-            padding-top: root.inset;
-            alignment: start;
-            DimLabel { text: root.label; horizontal-alignment: right; wrap: word-wrap; }
-        }
+        RowSide { label: root.label; inset: root.inset; }
         VerticalLayout {
             horizontal-stretch: 1;
-            spacing: 4px;
             alignment: start;
-            @children
-            if root.key != "" && Form.error-key == root.key && Form.error != "": Label {
-                text: Form.error;
-                color: Theme.error;
-                wrap: word-wrap;
+            VerticalLayout {
+                spacing: 4px;
+                @children
             }
+            RowError { key: root.key; }
         }
     }
 }
@@ -82,7 +101,7 @@ component Tip inherits Rectangle {
     in property <string> tip;
     vertical-stretch: 0;
     @children
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 /// Text field without a row of its own.
@@ -245,11 +264,7 @@ export component PickRow inherits Row {
             width: 270px;
             height: root.list-height + (root.can-add ? 64px : 20px);
             close-policy: close-on-click-outside;
-            Rectangle {
-                background: Theme.background;
-                border-width: 1px;
-                border-color: Theme.line;
-                border-radius: Theme.radius;
+            PopupFrame {
                 VerticalLayout {
                     padding: 10px;
                     spacing: Theme.gap;
@@ -302,13 +317,22 @@ export component HelpRow inherits Row {
     DimLabel { text: root.text; wrap: word-wrap; overflow: clip; }
 }
 
+/// Apart from Section, which Slint pastes at every use. Holds the gap below, so no title takes no space.
+component SectionTitle inherits VerticalLayout {
+    in property <string> title;
+    padding-bottom: root.title != "" ? 8px : 0px;
+    if root.title != "": Title { text: root.title; }
+}
+
 export component Section inherits VerticalLayout {
     in property <string> title;
-    spacing: 8px;
     alignment: start;
     vertical-stretch: 0;
-    if root.title != "": Title { text: root.title; }
-    @children
+    SectionTitle { title: root.title; }
+    VerticalLayout {
+        spacing: 8px;
+        @children
+    }
 }
 
 /// Tab strip over Form.tabs. TabWidget takes no conditional tabs.

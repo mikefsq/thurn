@@ -215,7 +215,7 @@ fn backup_label(filename: &str) -> String {
         return filename.into();
     }
     let Ok(time) = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", &stamp[..15])
-        .and_then(|dt| dt.to_zoned(jiff::tz::TimeZone::UTC)) else { return filename.into() };
+        .and_then(|dt| dt.to_zoned_datetime(jiff::tz::TimeZone::UTC)) else { return filename.into() };
     let local = time.with_time_zone(jiff::tz::TimeZone::system());
     let title = match name.split_once('-') {
         Some(("full", id)) if id.len() == 36 => "Full backup",

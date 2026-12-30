@@ -54,7 +54,7 @@ impl TaskWindow {
     }
 
     pub(super) fn step_review(self: &Rc<Self>, by: isize) {
-        let Some((queue, pos)) = self.reviewed(jiff::Zoned::now().date()) else { return };
+        let Some((queue, pos)) = self.reviewed(jiff::ZonedDateTime::now().date()) else { return };
         let Some(&i) = pos.checked_add_signed(by).and_then(|n| queue.get(n)) else { return };
         if !self.ready() { return; }
         self.reviewing.replace(Some(self.model().items[i].id()));
@@ -91,7 +91,7 @@ impl TaskWindow {
 
     pub(super) fn mark_reviewed(self: &Rc<Self>, ids: &[usize]) {
         if !self.ready() { return; }
-        match review::mark_reviewed(&self.model(), ids, jiff::Zoned::now().date()) {
+        match review::mark_reviewed(&self.model(), ids, jiff::ZonedDateTime::now().date()) {
             Ok(actions) => self.submit(actions, false),
             Err(e) => self.say(&e.to_string()),
         }

@@ -25,7 +25,7 @@ pub(super) fn connect(w: &Rc<TaskWindow>, ui: DatePick<'_>) {
     });
     ui.on_jump({
         let weak = Rc::downgrade(w);
-        move |days| if let (Some(w), Ok(day)) = (weak.upgrade(), jiff::Zoned::now().date().checked_add(days.days())) { w.pick_day(day) }
+        move |days| if let (Some(w), Ok(day)) = (weak.upgrade(), jiff::ZonedDateTime::now().date().checked_add(days.days())) { w.pick_day(day) }
     });
     ui.on_tidy_time(w.on(|w| w.date_ui(|ui| {
         if let Some(t) = cal::input::typed_time(&ui.get_time()) { ui.set_time(t.strftime(hm()).to_string().into()); }
@@ -58,7 +58,7 @@ impl TaskWindow {
 
     /// Date-only values stay civil dates. A timed value keeps its zone when only the day changes.
     pub(super) fn pick(self: &Rc<Self>, at: Point, kind: &str, initial: Option<TaskDate>, timed: bool, apply: impl Fn(Option<TaskDate>) + 'static) {
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let (day, time, zone) = match initial {
             Some(TaskDate::Day(d)) => (d, None, None),
             Some(TaskDate::Time { local, zone }) => (local.date(), Some(local.time()), zone),
@@ -85,7 +85,7 @@ impl TaskWindow {
 
     fn pick_day(&self, day: Date) {
         if let Some(p) = self.pick.borrow_mut().as_mut() { p.day = day; }
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let month = day.first_of_month();
         let sunday = self.gui.upgrade().is_some_and(|g| g.cfg().calendar.sunday_first());
         let start = if sunday { month.checked_sub(i64::from(month.weekday().to_sunday_zero_offset()).days()).unwrap_or(month) } else { cal::week_start(month) };

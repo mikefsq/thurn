@@ -1,7 +1,6 @@
 import { ListView, CheckBox } from "std-widgets.slint";
-import { Theme, Icons, Label, Icon } from "../common/widgets.slint";
+import { Theme, Icons, Label, Icon, ToolButton, TipLayer } from "../common/widgets.slint";
 import { DropTarget, TaskDrag, AutoScroll } from "outline-drag.slint";
-import { MiniButton } from "rows.slint";
 
 export struct NavRow {
     text: string,
@@ -73,7 +72,7 @@ component NavLine inherits Rectangle {
                         root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                     }
                 }
-                Tooltip { text: @markdown("\{root.caption}"); }
+                TipLayer { tip: root.caption; }
             }
             HorizontalLayout {
                 padding-left: 8px + root.nav.indent * 1px;
@@ -81,7 +80,8 @@ component NavLine inherits Rectangle {
                 spacing: 7px;
                 if root.nav.fold > 0: VerticalLayout {
                     alignment: center;
-                    MiniButton {
+                    ToolButton {
+                        small: true;
                         icon: root.nav.fold == 1 ? Icons.pan-down : Icons.pan-end;
                         tip: (root.nav.fold == 1 ? "Collapse " : "Expand ") + root.nav.text;
                         tint: root.ink;
@@ -109,7 +109,7 @@ component NavLine inherits Rectangle {
                     Icon {
                         source: Icons.changes-prevent;
                         tint: root.ink;
-                        Tooltip { text: @markdown("Read only"); }
+                        TipLayer { tip: "Read only"; }
                     }
                 }
                 if root.nav.icon.width > 0 && root.nav.check == 0 && root.nav.fold == 0: VerticalLayout {
@@ -139,7 +139,7 @@ component NavLine inherits Rectangle {
                     text: "\{root.nav.late} late";
                     color: Theme.error;
                     font-size: Theme.small;
-                    Tooltip { text: @markdown("\{root.nav.late} overdue"); }
+                    TipLayer { tip: "\{root.nav.late} overdue"; }
                 }
                 if root.nav.late > 0 && root.nav.total > 0: VerticalLayout {
                     alignment: center;
@@ -149,7 +149,7 @@ component NavLine inherits Rectangle {
                     text: root.nav.total;
                     color: Theme.dim;
                     font-size: Theme.small;
-                    Tooltip { text: @markdown("\{root.nav.total} tasks"); }
+                    TipLayer { tip: "\{root.nav.total} tasks"; }
                 }
             }
         }

@@ -31,11 +31,8 @@ CREATE TABLE IF NOT EXISTS sent_header_progress (
 );";
 
 pub(super) fn direct_parent(msg: &mail_parser::Message<'_>) -> Option<String> {
-    let ids = msg.in_reply_to().as_text_list()?;
-    match ids {
-        [id] if !id.is_empty() => Some(id.to_string()),
-        _ => None,
-    }
+    let ids = msg.in_reply_to()?;
+    ids.first().filter(|id| ids.len() == 1 && !id.is_empty()).map(str::to_owned)
 }
 
 /// The direct-parent header establishes the link. Only the outermost prefix

@@ -142,7 +142,7 @@ pub fn sidebar_tasks(
     query: &str,
 ) -> Result<Vec<SidebarTask>> {
     let m = Model::load(db, cfg)?;
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let words = search::terms(query);
     let mut open: Vec<_> = m
         .items

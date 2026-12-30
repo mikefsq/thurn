@@ -1,5 +1,5 @@
 import { CheckBox, ListView, ScrollView } from "std-widgets.slint";
-import { Theme, Cmd, Icons, Icon, Label, Title } from "../../common/widgets.slint";
+import { Theme, Cmd, Icons, Icon, Label, Title, PopupFrame } from "../../common/widgets.slint";
 import { Folders, FolderRow, FolderIcon, FolderMenuKind, DropMark } from "state.slint";
 
 component RowIcon inherits Icon {
@@ -300,11 +300,7 @@ export component FolderPane inherits Rectangle {
         x: root.menu-x;
         y: root.menu-y;
         close-policy: PopupClosePolicy.close-on-click-outside;
-        Rectangle {
-            background: Theme.background;
-            border-width: 1px;
-            border-color: Theme.line;
-            border-radius: Theme.radius;
+        PopupFrame {
             VerticalLayout {
                 padding: 10px;
                 spacing: 6px;

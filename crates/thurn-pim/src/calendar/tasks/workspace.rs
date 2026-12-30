@@ -327,7 +327,7 @@ pub struct TaskContext {
 /// Parent-before-child traversal. A finished parent never hides unfinished work.
 /// A deferred first branch still blocks later siblings in a sequential project.
 pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
-    let today = now.to_zoned(jiff::tz::TimeZone::system()).date();
+    let today = now.to_zoned_datetime(jiff::tz::TimeZone::system()).date();
     let mut context = vec![TaskContext::default(); rows.len()];
     let mut stack = Vec::<usize>::new();
     for (i, row) in rows.iter().enumerate() {
@@ -375,7 +375,7 @@ pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
             Some(TaskDate::Time { local, zone }) => {
                 let tz = zone.as_deref().map(jiff::tz::TimeZone::get).transpose();
                 tz.ok()
-                    .and_then(|z| local.to_zoned(z.unwrap_or_else(jiff::tz::TimeZone::system)).ok())
+                    .and_then(|z| local.to_zoned_datetime(z.unwrap_or_else(jiff::tz::TimeZone::system)).ok())
                     .is_some_and(|z| z.timestamp() <= now)
             }
         };
@@ -839,7 +839,7 @@ fn next_instance(
         .position(|r| r.task.binding == root.task.binding)
         .context("Task disappeared")?;
     let branch = &rows[i..context[i].end];
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     ensure!(
         branch[0].task.revision == root.task.revision && branch[0].workflow == root.workflow,
         "Task changed. Refresh the list."
@@ -1032,7 +1032,7 @@ mod tests {
     fn late_repeats_skip_reopen_and_undo() -> Result<()> {
         let (_dir, p, cfg, s, lists) = setup()?;
         let list = lists[0].task_list_id();
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let late = today.checked_sub(17.days())?;
         let read = || task_items(&s, &lists);
         for (from_completion, skip_missed, delta) in [(false, false, -10), (true, false, 7), (false, true, 4)] {
@@ -1127,7 +1127,7 @@ mod tests {
         let context = task_context(&initial, Timestamp::now());
         assert_eq!(context[0].next_action, Some(1));
         let mut deferred = initial.clone();
-        deferred[1].task.start = Some(TaskDate::Day(jiff::Zoned::now().date().checked_add(1.day())?));
+        deferred[1].task.start = Some(TaskDate::Day(jiff::ZonedDateTime::now().date().checked_add(1.day())?));
         let blocked = task_context(&deferred, Timestamp::now());
         assert!(blocked.iter().all(|c| !c.available));
         assert_eq!(blocked[0].next_action, None);

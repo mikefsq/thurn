@@ -3,7 +3,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn fmt_date(ts: i64) -> String {
     jiff::Timestamp::from_second(ts).ok()
-        .map(|d| d.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
+        .map(|d| d.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "?".into())
 }
 

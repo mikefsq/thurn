@@ -1,5 +1,5 @@
 import { LineEdit, ListView } from "std-widgets.slint";
-import { Label, Theme } from "../common/widgets.slint";
+import { Label, Theme, TipLayer } from "../common/widgets.slint";
 import { TipButton } from "controls.slint";
 
 /// Project and tag chooser.
@@ -82,7 +82,7 @@ export component PickerPopup inherits Rectangle {
                                 padding-right: 6px;
                                 Label { text: text; color: i == TaskPicker.selected ? Theme.on-selected : Theme.foreground; }
                             }
-                            Tooltip { text: @markdown("\{text}"); }
+                            TipLayer { tip: text; }
                         }
                     }
                     if !TaskPicker.project: TipButton {

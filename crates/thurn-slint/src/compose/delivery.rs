@@ -1,7 +1,7 @@
 //! Send, Send Later, drafts and templates, with every question before a message leaves.
 use super::window::{Compose, SendState};
 use crate::{Gui, addresses::strings, ui::compose as area};
-use jiff::{Timestamp, Zoned, civil::Date};
+use jiff::{Timestamp, ZonedDateTime, civil::Date};
 use slint::ComponentHandle;
 use std::rc::Rc;
 use thurn_app::{jobs, outgoing::{delivery::{self, Next, presets}, Composer, fmt_when, next_send_time}, runtime};
@@ -148,10 +148,10 @@ impl Compose {
     pub(super) fn send_later(self: &Rc<Self>) {
         if self.state.get() != SendState::Editing { return; }
         let (Some(g), Ok(ui)) = (self.gui.upgrade(), area::SendLaterDialog::new()) else { return };
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let presets = presets(&now);
         ui.set_presets(strings(presets.iter().map(|(label, t)| format!("{label}   ({})", fmt_when(*t)))));
-        let first = next_send_time(now.timestamp()).to_zoned(now.time_zone().clone());
+        let first = next_send_time(now.timestamp()).to_zoned_datetime(now.time_zone().clone());
         ui.set_day(area::Date { year: first.year().into(), month: first.month().into(), day: first.day().into() });
         ui.set_hour(first.hour().into());
         ui.set_minute(first.minute().into());

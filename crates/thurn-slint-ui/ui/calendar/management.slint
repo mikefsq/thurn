@@ -1,5 +1,5 @@
 import { Button, CheckBox } from "std-widgets.slint";
-import { Line, Theme, Title } from "../common/widgets.slint";
+import { Line, Theme, Title, TipButton } from "../common/widgets.slint";
 import { Expander, Note, SelectableNote } from "editor-fields.slint";
 import { Details, Panel } from "sharing.slint";
 
@@ -28,11 +28,11 @@ component ShowControls inherits HorizontalLayout {
     callback use;
     spacing: 6px;
     CheckBox { text: root.text; checked: root.kind.shown; toggled => { root.show(self.checked); } }
-    if root.kind.default-text != "": Button {
+    if root.kind.default-text != "": TipButton {
         text: root.kind.default-text;
+        tip: "Use as the default in Thurn only";
         enabled: root.kind.can-default;
         clicked => { root.use(); }
-        Tooltip { text: @markdown("Use as the default in Thurn only"); }
     }
 }
 

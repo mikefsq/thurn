@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Label, DimLabel, Line } from "../common/widgets.slint";
+import { Theme, Label, DimLabel, Line, TipLayer } from "../common/widgets.slint";
 import { Cal, Timed, EventBounds, EventArea, SlotArea, DayDrop, ChipView, DayButton } from "views.slint";
 
 component TimedView inherits EventArea {
@@ -54,7 +54,7 @@ component TimedView inherits EventArea {
         if root.height >= root.line * 2 + 2px: Label { text: root.item.time; font-size: Theme.small; height: root.line; min-width: 0px; }
         if root.item.place != "" && root.height >= root.line * 3 + 2px: Label { text: root.item.place; font-size: Theme.small; height: root.line; min-width: 0px; }
     }
-    Tooltip { text: @markdown("\{root.item.tip}"); }
+    TipLayer { tip: root.item.tip; }
 }
 
 export component Timeline inherits VerticalLayout {

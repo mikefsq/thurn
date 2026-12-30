@@ -73,7 +73,7 @@ impl TaskWindow {
     fn run_planner(self: &Rc<Self>, action: &str) {
         match action {
             "find-work" | "conflicts" | "reschedule" => self.plan_action(action),
-            "today" => self.choose_day(jiff::Zoned::now().date(), false),
+            "today" => self.choose_day(jiff::ZonedDateTime::now().date(), false),
             "new-tag" => self.name_tag(None, String::new()),
             "all-tags" => self.reorganize(|c| c.selected.clear()),
             "new-folder" => self.folder(None),
@@ -140,7 +140,7 @@ impl TaskWindow {
 
     pub(super) fn month_grid(&self) {
         if !self.prefs.borrow().mini_calendar { return; }
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let month = self.month.get();
         let sunday = self.gui.upgrade().is_some_and(|g| g.cfg().calendar.sunday_first());
         let start = if sunday { month - i64::from(month.weekday().to_sunday_zero_offset()).days() } else { cal::week_start(month) };

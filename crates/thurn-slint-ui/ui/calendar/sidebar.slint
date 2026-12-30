@@ -1,5 +1,6 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
-import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Title } from "../common/widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Title, TipLayer, ClickKeys } from "../common/widgets.slint";
+import { Choice } from "editor-fields.slint";
 import { DayButton, Cal, View } from "views.slint";
 
 export struct SideCalendar {
@@ -90,13 +91,13 @@ component CalendarRow inherits Rectangle {
                 text: root.calendar.name;
                 horizontal-stretch: 1;
                 min-width: 0px;
-                Tooltip { text: @markdown("\{root.calendar.hint}"); }
+                TipLayer { tip: root.calendar.hint; }
             }
             if root.calendar.note != "": DimLabel {
                 text: root.calendar.note;
                 font-size: Theme.small;
                 overflow: clip;
-                Tooltip { text: @markdown("\{root.calendar.note-tip}"); }
+                TipLayer { tip: root.calendar.note-tip; }
             }
             if root.calendar.sharing: ToolButton {
                 icon: Icons.system-users;
@@ -126,13 +127,7 @@ component Account inherits VerticalLayout {
             accessible-expandable: true;
             accessible-expanded: root.account.open;
             accessible-action-default => { touch.clicked(); }
-            keys := FocusScope {
-                focus-on-click: false;
-                key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") { touch.clicked(); return accept; }
-                    reject
-                }
-            }
+            keys := ClickKeys { clicked => { touch.clicked(); } }
             touch := TouchArea { clicked => { Side.toggle-account(root.account.key, !root.account.open); } }
             HorizontalLayout {
                 padding: 2px;
@@ -140,7 +135,7 @@ component Account inherits VerticalLayout {
                 VerticalLayout { alignment: center; Icon { source: root.account.open ? Icons.pan-down : Icons.pan-end; } }
                 DimLabel { text: root.account.title; font-weight: 700; font-size: Theme.small; horizontal-stretch: 1; min-width: 0px; }
             }
-            Tooltip { text: @markdown("\{"Expand or collapse " + root.account.title}"); }
+            TipLayer { tip: "Expand or collapse " + root.account.title; }
         }
         if root.account.can-browse: ToolButton {
             text: "Browse…";
@@ -257,13 +252,7 @@ component TaskRow inherits Rectangle {
                 accessible-role: button;
                 accessible-label: "Open \{root.task.title}";
                 accessible-action-default => { Side.open-task(root.index); }
-                keys := FocusScope {
-                    focus-on-click: false;
-                    key-pressed(event) => {
-                        if (event.text == Key.Return || event.text == " ") { Side.open-task(root.index); return accept; }
-                        reject
-                    }
-                }
+                keys := ClickKeys { clicked => { Side.open-task(root.index); } }
                 VerticalLayout {
                     padding: 3px;
                     HorizontalLayout {
@@ -316,7 +305,7 @@ component TaskRow inherits Rectangle {
             }
         }
     }
-    if root.task.reason != "": Tooltip { text: @markdown("\{root.task.reason}"); }
+    TipLayer { tip: root.task.reason; }
 }
 
 export component TasksPanel inherits VerticalLayout {
@@ -331,12 +320,12 @@ export component TasksPanel inherits VerticalLayout {
         vertical-stretch: 0;
         min-width: 0px;
     }
-    if Side.lists-visible: ComboBox {
+    if Side.lists-visible: Choice {
         model: Side.lists;
+        tip: "Show all tasks or choose a list";
         current-index <=> Side.list;
-        accessible-label: "Show all tasks or choose a list";
+        label: "Show all tasks or choose a list";
         selected => { Side.pick-list(self.current-index); }
-        Tooltip { text: @markdown("Show all tasks or choose a list"); }
     }
     DimLabel { text: Side.destination; font-size: Theme.small; wrap: word-wrap; vertical-stretch: 0; }
     entry := LineEdit {

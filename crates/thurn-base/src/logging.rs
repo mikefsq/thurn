@@ -321,7 +321,7 @@ impl log::Log for FileLog {
             return;
         }
         let text = format_record(r, REDACT.load(Ordering::Relaxed), &self.accounts);
-        let line = format!("{} {:<5} {}: {}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), diagnostic(r.target()), text);
+        let line = format!("{} {:<5} {}: {}\n", jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), diagnostic(r.target()), text);
         let Ok(mut g) = self.out.lock() else { return };
         if g.1 + line.len() as u64 > MAX {
             let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));

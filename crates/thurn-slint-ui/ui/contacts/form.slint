@@ -62,15 +62,18 @@ component Value inherits HorizontalLayout {
             tip: root.kind == "ADR" ? "Street (\" / \" between lines)" : "";
             text <=> root.entry.value;
         }
-        if root.kind == "ADR": HorizontalLayout {
+        if root.kind == "ADR": VerticalLayout {
             spacing: 4px;
-            Field { placeholder-text: "City"; tip: ""; text <=> root.entry.city; }
-            Field { placeholder-text: "State"; tip: ""; text <=> root.entry.region; }
-        }
-        if root.kind == "ADR": HorizontalLayout {
-            spacing: 4px;
-            Field { placeholder-text: "ZIP"; tip: ""; text <=> root.entry.code; }
-            Field { placeholder-text: "Country"; tip: ""; text <=> root.entry.country; }
+            HorizontalLayout {
+                spacing: 4px;
+                Field { placeholder-text: "City"; tip: ""; text <=> root.entry.city; }
+                Field { placeholder-text: "State"; tip: ""; text <=> root.entry.region; }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                Field { placeholder-text: "ZIP"; tip: ""; text <=> root.entry.code; }
+                Field { placeholder-text: "Country"; tip: ""; text <=> root.entry.country; }
+            }
         }
     }
     VerticalLayout {
@@ -158,15 +161,18 @@ export component PersonForm inherits VerticalLayout {
                 clicked => { Form.names-open = !Form.names-open; }
             }
         }
-        if Form.names-open: HorizontalLayout {
-            spacing: 12px;
-            Field { name: "nickname"; placeholder-text: "Nickname"; text <=> Form.card.nickname; }
-            Field { placeholder-text: "Maiden name"; text <=> Form.card.maiden; }
-        }
-        if Form.names-open: HorizontalLayout {
-            spacing: 12px;
-            Field { placeholder-text: "Phonetic first name"; text <=> Form.card.phonetic-first; }
-            Field { placeholder-text: "Phonetic last name"; text <=> Form.card.phonetic-last; }
+        if Form.names-open: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 12px;
+                Field { name: "nickname"; placeholder-text: "Nickname"; text <=> Form.card.nickname; }
+                Field { placeholder-text: "Maiden name"; text <=> Form.card.maiden; }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Field { placeholder-text: "Phonetic first name"; text <=> Form.card.phonetic-first; }
+                Field { placeholder-text: "Phonetic last name"; text <=> Form.card.phonetic-last; }
+            }
         }
     }
     for section[s] in Form.sections: VerticalLayout {

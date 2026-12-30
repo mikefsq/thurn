@@ -1,5 +1,5 @@
 import { ScrollView, LineEdit, Button, ComboBox, Palette } from "std-widgets.slint";
-import { Theme, Label, ToolButton, Line } from "../common/widgets.slint";
+import { Theme, Label, ToolButton, Line, PopupFrame, TipLayer } from "../common/widgets.slint";
 import { EmojiChooser } from "rich-emoji.slint";
 
 /// Click target over a painted button. The signed URL stays in the draft manifest.
@@ -135,12 +135,15 @@ export component RichToolbar inherits Rectangle {
                     selected => { RichText.act("size", self.current-index); }
                 }
             }
-            Tooltip { text: @markdown("Text size"); }
+            TipLayer { tip: "Text size"; }
         }
         Line { vertical: true; }
-        if !root.tight: ToolButton { text: "• List"; clicked => { RichText.act("bullets", ""); } }
-        if !root.tight: ToolButton { text: "1. List"; clicked => { RichText.act("numbers", ""); } }
-        if !root.tight: ToolButton { text: "❝ Quote"; tip: "Quote level: " + @keys(Control + "'").to-string() + " more, " + @keys(Control + Alt + "'").to-string() + " less"; clicked => { RichText.act("quote", ""); } }
+        if !root.tight: HorizontalLayout {
+            spacing: 2px;
+            ToolButton { text: "• List"; clicked => { RichText.act("bullets", ""); } }
+            ToolButton { text: "1. List"; clicked => { RichText.act("numbers", ""); } }
+            ToolButton { text: "❝ Quote"; tip: "Quote level: " + @keys(Control + "'").to-string() + " more, " + @keys(Control + Alt + "'").to-string() + " less"; clicked => { RichText.act("quote", ""); } }
+        }
         link := ToolButton {
             text: "Link…";
             clicked => { popup.show(); }
@@ -148,11 +151,7 @@ export component RichToolbar inherits Rectangle {
                 x: 0px;
                 y: link.height;
                 close-policy: close-on-click-outside;
-                Rectangle {
-                    background: Theme.background;
-                    border-color: Theme.line;
-                    border-width: 1px;
-                    border-radius: Theme.radius;
+                PopupFrame {
                     HorizontalLayout {
                         padding: 6px;
                         spacing: 6px;

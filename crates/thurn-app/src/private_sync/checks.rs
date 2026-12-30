@@ -220,7 +220,7 @@ pub(super) fn size(n: u64) -> String {
 }
 pub(super) fn date(t: i64) -> Result<String> {
     Ok(jiff::Timestamp::from_second(t)?
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%b %-d, %Y at %H:%M:%S %Z")
         .to_string())
 }

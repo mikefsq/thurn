@@ -6,7 +6,7 @@ pub use crate::model::checks::Tone;
 pub use crate::config::protection::{DEFAULT_KEYSERVER, EncryptPolicy, Protocol, Security};
 use anyhow::{Context as _, Result, anyhow};
 use gpgme::{Context, Protocol as GProto, SignatureSummary, Validity};
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
 
 fn gpgme(p: Protocol) -> GProto {
     match p {
@@ -327,7 +327,7 @@ fn decrypt(p: Protocol, cipher: &[u8], report: &mut Report) -> Result<(Vec<SigIn
 
 /// Decoded content of a single MIME entity (headers + body).
 fn entity_content(entity: &[u8]) -> Vec<u8> {
-    MessageParser::default().parse(entity).and_then(|m| m.parts.first().map(|p| p.contents().to_vec())).unwrap_or_default()
+    MessageParser::default().parse(entity).and_then(|m| Some(thurn_render::mime::contents(&m.root_part()).into_owned())).unwrap_or_default()
 }
 
 fn from_addr(raw: &[u8]) -> Option<String> {
@@ -450,7 +450,7 @@ fn unwrap(outer: &[u8], entity: &[u8], report: &mut Report, depth: u8) -> Option
             }
         }
         ("text", "plain") if depth == 0 => {
-            let text = MessageParser::default().parse(entity)?.body_text(0)?.into_owned();
+            let text = MessageParser::default().parse(entity)?.text_bodies().next()?.into_owned();
             let (sigs, plain, encrypted) = if text.contains("-----BEGIN PGP MESSAGE-----") {
                 report.inline = true;
                 report.encrypted = Some(Protocol::Pgp);

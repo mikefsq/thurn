@@ -6,6 +6,7 @@ pub mod blitz;
 pub mod browser;
 mod css;
 pub mod links;
+pub mod mime;
 mod plain;
 
 /// A bounded, single-line version of the first body text for mailbox rows.
@@ -27,7 +28,7 @@ fn excerpt_preserves_unicode_and_skips_quoted_text() {
 
 pub use links::Link;
 use html2text::render::RichAnnotation;
-use mail_parser::{MessageParser, MimeHeaders, PartType};
+use mail_parser::{MessagePart, MessageParser};
 
 /// Style or link annotation for a rendered text span.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,19 +194,15 @@ pub fn bodies(raw: &[u8]) -> Bodies {
 }
 
 pub fn parsed_bodies(msg: &mail_parser::Message) -> Bodies {
-    let real = |ids: &[u32], sub: &str| {
-        ids.iter().find_map(|&i| {
-            let p = msg.parts.get(i as usize)?;
+    fn real<'m>(mut parts: impl Iterator<Item = MessagePart<'m>>, sub: &str) -> Option<String> {
+        parts.find_map(|p| {
             let is = p.content_type().map(|c| c.ctype().eq_ignore_ascii_case("text") && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case(sub)));
             // MIME defaults a missing Content-Type to text/plain.
             let is = is.unwrap_or(sub == "plain");
-            match (&p.body, is) {
-                (PartType::Text(t), true) | (PartType::Html(t), true) => Some(t.to_string()),
-                _ => None,
-            }
+            p.text().filter(|_| is).map(|t| t.into_owned())
         })
-    };
-    Bodies { text: real(&msg.text_body, "plain"), html: real(&msg.html_body, "html") }
+    }
+    Bodies { text: real(msg.text_body(), "plain"), html: real(mime::html_parts(msg), "html") }
 }
 
 /// Preferred body when both MIME alternatives exist.
@@ -309,23 +306,23 @@ pub fn inline_parts(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
 }
 
 pub fn parsed_inline_parts(msg: &mail_parser::Message) -> Vec<(String, String, Vec<u8>)> {
-    msg.parts
-        .iter()
+    msg.root()
+        .parts()
         .filter_map(|p| {
             let id = p.content_id()?.trim_matches(['<', '>']).to_string();
             let ct = p
                 .content_type()
                 .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")).to_ascii_lowercase())
                 .unwrap_or_else(|| "application/octet-stream".into());
-            Some((id, ct, p.contents().to_vec()))
+            Some((id, ct, mime::contents(&p).into_owned()))
         })
         .collect()
 }
 
 /// Display names and addresses as a comma-separated header.
-pub fn address_list(a: Option<&mail_parser::Address>) -> String {
+pub fn address_list(a: Option<mail_parser::AddressList>) -> String {
         a.map(|a| {
-            a.iter()
+            a.mailboxes()
                 .map(|x| match (x.name(), x.address()) {
                     (Some(n), Some(e)) => format!("{n} <{e}>"),
                     (n, e) => n.or(e).unwrap_or("").to_string(),

@@ -74,12 +74,15 @@ export component SchedulePanel inherits VerticalLayout {
                     clicked => { root.run("week", 1); }
                 }
             }
-            if root.view.options.length > 0 && !root.view.event: Label { text: "Duration"; font-size: Theme.small; }
-            if root.view.options.length > 0 && !root.view.event: Choice {
-                label: "Work duration";
-                model: root.view.options;
-                index: root.view.option;
-                picked(i) => { root.run("option", i); }
+            if root.view.options.length > 0 && !root.view.event: VerticalLayout {
+                spacing: 8px;
+                Label { text: "Duration"; font-size: Theme.small; }
+                Choice {
+                    label: "Work duration";
+                    model: root.view.options;
+                    index: root.view.option;
+                    picked(i) => { root.run("option", i); }
+                }
             }
             if !root.view.event && root.view.option == 4: SpinBox {
                 minimum: 1;
@@ -93,28 +96,37 @@ export component SchedulePanel inherits VerticalLayout {
                 tip: "Use this duration when planning or dragging this task onto the calendar";
                 clicked => { root.run("estimate", 0); }
             }
-            if root.view.days.length > 0: Label { text: "Day"; font-size: Theme.small; }
-            if root.view.days.length > 0: Choice {
-                label: "Work day";
-                model: root.view.days;
-                index: root.view.day;
-                picked(i) => { root.run("day", i); }
+            if root.view.days.length > 0: VerticalLayout {
+                spacing: 8px;
+                Label { text: "Day"; font-size: Theme.small; }
+                Choice {
+                    label: "Work day";
+                    model: root.view.days;
+                    index: root.view.day;
+                    picked(i) => { root.run("day", i); }
+                }
             }
             if root.view.detail != "": Note { text: root.view.detail; }
-            if root.view.choices.length > 0: Label { text: root.view.event ? "Event" : "Work time"; font-size: Theme.small; }
-            if root.view.choices.length > 0: Choice {
-                label: root.view.event ? "Calendar event" : "Work time";
-                model: root.view.choices;
-                index: root.view.choice;
-                tip: root.view.choices[root.view.choice];
-                picked(i) => { root.run("choice", i); }
+            if root.view.choices.length > 0: VerticalLayout {
+                spacing: 8px;
+                Label { text: root.view.event ? "Event" : "Work time"; font-size: Theme.small; }
+                Choice {
+                    label: root.view.event ? "Calendar event" : "Work time";
+                    model: root.view.choices;
+                    index: root.view.choice;
+                    tip: root.view.choices[root.view.choice];
+                    picked(i) => { root.run("choice", i); }
+                }
             }
-            if root.view.options.length > 0 && root.view.event: Label { text: "Deadline"; font-size: Theme.small; }
-            if root.view.options.length > 0 && root.view.event: Choice {
-                label: "Deadline relative to event";
-                model: root.view.options;
-                index: root.view.option;
-                picked(i) => { root.run("option", i); }
+            if root.view.options.length > 0 && root.view.event: VerticalLayout {
+                spacing: 8px;
+                Label { text: "Deadline"; font-size: Theme.small; }
+                Choice {
+                    label: "Deadline relative to event";
+                    model: root.view.options;
+                    index: root.view.option;
+                    picked(i) => { root.run("option", i); }
+                }
             }
             if root.view.event && root.view.choices.length > 0: Check {
                 text: "Follow event changes";

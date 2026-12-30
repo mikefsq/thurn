@@ -347,7 +347,7 @@ fn render_message(
         ));
     }
     // Ciphertext cannot supply attachment metadata before decryption.
-    for (a, item) in msg.attachments().filter(|a| !locked && !a.is_content_type("message", "external-body")).zip(mime.attachments(&msg)) {
+    for (a, item) in thurn_render::mime::attachments(&msg).filter(|a| !locked && !a.is_content_type("message", "external-body")).zip(mime.attachments(&msg)) {
         let name = clean(a.attachment_name().unwrap_or("(unnamed)"));
         let is_invite = a.is_content_type("text", "calendar") || name.to_ascii_lowercase().ends_with(".ics");
         let note = if is_invite { "  — calendar invite, queued for your calendar (not answered)" } else { "" };

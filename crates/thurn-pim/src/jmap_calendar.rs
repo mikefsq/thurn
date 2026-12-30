@@ -604,7 +604,7 @@ fn event_data(root: &Component) -> Result<Value> {
                 include_ical_components: false,
                 return_first: false,
             },
-        );
+        )?;
     let mut group = serde_json::to_value(group.0)?;
     let entries = group["entries"]
         .as_array_mut()

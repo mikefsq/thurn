@@ -68,7 +68,7 @@ pub struct Form {
 
 fn date_label(f: &Field, reminder: bool, twelve: bool) -> SharedString {
     if f.mixed && !f.touched { return "Mixed · unchanged".into(); }
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     match shown_date(&f.text, reminder) {
         None => "Choose date…".into(),
         Some(TaskDate::Day(day)) => dates::relative(day, today).into(),
@@ -232,7 +232,7 @@ impl Form {
             skip_missed: self.from_done == 2,
             planning,
             organize,
-        }.actions(|key| self.value(key), jiff::Zoned::now().date())
+        }.actions(|key| self.value(key), jiff::ZonedDateTime::now().date())
     }
 
     /// What the chosen list supports. Fills the parents too.
@@ -358,7 +358,7 @@ impl Form {
         if days > 0 {
             let flow = cal::Workflow { repeat_days: days, from_completion: self.from_done == 1, skip_missed: self.from_done == 2, ..Default::default() };
             let dates = ["Planned", "Deadline", "Start"].map(|k| self.fields[k].text.as_str());
-            v.preview = repeat_preview(&flow, dates, jiff::Zoned::now().date()).unwrap_or_else(|_| "Check repeat dates.".into()).into();
+            v.preview = repeat_preview(&flow, dates, jiff::ZonedDateTime::now().date()).unwrap_or_else(|_| "Check repeat dates.".into()).into();
         }
         v
     }
@@ -388,7 +388,7 @@ pub(super) fn wire(w: &Rc<TaskWindow>, e: TaskEditor<'_>) {
     });
     on!(on_schedule, |w, action, index| w.schedule_action(&action, index));
     on!(on_quick_date, |w, field, days| {
-        if let Ok(day) = jiff::Zoned::now().date().checked_add(days.days()) {
+        if let Ok(day) = jiff::ZonedDateTime::now().date().checked_add(days.days()) {
             w.change(|f| { f.set(&field, &day.to_string()); });
         }
     });
@@ -573,7 +573,7 @@ impl TaskWindow {
         self.pick(at, name, initial, timed, move |d| {
             let Some(w) = weak.upgrade() else { return };
             let value = if name == "Reminder" && let Some(TaskDate::Time { local, .. }) = d {
-                let Ok(z) = local.to_zoned(TimeZone::system()) else { return w.say("Choose a valid local time.") };
+                let Ok(z) = local.to_zoned_datetime(TimeZone::system()) else { return w.say("Choose a valid local time.") };
                 if z.datetime() != local { return w.say("This local time does not exist."); }
                 z.timestamp().to_string()
             } else {
@@ -780,7 +780,7 @@ impl TaskWindow {
         let mut activity: Vec<SharedString> = vec![];
         if let Some(r) = first.filter(|_| !multi) {
             if let Some(rule) = &r.task.repeat_rule { lines.push(note(&format!("Series · {}", cal::describe_rule(rule)))); }
-            if let Some(dates) = r.task.series_dates(jiff::Zoned::now().date()) {
+            if let Some(dates) = r.task.series_dates(jiff::ZonedDateTime::now().date()) {
                 if !dates.is_empty() {
                     lines.push(note(&format!("Next dates · {}", dates.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))));
                 }
@@ -789,7 +789,7 @@ impl TaskWindow {
             }
             lines.extend(r.task.exceptions.iter().take(8).map(|e| note(e)));
             if r.task.exceptions.len() > 8 { lines.push(note("More exceptions in the provider’s task editor.")); }
-            let date = |t: Timestamp| t.to_zoned(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string();
+            let date = |t: Timestamp| t.to_zoned_datetime(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string();
             if let Some(at) = r.task.modified { activity.push(format!("Task timestamp · {}", date(at)).into()); }
             activity.extend(r.task.activity.iter().take(10).map(|(time, action)| format!("{action} · {}", date(*time)).into()));
         }
@@ -968,7 +968,7 @@ impl TaskWindow {
             } else if let Some(tag) = view.strip_prefix("tag:") && form.fields["Tags"].enabled {
                 form.set_tags(tag);
             } else if view == "Today" {
-                form.set("Planned", &jiff::Zoned::now().date().to_string());
+                form.set("Planned", &jiff::ZonedDateTime::now().date().to_string());
             }
         }
         let scheduling = multi || ["Start", "Reminder", "Priority"].iter().any(|name| !form.fields[*name].text.is_empty());

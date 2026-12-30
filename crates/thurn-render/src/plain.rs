@@ -161,7 +161,7 @@ fn strip_markup(input: &str) -> Cow<'_, str> {
     let mut bytes = Vec::with_capacity(input.len());
     let mut rewriter = HtmlRewriter::new(settings, |chunk: &[u8]| bytes.extend_from_slice(chunk));
     if rewriter.write(input.as_bytes()).and_then(|()| rewriter.end()).is_err() {
-        return Cow::Owned(mail_parser::decoders::html::html_to_text(input));
+        return Cow::Owned(mail_parser::html_to_text(input));
     }
     if bytes == input.as_bytes() {
         return Cow::Borrowed(input);

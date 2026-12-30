@@ -1,5 +1,5 @@
 import { Button, ComboBox, ListView, ScrollView } from "std-widgets.slint";
-import { AppWindow, ButtonRow, DimLabel, Icon, Icons, Label, SearchField, Splitter, Theme, ToolButton } from "../common/widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Icon, Icons, Label, SearchField, Splitter, Theme, ToolButton, TipButton, TipLayer } from "../common/widgets.slint";
 import { AddressList } from "../common/address-field.slint";
 import { Contacts, Page, PersonKind } from "state.slint";
 import { PersonForm } from "form.slint";
@@ -80,7 +80,7 @@ component Books inherits VerticalLayout {
                 cursor: scope.has-focus && i == Contacts.book;
                 pressed => { scope.focus(); Contacts.pick-book(i); }
                 activated => { Contacts.pick-book(i); }
-                Tooltip { text: @markdown("\{book.name} \{book.detail}"); }
+                TipLayer { tip: "\{book.name} \{book.detail}"; }
             }
         }
     }
@@ -173,11 +173,11 @@ component Details inherits VerticalLayout {
         }
         if Contacts.show-write: VerticalLayout {
             alignment: start;
-            Button {
+            TipButton {
                 text: "Write";
+                tip: Contacts.write-tip;
                 enabled: Contacts.can-write;
                 clicked => { Contacts.write(); }
-                Tooltip { text: @markdown("\{Contacts.write-tip}"); }
             }
         }
     }
@@ -221,8 +221,11 @@ component Details inherits VerticalLayout {
     if Contacts.page != Page.none: ButtonRow {
         spacing: 6px;
         if Contacts.page == Page.collected: Button { text: "Save as Contact…"; clicked => { Contacts.save-collected(); } }
-        if root.editable: Button { text: "Revert"; clicked => { Contacts.release += 1; Contacts.revert(); } }
-        if root.editable: Button { text: "Save"; primary: true; clicked => { Contacts.save(); } }
+        if root.editable: HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Revert"; clicked => { Contacts.release += 1; Contacts.revert(); } }
+            Button { text: "Save"; primary: true; clicked => { Contacts.save(); } }
+        }
     }
 }
 
@@ -232,11 +235,14 @@ component Toolbar inherits HorizontalLayout {
     vertical-stretch: 0;
     Button { text: "New Contact"; clicked => { Contacts.new-contact(); } }
     if !root.compact && Contacts.can-list: Button { text: "New List"; clicked => { Contacts.new-list(); } }
-    if !root.compact: Button { text: "Import…"; clicked => { Contacts.import-file(); } }
-    if !root.compact: Button {
-        text: "Export…";
-        clicked => { Contacts.export-book(); }
-        Tooltip { text: @markdown("Save all cached contacts in the selected address book as a vCard file"); }
+    if !root.compact: HorizontalLayout {
+        spacing: 6px;
+        Button { text: "Import…"; clicked => { Contacts.import-file(); } }
+        TipButton {
+            text: "Export…";
+            tip: "Save all cached contacts in the selected address book as a vCard file";
+            clicked => { Contacts.export-book(); }
+        }
     }
     if root.compact: Rectangle {
         horizontal-stretch: 0;
@@ -258,11 +264,11 @@ component Toolbar inherits HorizontalLayout {
             }
         }
     }
-    Button {
+    TipButton {
         text: Contacts.delete-text;
+        tip: "Delete the contact, or remove collected addresses from the list (Delete key)";
         enabled: Contacts.can-delete;
         clicked => { Contacts.delete(); }
-        Tooltip { text: @markdown("Delete the contact, or remove collected addresses from the list (Delete key)"); }
     }
     search := SearchField {
         placeholder: "Search names, addresses, organizations";

@@ -16,7 +16,7 @@ test-support = ["thurn-mail/test-support"]
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-calcard-next = "3.0.1"
+calcard-next = "4.0.0"
 jiff.workspace = true
 jmap-client = { version = "0.4.5", default-features = false, features = ["async", "aws-lc-rs"] }
 log = { workspace = true, features = ["kv"] }
@@ -40,7 +40,7 @@ toml_edit = "0.25.21"
 uuid = { version = "1", features = ["v4", "v5"] }
 
 [dev-dependencies]
-rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "functions"] }
 thurn-mail = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true

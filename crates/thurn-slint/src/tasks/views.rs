@@ -201,7 +201,7 @@ impl Editor {
                 "Fill or remove empty rules and groups."
             }.into());
         }
-        let hits = v.hits(&m, &p, jiff::Zoned::now().date(), &v.query.to_lowercase());
+        let hits = v.hits(&m, &p, jiff::ZonedDateTime::now().date(), &v.query.to_lowercase());
         let mut lines = vec![format!("{} matching tasks", hits.len())];
         let groups = v.groups(&m, &p, &hits, v.sort);
         lines.extend(groups.iter().flat_map(|(_, title, rows)| rows.iter().map(move |&i| (title, i))).take(3).map(|(title, i)| {

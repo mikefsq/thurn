@@ -23,7 +23,7 @@ fn mime_for_graph(built: &Built) -> Result<Vec<u8>> {
     let m = MessageParser::default().parse_headers(&built.message[..]).ok_or_else(|| anyhow::anyhow!("the built message can't be read back"))?;
     let mut named: Vec<String> = vec![];
     for a in [m.to(), m.cc()].into_iter().flatten() {
-        named.extend(a.iter().filter_map(|x| x.address()).map(lower));
+        named.extend(a.mailboxes().filter_map(|x| x.address()).map(lower));
     }
     let going: Vec<String> = built.recipients.iter().map(|r| lower(r)).collect();
     if let Some(stray) = named.iter().find(|n| !going.contains(n)) {

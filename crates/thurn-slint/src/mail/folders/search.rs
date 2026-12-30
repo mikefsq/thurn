@@ -190,7 +190,7 @@ fn ask_date(gui: &Gui, term: &str) {
     let q = text(gui);
     let typed = q.get(state(gui).search.range.borrow().clone())
         .and_then(|token| token.split_once(':')?.1.trim_matches('"').parse::<jiff::civil::Date>().ok());
-    let day = typed.unwrap_or_else(|| jiff::Zoned::now().date());
+    let day = typed.unwrap_or_else(|| jiff::ZonedDateTime::now().date());
     bridge(gui, |f| {
         f.set_date_mode(match term { "after:" => 1, "before:" => 2, _ => 0 });
         f.set_year(day.year().into());

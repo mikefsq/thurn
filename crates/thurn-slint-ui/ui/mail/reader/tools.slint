@@ -1,4 +1,4 @@
-import { Theme, Icons, Label, DimLabel, Line, ToolButton, Cmd } from "../../common/widgets.slint";
+import { Theme, Icons, Label, DimLabel, Line, ToolButton, Cmd, TipLayer } from "../../common/widgets.slint";
 import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Reader } from "state.slint";
 import { Row, Card, LinkCard, SelectLine } from "parts.slint";
@@ -24,10 +24,14 @@ export component Tools inherits HorizontalLayout {
         clip: true;
         HorizontalLayout {
             ViewButton { text: "Text"; view: "text"; tip: "Read the plain text used for replies, converted from HTML when needed"; }
-            if Reader.has-clean: Line { vertical: true; }
-            if Reader.has-clean: ViewButton { text: Reader.clean-label; view: "clean"; tip: "Keep links and basic formatting using Thurn’s reading style"; }
-            if Reader.has-original: Line { vertical: true; }
-            if Reader.has-original: ViewButton { text: "Original"; view: "original"; tip: "Keep the sender’s layout and styling with remote content blocked"; }
+            if Reader.has-clean: HorizontalLayout {
+                Line { vertical: true; }
+                ViewButton { text: Reader.clean-label; view: "clean"; tip: "Keep links and basic formatting using Thurn’s reading style"; }
+            }
+            if Reader.has-original: HorizontalLayout {
+                Line { vertical: true; }
+                ViewButton { text: "Original"; view: "original"; tip: "Keep the sender’s layout and styling with remote content blocked"; }
+            }
         }
     }
     if Reader.has-colors: ToolButton {
@@ -122,7 +126,7 @@ export component Tools inherits HorizontalLayout {
                             horizontal-stretch: 0;
                             if way.email: Rectangle {
                                 HorizontalLayout { Button { text: "Draft Email…"; clicked => { Reader.draft-unsubscribe(i); why-not.close(); } } }
-                                Tooltip { text: @markdown("Draft an unsubscribe request for review"); }
+                                TipLayer { tip: "Draft an unsubscribe request for review"; }
                             }
                             if !way.email: Button { text: "Copy Address"; clicked => { Reader.copy-text(way.target); why-not.close(); } }
                         }

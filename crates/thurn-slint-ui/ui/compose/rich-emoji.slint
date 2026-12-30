@@ -1,5 +1,5 @@
 import { LineEdit, ListView } from "std-widgets.slint";
-import { Theme, Label, ToolButton } from "../common/widgets.slint";
+import { Theme, Label, PopupFrame, ToolButton } from "../common/widgets.slint";
 
 component GroupButton inherits ToolButton {
     in property <string> sign;
@@ -9,7 +9,7 @@ component GroupButton inherits ToolButton {
 }
 
 /// Search field, groups and grid. Arrows move in the grid while typing goes to the search.
-export component EmojiChooser inherits Rectangle {
+export component EmojiChooser inherits PopupFrame {
     pure callback find(group: int, search: string) -> [string];
     pure callback name(emoji: string) -> string;
     callback chosen(emoji: string);
@@ -34,10 +34,6 @@ export component EmojiChooser inherits Rectangle {
         go(0);
     }
 
-    background: Theme.background;
-    border-color: Theme.line;
-    border-width: 1px;
-    border-radius: Theme.radius;
     accessible-role: groupbox;
     accessible-label: "Insert Emoji";
     init => { search.focus(); }

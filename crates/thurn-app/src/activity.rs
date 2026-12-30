@@ -6,7 +6,7 @@ pub enum Service { Mail, Calendar, Tasks, Contacts, Downloads, ClamAV }
 
 #[derive(Clone)]
 pub struct Entry {
-    pub at: jiff::Zoned,
+    pub at: jiff::ZonedDateTime,
     pub text: String,
     pub error: bool,
     pub scope: Option<(String, Service)>,
@@ -18,7 +18,7 @@ pub struct Entry {
 
 impl Entry {
     fn new(text: String, error: bool) -> Self {
-        Self { at: jiff::Zoned::now(), text, error, scope: None, count: 1, last_ok: None, retry: None, progress: None }
+        Self { at: jiff::ZonedDateTime::now(), text, error, scope: None, count: 1, last_ok: None, retry: None, progress: None }
     }
 
     pub fn scoped(mut self, key: String, service: Service) -> Self {

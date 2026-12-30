@@ -4,7 +4,7 @@
 EAPI=8
 
 # Keep in sync with workspace.package.rust-version in Cargo.toml.
-RUST_MIN_VER="1.96.0"
+RUST_MIN_VER="1.98.0"
 
 inherit cargo cmake desktop git-r3 xdg
 

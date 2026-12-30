@@ -1,4 +1,4 @@
-import { Theme, Icons, Icon, Label, DimLabel, ToolButton, CmdButton, Line, Banner, Tone } from "../../common/widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel, ToolButton, CmdButton, Line, Banner, Tone, TipLayer } from "../../common/widgets.slint";
 import { Button, LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
 import { Reader } from "state.slint";
 import { SelectLine, Fold, Card } from "parts.slint";
@@ -23,7 +23,7 @@ export component Header inherits VerticalLayout {
                 border-radius: 18px;
                 clip: true;
                 Image { width: 100%; height: 100%; source: Reader.logo; accessible-label: Reader.logo-tip; }
-                Tooltip { text: @markdown("\{Reader.logo-tip}"); }
+                TipLayer { tip: Reader.logo-tip; }
             }
         }
         VerticalLayout {
@@ -72,7 +72,7 @@ export component Header inherits VerticalLayout {
                         Rectangle { width: 4px; background: Reader.account-color; }
                         Label { text: Reader.account; max-width: Theme.font * 18; accessible-role: none; }
                     }
-                    Tooltip { text: @markdown("Account: \{Reader.account}"); }
+                    TipLayer { tip: "Account: \{Reader.account}"; }
                 }
             }
         }
@@ -170,7 +170,7 @@ export component Banners inherits VerticalLayout {
                 }
             }
         }
-        if Reader.scan.tip != "": Tooltip { text: @markdown("\{Reader.scan.tip}"); }
+        TipLayer { tip: Reader.scan.tip; }
     }
 }
 
@@ -182,7 +182,7 @@ component InviteButton inherits Rectangle {
     callback clicked;
     horizontal-stretch: 0;
     HorizontalLayout { Button { text: root.text; primary: root.primary; enabled: root.enabled; clicked => { root.clicked(); } } }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 export component InviteBar inherits Rectangle {
@@ -216,7 +216,7 @@ export component InviteBar inherits Rectangle {
                         selected => { Reader.calendar-picked(self.current-index); }
                     }
                 }
-                Tooltip { text: @markdown("Calendar for this invitation"); }
+                TipLayer { tip: "Calendar for this invitation"; }
             }
             InviteButton {
                 text: Reader.invite.primary;

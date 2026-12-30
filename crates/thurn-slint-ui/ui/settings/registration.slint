@@ -1,5 +1,5 @@
 import { Button } from "std-widgets.slint";
-import { DimLabel, Label, Theme } from "../common/widgets.slint";
+import { DimLabel, Label, Theme, ClickKeys } from "../common/widgets.slint";
 import { Check, Form, Row, SecretRow, TextRow } from "form.slint";
 import { OAuthProvider } from "account-data.slint";
 
@@ -44,13 +44,7 @@ export component Link inherits Rectangle {
     accessible-action-default => { clicked(); }
     vertical-stretch: 0;
     horizontal-stretch: 0;
-    focus := FocusScope {
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
-            reject
-        }
-    }
+    focus := ClickKeys { clicked => { root.clicked(); } }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     HorizontalLayout { Label { text: root.text; color: Theme.accent; } }
     Rectangle {

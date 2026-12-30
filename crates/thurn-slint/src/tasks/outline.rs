@@ -448,7 +448,7 @@ impl TaskWindow {
         }
         let m = self.model();
         let view = self.prefs.borrow().view.clone();
-        let day = jiff::Zoned::now().date();
+        let day = jiff::ZonedDateTime::now().date();
         let query = text.trim().to_lowercase();
         self.clear_planner();
         self.month_grid();

@@ -1,6 +1,7 @@
 //! Mail values shared by the store and the layers above it.
 use crate::maildir::{ANSWERED, FORWARDED};
 use mail_parser::MessageParser;
+use thurn_render::mime::header_raw;
 pub use thurn_base::flag::FlagColor;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,7 +69,8 @@ impl Priority {
     }
 
     pub(crate) fn from_message(m: &mail_parser::Message<'_>) -> Self {
-        Self::from_fields(m.header_raw("X-Priority"), m.header_raw("Importance"), m.header_raw("Priority"))
+        let get = |name| header_raw(m, name);
+        Self::from_fields(get("X-Priority"), get("Importance"), get("Priority"))
     }
 
     pub fn from_fields(x: Option<&str>, importance: Option<&str>, priority: Option<&str>) -> Self {
@@ -121,15 +123,15 @@ impl DraftSchedule {
 
 pub fn draft_schedule(raw: &[u8]) -> Option<DraftSchedule> {
     let msg = MessageParser::default().parse_headers(raw)?;
-    let at = msg.header_raw(SEND_AT_HEADER)?.trim().parse().ok()?;
-    if msg.header_raw(SECURITY_HEADER).is_some_and(|s| !s.trim().is_empty()) {
+    let at = header_raw(&msg, SEND_AT_HEADER)?.trim().parse().ok()?;
+    if header_raw(&msg, SECURITY_HEADER).is_some_and(|s| !s.trim().is_empty()) {
         Some(DraftSchedule::Scheduled(at))
     } else {
         Some(DraftSchedule::NeedsReview)
     }
 }
 
-pub(crate) fn addr_from(a: &mail_parser::Addr) -> Option<Addr> {
+pub(crate) fn addr_from(a: mail_parser::Mailbox) -> Option<Addr> {
     let email = a.address()?.trim().to_string();
     if !email.contains('@') || email.chars().any(char::is_control) {
         return None;
@@ -141,8 +143,8 @@ pub fn single_line(value: &str) -> String {
     value.replace(char::is_control, " ")
 }
 
-pub fn addrs(a: Option<&mail_parser::Address>) -> Vec<Addr> {
-    a.map(|a| a.iter().filter_map(addr_from).collect()).unwrap_or_default()
+pub fn addrs(a: Option<mail_parser::AddressList>) -> Vec<Addr> {
+    a.map(|a| a.mailboxes().filter_map(addr_from).collect()).unwrap_or_default()
 }
 
 /// Accept both bare mailboxes and display-name addresses.

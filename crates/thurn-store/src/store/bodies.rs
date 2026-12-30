@@ -193,11 +193,9 @@ impl Store {
                 self.db.prepare_cached("UPDATE messages SET priority=?2 WHERE id=?1 AND priority=0")?
                     .execute(params![id, priority as i8])?;
             }
-            for i in 0..msg.text_body_count() {
-                if let Some(t) = msg.body_text(i) {
-                    body.push_str(&t);
-                    body.push('\n');
-                }
+            for t in msg.text_bodies() {
+                body.push_str(&t);
+                body.push('\n');
             }
             truncate_utf8(&mut body, INDEX_TEXT_LIMIT);
             if let Some(parent) = sent_actions::direct_parent(&msg) {

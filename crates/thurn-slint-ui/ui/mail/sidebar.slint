@@ -1,5 +1,5 @@
 import { Button, ComboBox, ScrollView } from "std-widgets.slint";
-import { Theme, Cmd, Label, DimLabel, Title, Icons, Line, ToolButton, SearchField } from "../common/widgets.slint";
+import { Theme, Cmd, Label, DimLabel, Title, Icons, Line, ToolButton, SearchField, TipLayer, ClickKeys } from "../common/widgets.slint";
 
 export struct Day { label: string, name: string, other: bool, today: bool, chosen: bool }
 /// Event, task, person or message. `card` adds the contact card button.
@@ -113,14 +113,7 @@ component Entry inherits Rectangle {
     accessible-label: item.title;
     accessible-enabled: item.enabled;
     accessible-action-default => { root.clicked(); }
-    scope := FocusScope {
-        enabled: root.item.enabled;
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
-            reject
-        }
-    }
+    scope := ClickKeys { enabled: root.item.enabled; clicked => { root.clicked(); } }
     touch := TouchArea { enabled: root.item.enabled; clicked => { root.clicked(); } }
     VerticalLayout {
         padding: 5px;
@@ -129,7 +122,7 @@ component Entry inherits Rectangle {
         Title { text: root.item.title; }
         for line in root.item.lines: DimLabel { text: line; wrap: word-wrap; overflow: clip; accessible-role: AccessibleRole.text; }
     }
-    if root.item.tip != "": Tooltip { text: @markdown("\{root.item.tip}"); }
+    TipLayer { tip: root.item.tip; }
 }
 
 export component SideBar inherits Rectangle {
@@ -177,12 +170,15 @@ export component SideBar inherits Rectangle {
                     padding-right: 10px;
                     padding-bottom: 10px;
                     spacing: 7px;
-                    if Side.tab == "calendar": Month { }
-                    if Side.tab == "calendar": ComboBox {
-                        model: Side.calendars;
-                        accessible-label: "Calendars";
-                        current-index <=> Side.calendar;
-                        selected => { Side.calendar-picked(self.current-index); }
+                    if Side.tab == "calendar": VerticalLayout {
+                        spacing: 7px;
+                        Month { }
+                        ComboBox {
+                            model: Side.calendars;
+                            accessible-label: "Calendars";
+                            current-index <=> Side.calendar;
+                            selected => { Side.calendar-picked(self.current-index); }
+                        }
                     }
                     search := SearchField {
                         property <int> grab-focus: Side.focus-search;

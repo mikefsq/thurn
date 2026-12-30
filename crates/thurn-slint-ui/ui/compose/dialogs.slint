@@ -1,5 +1,5 @@
 import { Button, ComboBox, ProgressIndicator, Date, DatePickerPopup, ListView, ScrollView, SpinBox, CheckBox } from "std-widgets.slint";
-import { AppWindow, ButtonRow, DimLabel, FieldButton, Frame, Label, Line, SearchField, Theme, Title } from "../common/widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, FieldButton, Frame, Label, Line, SearchField, Theme, Title, TipLayer } from "../common/widgets.slint";
 
 export component SendLaterDialog inherits AppWindow {
     in property <[string]> presets;
@@ -159,7 +159,7 @@ export component StoredPicker inherits AppWindow {
         spacing: 10px;
         HorizontalLayout {
             spacing: 8px;
-            Label { text: root.location; horizontal-stretch: 1; Tooltip { text: @markdown("\{root.location}"); } }
+            Label { text: root.location; horizontal-stretch: 1; TipLayer { tip: root.location; } }
             Button { text: "Refresh"; enabled: !root.loading; clicked => { root.refresh(); } }
         }
         HorizontalLayout {
@@ -200,7 +200,7 @@ export component StoredPicker inherits AppWindow {
                         enabled: root.ready;
                         toggled => { root.check(i, self.checked); }
                     }
-                    Label { text: row.name; horizontal-stretch: 1; Tooltip { text: @markdown("\{row.tip}"); } }
+                    Label { text: row.name; horizontal-stretch: 1; TipLayer { tip: row.tip; } }
                     Cell { text: row.size; width: root.size-width; horizontal-alignment: right; }
                     Cell { text: row.status; width: root.state-width; }
                     Cell { text: row.expires; width: root.date-width; }

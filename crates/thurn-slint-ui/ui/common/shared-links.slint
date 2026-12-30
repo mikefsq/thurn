@@ -1,5 +1,5 @@
 import { Button, ScrollView } from "std-widgets.slint";
-import { Icons, Label, Theme, ToolButton } from "widgets.slint";
+import { Icons, Label, Theme, ToolButton, TipLayer } from "widgets.slint";
 
 /// One linked file of a message. Rust fills it with shared_files::rows.
 export struct SharedFile {
@@ -61,14 +61,14 @@ export component SharedLinks inherits Rectangle {
                 name := Label {
                     text: file.label;
                     horizontal-stretch: 1;
-                    Tooltip { text: @markdown("\{file.tip}"); }
+                    TipLayer { tip: file.tip; }
                 }
                 Button { text: "Save & Verify…"; enabled: file.downloadable && !file.busy; clicked => { root.run(i, "save"); } }
                 if file.sent: Label {
                     text: file.status;
                     max-width: Theme.font * 16;
                     color: file.failed ? Theme.error : Theme.foreground;
-                    Tooltip { text: @markdown("\{file.status}"); }
+                    TipLayer { tip: file.status; }
                 }
                 if file.sent: FileMenu {
                     mail: true;

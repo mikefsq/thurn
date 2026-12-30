@@ -122,7 +122,7 @@ impl Page {
             return Ok(None);
         }
         if let Some(raw) = raw.filter(|_| html.is_none() && page.source.is_empty()) {
-            let text = mail_parser::decoders::html::html_to_text(&raw);
+            let text = mail_parser::html_to_text(&raw);
             Fallback { rejected: true, text, links: vec![] }.write(out)?;
             return Ok(None);
         }

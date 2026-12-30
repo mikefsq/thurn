@@ -1,5 +1,5 @@
 import { Button } from "std-widgets.slint";
-import { Label, Theme } from "../common/widgets.slint";
+import { Label, Theme, TipLayer } from "../common/widgets.slint";
 import { Check, CheckRow, ChoiceRow, Form, HelpRow, Number, NumberRow, Page, Row, Section, Tabs, TextRow } from "form.slint";
 import { TipButton } from "widgets.slint";
 import { SignaturesPage } from "signatures.slint";
@@ -41,14 +41,17 @@ component AppearancePage inherits Page {
                 }
             }
         }
-        if Platform.os == OperatingSystemType.macos: CheckRow {
-            key: "appearance.hide_menu_bar";
-            text: "Hide the menu bar inside the window";
-            tip: "The macOS menu bar stays available at the top of the screen.";
-        }
-        if Platform.os == OperatingSystemType.macos: CheckRow {
-            key: "view.unread_badge";
-            text: "Show unread count on the Dock icon and in the menu bar";
+        if Platform.os == OperatingSystemType.macos: VerticalLayout {
+            spacing: 8px;
+            CheckRow {
+                key: "appearance.hide_menu_bar";
+                text: "Hide the menu bar inside the window";
+                tip: "The macOS menu bar stays available at the top of the screen.";
+            }
+            CheckRow {
+                key: "view.unread_badge";
+                text: "Show unread count on the Dock icon and in the menu bar";
+            }
         }
         CheckRow {
             key: "view.gpu_rendering";
@@ -202,7 +205,7 @@ component PrivacyPage inherits Page {
                 alignment: start;
                 Rectangle {
                     HorizontalLayout { Label { text: General.plain-text; } }
-                    Tooltip { text: @markdown("\{General.plain}"); }
+                    TipLayer { tip: General.plain; }
                 }
                 TipButton {
                     text: General.move-text;

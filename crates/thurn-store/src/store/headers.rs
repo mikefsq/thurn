@@ -216,8 +216,8 @@ pub fn parse_header(uid: u32, raw: &[u8], internal_date: Option<i64>, size: u32,
     let refs = msg
         .as_ref()
         .map(|m| {
-            let mut v: Vec<String> = m.references().as_text_list().map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
-            if let Some(irt) = m.in_reply_to().as_text_list().and_then(|l| l.last().map(|s| s.to_string()))
+            let mut v = thurn_render::mime::text_items(m.references());
+            if let Some(irt) = m.in_reply_to().and_then(|l| l.last().map(|s| s.to_string()))
                 && !v.contains(&irt) {
                     v.push(irt);
                 }

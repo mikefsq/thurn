@@ -27,6 +27,44 @@ export component Icon inherits Image {
     accessible-role: none;
 }
 
+/// Tooltip over the whole parent. Child of a Rectangle or TouchArea. Empty tip shows none.
+export component TipLayer inherits Rectangle {
+    in property <string> tip;
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Background and border of a popup.
+export component PopupFrame inherits Rectangle {
+    background: Theme.background;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: Theme.radius;
+}
+
+/// Keyboard side of a button. Space and Enter click.
+export component ClickKeys inherits FocusScope {
+    callback clicked;
+    focus-on-click: false;
+    key-pressed(event) => {
+        if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
+        reject
+    }
+}
+
+export component StatusLabel inherits Label {
+    in property <bool> error;
+    color: error ? Theme.error : Theme.foreground;
+    wrap: word-wrap;
+    overflow: clip;
+    accessible-role: AccessibleRole.text;
+}
+
+/// Push button with a tooltip. A Tooltip put into a Button at its use pastes the whole Button there.
+export component TipButton inherits Button {
+    in property <string> tip;
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
 export component Line inherits Rectangle {
     /// Place it in a layout, which stretches the long side.
     in property <bool> vertical;
@@ -48,11 +86,20 @@ export component ToolButton inherits Rectangle {
     in property <bool> primary;
     /// Arrow after the text, for a button that opens a menu.
     in property <bool> menu;
+    /// Low button with small icon and text, for a list row. Shows no press.
+    in property <bool> small;
+    /// Background at rest.
+    in property <brush> fill: transparent;
+    in property <length> text-limit: 100000px;
     in property <LayoutAlignment> align: LayoutAlignment.center;
     in property <brush> tint: primary ? Theme.on-accent : Theme.foreground;
     callback clicked;
+    /// Right button went down, at this place in the window.
+    callback right-pressed(x: length, y: length);
     out property <bool> has-hover: touch.has-hover;
     property <bool> has-icon: icon.width > 0;
+    /// Opacity of each part. On the root it makes Slint paste the whole button at every use.
+    property <float> dim: enabled ? 1 : 0.45;
 
     accessible-role: button;
     accessible-label: text != "" ? text : tip;
@@ -62,49 +109,52 @@ export component ToolButton inherits Rectangle {
     accessible-checked: checked;
     accessible-action-default => { touch.clicked(); }
 
-    min-height: Theme.font * 2;
-    min-width: Theme.font * 2;
+    property <length> side: Theme.font * (small ? 1.5 : 2);
+    property <length> icon-size: small ? Theme.font : Theme.icon;
+    min-height: side;
+    max-height: small ? side : 100000px;
+    min-width: side;
     horizontal-stretch: 0;
     vertical-stretch: 0;
     border-radius: Theme.radius;
     border-width: focus.has-focus ? 2px : 0px;
     border-color: Theme.accent;
-    opacity: enabled ? 1 : 0.45;
-    background: primary ? (touch.pressed ? Theme.accent.darker(0.2) : Theme.accent)
-        : touch.pressed || checked ? Theme.ink.with-alpha(0.18) : touch.has-hover && enabled ? Theme.hover : transparent;
+    background: primary ? (touch.pressed ? Theme.accent.darker(0.2) : Theme.accent.with-alpha(root.dim))
+        : (touch.pressed && !small) || checked ? Theme.ink.with-alpha(0.18 * root.dim) : touch.has-hover && enabled ? Theme.hover : fill.transparentize(1 - root.dim);
 
-    focus := FocusScope {
-        enabled: root.enabled;
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
-            reject
-        }
-    }
+    focus := ClickKeys { enabled: root.enabled; clicked => { root.clicked(); } }
     touch := TouchArea {
         enabled: root.enabled;
         clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                root.right-pressed(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
     HorizontalLayout {
-        padding-left: 6px;
-        padding-right: 6px;
-        spacing: 4px;
+        padding-left: root.small ? 4px : 6px;
+        padding-right: root.small ? 4px : 6px;
+        spacing: root.small ? 0px : 4px;
         alignment: root.align;
         if root.has-icon: VerticalLayout {
             alignment: center;
-            Icon { source: root.icon; tint: root.tint; }
+            Icon { source: root.icon; tint: root.tint; opacity: root.dim; width: root.icon-size; height: root.icon-size; }
         }
         if root.text != "": Label {
             text: root.text;
+            opacity: root.dim;
             color: root.tint;
+            font-size: root.small ? Theme.small : Theme.font;
+            max-width: root.text-limit;
             font-weight: root.primary ? 700 : 400;
         }
         if root.menu: VerticalLayout {
             alignment: center;
-            Icon { source: Icons.pan-down; tint: root.tint; }
+            Icon { source: Icons.pan-down; tint: root.tint; opacity: root.dim; width: root.icon-size; height: root.icon-size; }
         }
     }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 /// Eye button beside a password field.
@@ -151,7 +201,7 @@ export component FieldButton inherits Rectangle {
         Label { text: root.text; horizontal-stretch: 1; }
         VerticalLayout { alignment: center; Icon { source: Icons.pan-down; tint: Theme.dim; } }
     }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 /// ToolButton bound to a command.
@@ -268,6 +318,11 @@ export component Blocker inherits Rectangle {
     }
 }
 
+/// Stops the pointer while a modal child is open. A click raises the child.
+export component ModalShield inherits Rectangle {
+    if Frame.blocked: TouchArea { clicked => { Frame.raise(); } scroll-event(event) => { accept } }
+}
+
 /// Base of every window except the main one. Escape asks to close, a modal child stops input.
 export component AppWindow inherits Window {
     in property <bool> escape-closes: true;
@@ -291,7 +346,7 @@ export component AppWindow inherits Window {
         @children
     }
     // No Blocker here: it would take the focus away from the field in use.
-    if Frame.blocked: TouchArea { clicked => { Frame.raise(); } scroll-event(event) => { accept } }
+    ModalShield { }
 }
 
 /// Right-aligned row of dialog buttons.

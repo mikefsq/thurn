@@ -83,8 +83,8 @@ fn verify_message(cfg: &Config, store: &Store, src: &InviteSource, mut selected:
         let Some(raw) = store.load_body(id).map_err(retry)? else { continue };
         let mime = crate::attachments::PreviewMime::for_index(&raw);
         let msg = mail_parser::MessageParser::default().parse(mime.raw()).ok_or("its message can't be read")?;
-        let part = msg.parts.get(src.part).ok_or("its message doesn't have the recorded part")?;
-        if crate::store::digest(part.contents()) != src.sha256 {
+        let part = msg.root().parts().nth(src.part).ok_or("its message doesn't have the recorded part")?;
+        if crate::store::digest(&thurn_render::mime::contents(&part)) != src.sha256 {
             return Err("the calendar part of its message is not what was recorded".into());
         }
         if let Some((_, inv)) = selected.filter(|(row, _)| *row == id) {

@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
-import { AppWindow, Blocker, DimLabel, Icon, Icons, Label, Line, Theme, ToolButton, Cmd, Frame } from "../common/widgets.slint";
+import { AppWindow, Blocker, DimLabel, Icon, Icons, Label, Line, Theme, ToolButton, Cmd, Frame, PopupFrame, TipLayer } from "../common/widgets.slint";
 import { RichText, RichToolbar, RichTextEditor } from "rich-editor.slint";
 import { AddressField, AddressList, Addresses } from "../common/address-field.slint";
 
@@ -39,7 +39,7 @@ component HeaderCheck inherits HorizontalLayout {
                 toggled => { root.toggled(self.checked); }
             }
         }
-        if root.populated: Tooltip { text: @markdown("Clear this field or reset it to its default to hide it"); }
+        TipLayer { tip: root.populated ? "Clear this field or reset it to its default to hide it" : ""; }
     }
 }
 
@@ -65,7 +65,7 @@ component Tile inherits Rectangle {
                 Label { text: file.name; max-width: Theme.font * 16; color: file.missing ? Theme.error : Theme.foreground; }
                 Label { text: file.size; color: file.missing ? Theme.error : Theme.dim; }
             }
-            Tooltip { text: @markdown("\{file.missing ? "Not attached: the file is missing or was listed by a saved draft. Attach it again or remove it before sending." : file.name}"); }
+            TipLayer { tip: "\{file.missing ? "Not attached: the file is missing or was listed by a saved draft. Attach it again or remove it before sending." : file.name}"; }
         }
         if file.can-share: VerticalLayout {
             alignment: center;
@@ -78,12 +78,12 @@ component Tile inherits Rectangle {
                 HorizontalLayout {
                     CheckBox { text: file.link; checked: true; toggled => { root.unshare(); } }
                 }
-                Tooltip { text: @markdown("Anyone with the link can download the file. Clear to attach the original file directly."); }
+                TipLayer { tip: "Anyone with the link can download the file. Clear to attach the original file directly."; }
             }
             if !file.can-unshare: Label {
                 text: file.link;
                 max-width: Theme.font * 21;
-                Tooltip { text: @markdown("\{file.link}\nAnyone with the link can download the file."); }
+                TipLayer { tip: "\{file.link}\nAnyone with the link can download the file."; }
             }
 
         }
@@ -227,16 +227,15 @@ export component ComposeWindow inherits AppWindow {
                         y: parent.height + 2px;
                         width: Theme.font * 17;
                         close-policy: PopupClosePolicy.close-on-click-outside;
-                        Rectangle {
-                            background: Theme.background;
-                            border-width: 1px;
-                            border-color: Theme.line;
-                            border-radius: Theme.radius;
+                        PopupFrame {
                             VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
-                                if root.compact: ToolButton { text: root.scheduled ? "Change Schedule…" : "Send Later…"; tip: "Save in Drafts until the scheduled send time"; clicked => { root.send-later(); more.close(); } }
-                                if root.compact: ToolButton { text: "Cancel"; clicked => { Frame.close(); more.close(); } }
+                                if root.compact: VerticalLayout {
+                                    spacing: 2px;
+                                    ToolButton { text: root.scheduled ? "Change Schedule…" : "Send Later…"; tip: "Save in Drafts until the scheduled send time"; clicked => { root.send-later(); more.close(); } }
+                                    ToolButton { text: "Cancel"; clicked => { Frame.close(); more.close(); } }
+                                }
                                 if root.compact && root.toggle-text != "": ToolButton { icon: Icons.swap; text: root.toggle-text; clicked => { root.switch-audience(); more.close(); } }
                                 ToolButton { text: "Save as Template"; tip: "Save in Templates for reuse"; clicked => { root.save-template(); more.close(); } }
                                 HeaderCheck { text: "Reply-To"; populated: root.reply-to != ""; shown <=> root.show-reply-to; toggled(on) => { root.header-toggled(self.text, on); } }
@@ -255,7 +254,7 @@ export component ComposeWindow inherits AppWindow {
                             selected => { root.format-picked(); }
                         }
                     }
-                    Tooltip { text: @markdown("Rich text is sent as HTML with a plain-text version"); }
+                    TipLayer { tip: "Rich text is sent as HTML with a plain-text version"; }
                 }
             }
             VerticalLayout {
@@ -284,7 +283,7 @@ export component ComposeWindow inherits AppWindow {
                                 edited => { root.from-edited(); }
                             }
                         }
-                        Tooltip { text: @markdown("Send through the selected account. Its server may reject an unrecognized address."); }
+                        TipLayer { tip: "Send through the selected account. Its server may reject an unrecognized address."; }
                     }
                 }
                 HeaderRow {
@@ -329,7 +328,7 @@ export component ComposeWindow inherits AppWindow {
                         font-size: Theme.small;
                         horizontal-stretch: 1;
                         accessible-role: AccessibleRole.text;
-                        Tooltip { text: @markdown("\{root.audience-tip}"); }
+                        TipLayer { tip: root.audience-tip; }
                     }
                 }
             }

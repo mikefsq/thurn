@@ -29,7 +29,7 @@ fn side(gui: &Gui) -> Side<'static> {
     Global::<area::MainWindow>::as_weak(&gui.main_window().global::<Side>()).upgrade().expect("main window")
 }
 
-fn today() -> Date { jiff::Zoned::now().date() }
+fn today() -> Date { jiff::ZonedDateTime::now().date() }
 
 pub fn install(gui: &Rc<Gui>) {
     gui.commands.add("conversation-files", |g, _| open(g, "files"));

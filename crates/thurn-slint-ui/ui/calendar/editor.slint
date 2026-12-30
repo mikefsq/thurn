@@ -1,5 +1,5 @@
 import { Button, CheckBox, LineEdit, TextEdit, ScrollView } from "std-widgets.slint";
-import { AppWindow, DimLabel, Line, Theme, ToolButton, Icons } from "../common/widgets.slint";
+import { AppWindow, DimLabel, Line, Theme, ToolButton, Icons, TipButton, TipLayer } from "../common/widgets.slint";
 import { AddressField, AddressList } from "../common/address-field.slint";
 import { Caption, Choice, Date, DateField, DimNote, Expander, LinkButton, Note, SelectableNote, TopCaption, TimeField, ZoneField } from "editor-fields.slint";
 
@@ -60,11 +60,11 @@ component ReplySection inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
             Button { text: "Propose New Time…"; enabled: root.reply.can-propose; clicked => { root.propose(); } }
-            Button {
+            TipButton {
                 text: root.reply.graph ? "Forward Invitation…" : "Delegate…";
+                tip: "Delegate the invitation and notify the organizer";
                 enabled: root.reply.can-propose;
                 clicked => { root.pass-on(); }
-                Tooltip { text: @markdown("Delegate the invitation and notify the organizer"); }
             }
         }
     }
@@ -227,11 +227,11 @@ export component EventPanel inherits Rectangle {
                             Note {
                                 text: file.name;
                                 horizontal-stretch: 1;
-                                if file.tip != "": Tooltip { text: @markdown("\{file.tip}"); }
+                                TipLayer { tip: file.tip; }
                             }
                             if file.file && file.save-only: DimLabel {
                                 text: "Save only";
-                                Tooltip { text: @markdown("This file type cannot be opened directly from Thurn."); }
+                                TipLayer { tip: "This file type cannot be opened directly from Thurn."; }
                             }
                             if file.file && !file.save-only: Button { text: "Open"; enabled: !file.busy; clicked => { EventData.access-file(i, false); } }
                             if file.file: Button { text: "Save As…"; enabled: !file.busy; clicked => { EventData.access-file(i, true); } }
@@ -303,11 +303,11 @@ export component EventPanel inherits Rectangle {
                                 current-index <=> EventData.repeat;
                                 selected => { EventData.repeat-picked(self.current-index); }
                             }
-                            if EventData.repeat == 5: Button {
+                            if EventData.repeat == 5: TipButton {
                                 text: "Edit…";
+                                tip: "Edit custom repeat";
                                 enabled: EventData.editable;
                                 clicked => { EventData.edit-repeat(); }
-                                Tooltip { text: @markdown("Edit custom repeat"); }
                             }
                         }
                     }
@@ -315,9 +315,7 @@ export component EventPanel inherits Rectangle {
                 if EventData.repeat-note != "": DimNote {
                     text: EventData.repeat-note;
                     font-size: Theme.small;
-                    if EventData.repeat-note != "Uses the existing series dates.": Tooltip {
-                        text: @markdown("Regular dates only. Individual changes and skipped dates appear in the calendar.");
-                    }
+                    TipLayer { tip: EventData.repeat-note == "Uses the existing series dates." ? "" : "Regular dates only. Individual changes and skipped dates appear in the calendar."; }
                 }
                 if !EventData.invited && !EventData.show-guests && !EventData.read-only: HorizontalLayout {
                     alignment: start;
@@ -398,7 +396,7 @@ export component EventPanel inherits Rectangle {
                                     horizontal-stretch: 1;
                                     min-width: 40px;
                                     accessible-role: AccessibleRole.text;
-                                    Tooltip { text: @markdown("\{EventData.files-tip}"); }
+                                    TipLayer { tip: EventData.files-tip; }
                                 }
                                 Button { text: "Attach…"; enabled: EventData.editable; clicked => { EventData.attach(); } }
                                 ToolButton { icon: Icons.edit-clear; tip: "Remove all attachments"; enabled: EventData.editable; clicked => { EventData.clear-files(); } }
@@ -427,11 +425,11 @@ export component EventPanel inherits Rectangle {
                 enabled: !EventData.busy;
                 clicked => { EventData.delete(); }
             }
-            Button {
+            TipButton {
                 text: EventData.read-only ? "Close" : "Cancel";
+                tip: "Close without saving (Escape)";
                 enabled: !EventData.busy;
                 clicked => { EventData.dismiss(); }
-                Tooltip { text: @markdown("Close without saving (Escape)"); }
             }
             Rectangle { }
             if !EventData.read-only: Button { text: EventData.is-new ? "Add" : "Save"; primary: true; enabled: !EventData.busy; clicked => { EventData.save(); } }

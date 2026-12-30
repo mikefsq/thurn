@@ -1,5 +1,5 @@
 import { Button, ListView } from "std-widgets.slint";
-import { AppWindow, DimLabel, Label, Theme } from "../common/widgets.slint";
+import { AppWindow, DimLabel, Label, Theme, TipButton, TipLayer } from "../common/widgets.slint";
 import { SelectText } from "../settings/widgets.slint";
 import { CopyButton } from "parts.slint";
 
@@ -48,7 +48,7 @@ export component DoctorWindow inherits AppWindow {
                     Label {
                         width: Theme.font * 10;
                         text: row.account;
-                        Tooltip { text: @markdown("\{row.account}"); }
+                        TipLayer { tip: row.account; }
                     }
                 }
                 VerticalLayout {
@@ -65,10 +65,10 @@ export component DoctorWindow inherits AppWindow {
                 }
                 if row.sign-in != "": VerticalLayout {
                     alignment: start;
-                    Button {
+                    TipButton {
                         text: "Sign In…";
+                        tip: "Sign in as \{row.sign-in}";
                         clicked => { root.sign-in(i); }
-                        Tooltip { text: @markdown("Sign in as \{row.sign-in}"); }
                     }
                 }
                 VerticalLayout {

@@ -267,7 +267,7 @@ impl TaskWindow {
     pub(super) fn adjust(self: &Rc<Self>, kind: &str) {
         match kind {
             "today" if self.organizing() => return self.window.global::<TaskEditor>().invoke_quick_date("Planned".into(), 0),
-            "today" => return self.schedule(jiff::Zoned::now().date(), false),
+            "today" => return self.schedule(jiff::ZonedDateTime::now().date(), false),
             "review" => return self.mark_reviewed(&self.selected()),
             _ => {}
         }

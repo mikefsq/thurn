@@ -1,4 +1,4 @@
-import { Theme, Label } from "../common/widgets.slint";
+import { Theme, Label, PopupFrame } from "../common/widgets.slint";
 
 /// One drag moves the selected tasks. Targets are "row:4", "scope:Today" or "day:2026-12-23".
 export global TaskDrag {
@@ -60,15 +60,11 @@ export component AutoScroll inherits Rectangle {
 
 /// Text beside the pointer.
 export component DragLabel inherits Rectangle {
-    if TaskDrag.active: Rectangle {
+    if TaskDrag.active: PopupFrame {
         x: clamp(TaskDrag.pointer-x + 12px, 0px, max(0px, root.width - self.width));
         y: clamp(TaskDrag.pointer-y + 16px, 0px, max(0px, root.height - self.height));
         width: min(box.preferred-width, 420px);
         height: box.preferred-height;
-        background: Theme.background;
-        border-width: 1px;
-        border-color: Theme.line;
-        border-radius: Theme.radius;
         drop-shadow-blur: 6px;
         drop-shadow-color: #00000040;
         box := HorizontalLayout {

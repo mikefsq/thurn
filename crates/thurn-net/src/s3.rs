@@ -2,10 +2,10 @@
 //! authenticated requests. GET links grant access to one key.
 use crate::ids::{hash_string, sha_hex};
 use anyhow::{Context, Result, ensure};
+use aws_lc_rs::hmac;
 use bytes::Bytes;
 use futures::{Stream, TryStreamExt};
 use reqwest::{Client, Response};
-use ring::hmac;
 use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tokio_util::io::ReaderStream;
 

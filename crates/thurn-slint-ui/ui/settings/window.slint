@@ -1,6 +1,6 @@
 import { Button, ListView, Spinner } from "std-widgets.slint";
 import { ListKeys, PickRow, TipButton } from "widgets.slint";
-import { DimLabel, Frame, Icon, Icons, Label, Theme, Title } from "../common/widgets.slint";
+import { DimLabel, Frame, Icon, Icons, Label, Theme, Title, TipLayer } from "../common/widgets.slint";
 
 export enum RowIcon { none, dot, contacts, calendar }
 
@@ -89,7 +89,7 @@ export component SettingsHeading inherits Title {
     vertical-stretch: 0;
     height: Theme.font * 2.6;
     accessible-role: AccessibleRole.text;
-    Tooltip { text: @markdown("\{root.text}"); }
+    TipLayer { tip: root.text; }
 }
 
 export component SettingsFooter inherits HorizontalLayout {

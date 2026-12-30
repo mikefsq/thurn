@@ -13,7 +13,7 @@ pub fn boundary(value: &TaskDate, end: bool) -> Option<Timestamp> {
         }
         TaskDate::Time { local, zone } => {
             let tz = zone.as_deref().map(TimeZone::get).transpose().ok()?.unwrap_or_else(TimeZone::system);
-            local.to_zoned(tz).ok().map(|v| v.timestamp())
+            local.to_zoned_datetime(tz).ok().map(|v| v.timestamp())
         }
     }
 }
@@ -45,14 +45,14 @@ pub fn slots(free: &[Period], minutes: u16) -> Vec<cal::WorkBlock> {
     let tz = TimeZone::system();
     let mut result = Vec::new();
     for &(a, b) in free {
-        let at = a.to_zoned(tz.clone()).datetime();
+        let at = a.to_zoned_datetime(tz.clone()).datetime();
         let mut cursor = at.date().at(at.hour(), at.minute() / 15 * 15, 0, 0);
-        while cursor < b.to_zoned(tz.clone()).datetime() {
+        while cursor < b.to_zoned_datetime(tz.clone()).datetime() {
             if let Ok(start) = tz.to_ambiguous_timestamp(cursor).unambiguous()
                 && start >= a
                 && let Ok(end) = start.checked_add(i64::from(minutes).minutes())
                 && end <= b
-                && end.to_zoned(tz.clone()).datetime() == cursor + i64::from(minutes).minutes()
+                && end.to_zoned_datetime(tz.clone()).datetime() == cursor + i64::from(minutes).minutes()
             {
                 result.push(cal::WorkBlock { start: start.as_second(), minutes });
             }
@@ -65,7 +65,7 @@ pub fn slots(free: &[Period], minutes: u16) -> Vec<cal::WorkBlock> {
 /// Copy a meeting's start into the task. Date-only providers use civil days.
 pub fn by_event(at: Timestamp, timed: bool, before: i64) -> Option<TaskDate> {
     let tz = TimeZone::system();
-    let event = at.to_zoned(tz.clone());
+    let event = at.to_zoned_datetime(tz.clone());
     if !timed {
         return Some(TaskDate::Day(event.date().checked_sub(before.days()).ok()?));
     }
@@ -77,7 +77,7 @@ pub fn by_event(at: Timestamp, timed: bool, before: i64) -> Option<TaskDate> {
     if boundary(&value, false) == Some(due.timestamp()) {
         Some(value)
     } else {
-        Some(TaskDate::Time { local: due.timestamp().to_zoned(TimeZone::UTC).datetime(), zone: Some("UTC".into()) })
+        Some(TaskDate::Time { local: due.timestamp().to_zoned_datetime(TimeZone::UTC).datetime(), zone: Some("UTC".into()) })
     }
 }
 

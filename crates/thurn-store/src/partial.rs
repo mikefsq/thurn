@@ -156,13 +156,11 @@ pub struct Omitted {
 }
 
 pub fn has_placeholder(raw: &[u8]) -> bool {
-    use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
+    use mail_parser::{Message, MessageParser};
 
     fn contains_marker(message: &Message<'_>) -> bool {
-        message.parts.iter().any(|part| {
-            if let PartType::Message(nested) = &part.body {
-                return contains_marker(nested);
-            }
+        // Includes parts of nested messages.
+        message.parts().any(|part| {
             part.is_content_type("message", "external-body")
                 && part.content_type().and_then(|t| t.attribute("access-type"))
                     .is_some_and(|v| v.eq_ignore_ascii_case("x-thurn"))

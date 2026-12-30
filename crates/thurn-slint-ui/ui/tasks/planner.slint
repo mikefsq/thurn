@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { DimLabel, Icons, Label, Theme, ToolButton } from "../common/widgets.slint";
+import { DimLabel, Icons, Label, Theme, ToolButton, TipLayer } from "../common/widgets.slint";
 import { Check, Choice, TipButton } from "controls.slint";
 import { DropTarget } from "outline-drag.slint";
 
@@ -92,7 +92,7 @@ component DayButton inherits DropTarget {
     touch := TouchArea {
         pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.shift = event.modifiers.shift; } }
         clicked => { TaskPlanner.day(root.day.date, root.shift); }
-        Tooltip { text: @markdown("\{root.day.tip}"); }
+        TipLayer { tip: root.day.tip; }
     }
 }
 
@@ -233,7 +233,7 @@ export component MonthGrid inherits VerticalLayout {
             font-size: Theme.small;
             horizontal-alignment: center;
             horizontal-stretch: 1;
-            Tooltip { text: @markdown("Show tasks due or planned on a day"); }
+            TipLayer { tip: "Show tasks due or planned on a day"; }
         }
         for day[i] in TaskPlanner.days: DayButton {
             row: 1 + floor(i / 7);

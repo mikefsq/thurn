@@ -1,4 +1,4 @@
-import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Cmd } from "../../common/widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Cmd, TipLayer } from "../../common/widgets.slint";
 import { Button } from "std-widgets.slint";
 import { Reader } from "state.slint";
 import { Fold } from "parts.slint";
@@ -48,7 +48,7 @@ component FileCard inherits Rectangle {
                         }
                     }
                 }
-                Tooltip { text: @markdown("\{root.name}\n\{Reader.files-status}"); }
+                TipLayer { tip: "\{root.name}\n\{Reader.files-status}"; }
             }
             if root.can-open: ToolButton {
                 icon: Icons.document-open;
@@ -94,7 +94,7 @@ export component Files inherits VerticalLayout {
         if Reader.save-all: Button { text: "Save All…"; enabled: Reader.files-on; clicked => { Cmd.run("save-attachments", ""); } }
         if Reader.rescan != "": Rectangle {
             HorizontalLayout { Button { text: Reader.rescan; enabled: Reader.can-rescan; clicked => { Reader.rescan-clicked(); } } }
-            Tooltip { text: @markdown("Check all attachments in this message with the current ClamAV signatures"); }
+            TipLayer { tip: "Check all attachments in this message with the current ClamAV signatures"; }
         }
         if !root.standalone: Button { text: "Show Conversation Attachments"; clicked => { Cmd.run("conversation-files", ""); } }
     }

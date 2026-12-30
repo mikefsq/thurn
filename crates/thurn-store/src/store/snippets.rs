@@ -62,7 +62,7 @@ impl Store {
             let excerpt = MessageParser::default()
                 .parse(mime.raw())
                 .and_then(|msg| {
-                    msg.body_text(0)
+                    msg.text_bodies().next()
                         .map(|text| thurn_render::preview_excerpt(&text))
                 })
                 .unwrap_or_default();

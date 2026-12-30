@@ -16,6 +16,7 @@ test-support = ["thurn-auth/test-support", "tokio/test-util"]
 [dependencies]
 anyhow.workspace = true
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 base64.workspace = true
 bytes = "1"
 futures = "0.3.34"
@@ -24,7 +25,6 @@ jmap-client = { version = "0.4.5", default-features = false, features = ["async"
 log = { workspace = true, features = ["kv"] }
 quick-xml = "0.41"
 reqwest = { workspace = true, features = ["json", "stream"] }
-ring = "0.17"
 roxmltree = "0.21"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json.workspace = true

@@ -40,7 +40,7 @@ async-imap = { version = "0.12.0", default-features = false, features = ["runtim
 futures-executor = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = "0.3"
 reqwest = { workspace = true, features = ["json", "stream"] }
-rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "functions"] }
 tempfile.workspace = true
 thurn-pim = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }

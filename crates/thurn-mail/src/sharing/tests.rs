@@ -406,7 +406,7 @@ async fn legacy_scheduled_upload_and_verified_save() -> Result<()> {
     let built = build(&paths, &reopened).await?;
     for raw in [&built.message, &built.sent_copy] {
         let msg = mail_parser::MessageParser::default().parse(raw).unwrap();
-        assert_eq!(msg.attachment_count(), 0);
+        assert_eq!(msg.attachments().len(), 0);
         for body in [msg.body_text(0).unwrap(), msg.body_html(0).unwrap()] {
             let url = body.find("X-Amz-Signature=").unwrap();
             assert!(

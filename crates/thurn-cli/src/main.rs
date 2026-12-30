@@ -750,7 +750,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     let shown = opened.display.as_deref().unwrap_or(&raw);
     let mime = thurn_store::attachments::PreviewMime::for_index(shown);
     let msg = mail_parser::MessageParser::default().parse(mime.raw()).ok_or_else(|| anyhow::anyhow!("cannot parse message"))?;
-    let list = |a: Option<&mail_parser::Address>| a.map(|a| a.iter().filter_map(|x| x.address()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let list = |a: Option<mail_parser::AddressList>| a.map(|a| a.mailboxes().filter_map(|x| x.address()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     println!("From:    {}", list(msg.from()));
     println!("To:      {}", list(msg.to()));
     for (label, value) in [("Cc", list(msg.cc())), ("Bcc", list(msg.bcc())), ("Reply-To", list(msg.reply_to()))] {

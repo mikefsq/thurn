@@ -12,7 +12,7 @@ fn busy_reason(error: &anyhow::Error) -> Option<&'static str> {
     let rusqlite::Error::SqliteFailure(code, _) = error.downcast_ref::<rusqlite::Error>()? else {
         return None;
     };
-    match code.extended_code {
+    match code.extended_code.get() {
         rusqlite::ffi::SQLITE_BUSY => Some("SQLITE_BUSY (5)"),
         rusqlite::ffi::SQLITE_BUSY_SNAPSHOT => Some("SQLITE_BUSY_SNAPSHOT (517)"),
         _ => None,

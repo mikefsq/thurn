@@ -50,8 +50,8 @@ libc.workspace = true
 
 [dev-dependencies]
 directories = "6.0.0"
-rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
-rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "functions"] }
 thurn-net = { workspace = true, features = ["test-support"] }
 thurn-store = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

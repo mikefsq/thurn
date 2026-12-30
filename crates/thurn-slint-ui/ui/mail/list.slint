@@ -1,5 +1,5 @@
 import { Button, ListView } from "std-widgets.slint";
-import { Theme, Label, DimLabel } from "../common/widgets.slint";
+import { Theme, Label, DimLabel, TipLayer } from "../common/widgets.slint";
 import { Messages, Feedback } from "list/state.slint";
 import { MessageLine } from "list/row.slint";
 import { ListHeader } from "list/header.slint";
@@ -102,7 +102,7 @@ export component MessagePane inherits Rectangle {
                     accessible-action-default => { touch.clicked(); }
                     Label { x: 6px; width: parent.width - 12px; height: 100%; text: copy.text; accessible-role: none; }
                     touch := TouchArea { clicked => { Messages.open-copy(i); sent.close(); } }
-                    Tooltip { text: @markdown("\{copy.tip}"); }
+                    TipLayer { tip: copy.tip; }
                 }
             }
         }

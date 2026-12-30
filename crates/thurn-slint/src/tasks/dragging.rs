@@ -210,7 +210,7 @@ impl TaskWindow {
                 indent += depth.min(12) as i32 * 16;
                 (message, action)
             }
-            Target::Scope(view) => m.scope_drop(&ids, view, jiff::Zoned::now().date())?,
+            Target::Scope(view) => m.scope_drop(&ids, view, jiff::ZonedDateTime::now().date())?,
         };
         Ok(DropPlan { message, zone, indent, action })
     }
@@ -231,7 +231,7 @@ impl TaskWindow {
             Action::Complete => self.complete(&self.selected(), true, false),
             Action::Date(day, deadline) => self.schedule(day, deadline),
             Action::Review => {
-                let actions = self.model().review_today_actions(&self.selected(), jiff::Zoned::now().date());
+                let actions = self.model().review_today_actions(&self.selected(), jiff::ZonedDateTime::now().date());
                 self.submit(actions, false);
             }
         }

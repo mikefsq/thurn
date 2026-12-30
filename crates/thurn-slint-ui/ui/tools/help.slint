@@ -32,8 +32,12 @@ export component ShortcutsWindow inherits AppWindow {
                 padding-bottom: 2px;
                 spacing: 18px;
                 if row.group != "": Title { text: row.group; }
-                if row.group == "": Label { text: row.keys; width: Theme.font * 12; font-family: Theme.mono; }
-                if row.group == "": Label { text: row.label; wrap: word-wrap; overflow: clip; horizontal-stretch: 1; }
+                if row.group == "": HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 18px;
+                    Label { text: row.keys; width: Theme.font * 12; font-family: Theme.mono; }
+                    Label { text: row.label; wrap: word-wrap; overflow: clip; horizontal-stretch: 1; }
+                }
             }
         }
     }

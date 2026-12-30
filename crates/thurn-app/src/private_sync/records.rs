@@ -317,7 +317,7 @@ url = "https://dav.example/"
     assert_eq!(received.saved.len(), 3);
     for view in &received.saved {
         assert_eq!(
-            view.hits(&mb, &received, jiff::Zoned::now().date(), "")
+            view.hits(&mb, &received, jiff::ZonedDateTime::now().date(), "")
                 .len(),
             1
         );

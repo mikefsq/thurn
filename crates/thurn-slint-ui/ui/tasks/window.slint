@@ -1,4 +1,4 @@
-import { AppWindow, Theme, Cmd, Icons, Label, DimLabel, Title, Line, ToolButton, Splitter, SearchField } from "../common/widgets.slint";
+import { AppWindow, Theme, Cmd, Icons, Label, DimLabel, Title, Line, ToolButton, Splitter, SearchField, TipLayer } from "../common/widgets.slint";
 import { NavigationList } from "navigation.slint";
 import { Outline } from "rows.slint";
 import { OutlineList } from "outline.slint";
@@ -190,12 +190,12 @@ export component TasksWindow inherits AppWindow {
                         min-width: 60px;
                         accessible-role: AccessibleRole.text;
                         accessible-live-region: AccessibleLiveness.polite;
-                        Tooltip { text: @markdown("\{TaskShell.status}"); }
+                        TipLayer { tip: TaskShell.status; }
                     }
                     DimLabel {
                         text: TaskShell.sync;
                         accessible-role: AccessibleRole.text;
-                        Tooltip { text: @markdown("\{TaskShell.sync}"); }
+                        TipLayer { tip: TaskShell.sync; }
                     }
                 }
             }

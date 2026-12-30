@@ -1,5 +1,5 @@
 import { Button, ScrollView } from "std-widgets.slint";
-import { Theme, Cmd, Frame, AppWindow, Label } from "../common/widgets.slint";
+import { Theme, Cmd, Frame, AppWindow, Label, TipLayer } from "../common/widgets.slint";
 
 export component ScheduledWindow inherits AppWindow {
     /// "When · account" and the subject on a second line.
@@ -21,7 +21,7 @@ export component ScheduledWindow inherits AppWindow {
             }
             for text[i] in root.messages: HorizontalLayout {
                 spacing: 8px;
-                Label { text: text; horizontal-stretch: 1; min-width: 0px; accessible-role: AccessibleRole.text; Tooltip { text: @markdown("\{text}"); } }
+                Label { text: text; horizontal-stretch: 1; min-width: 0px; accessible-role: AccessibleRole.text; TipLayer { tip: text; } }
                 VerticalLayout { alignment: center; Button { text: "Pause and Edit"; clicked => { root.edit(i); } } }
             }
         }

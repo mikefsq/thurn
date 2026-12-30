@@ -29,7 +29,7 @@ Check the default native build and local install requirements without installing
 ./scripts/check-deps.sh
 ```
 
-The checker reports missing tools and development libraries, checks Rust 1.96+
+The checker reports missing tools and development libraries, checks Rust 1.98+
 and library versions, and exits unsuccessfully if requirements are missing.
 Custom toolchain overrides and cross-compilation are outside its scope.
 From the repository root, build with

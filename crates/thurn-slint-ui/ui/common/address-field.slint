@@ -1,7 +1,7 @@
 // Use: AddressField per line, one AddressList last in the window, export Addresses,
 // then `addresses!(crate::ui::<area>, gui, &window);` in Rust.
 import { LineEdit } from "std-widgets.slint";
-import { Label, DimLabel, Theme } from "widgets.slint";
+import { Label, DimLabel, Theme, PopupFrame } from "widgets.slint";
 
 export global Addresses {
     in property <[string]> labels;
@@ -79,15 +79,11 @@ export component AddressField inherits VerticalLayout {
 
 /// Suggestions below the focused field. Keep focus in the field, so no PopupWindow.
 export component AddressList inherits Rectangle {
-    if Addresses.open: Rectangle {
+    if Addresses.open: PopupFrame {
         x: Addresses.x;
         y: Addresses.y;
         width: Addresses.width;
         height: rows.preferred-height;
-        background: Theme.background;
-        border-width: 1px;
-        border-color: Theme.line;
-        border-radius: Theme.radius;
         drop-shadow-blur: 12px;
         drop-shadow-offset-y: 3px;
         drop-shadow-color: #00000050;

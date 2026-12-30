@@ -1,5 +1,6 @@
 //! Scanner selection and standalone clamscan process handling. The caller owns batch limits
 //! and decides when a complete message can be recorded as clean.
+use thurn_render::mime;
 use super::Detection;
 use crate::config::ClamMode;
 use crate::platform::launch::which;
@@ -163,11 +164,11 @@ impl FileBatch<'_> {
     ) -> Result<()> {
         use std::io::Write;
         let mut files = vec![];
-        let mut failed = false;
-        for part in msg.attachments() {
-            failed |= part.is_encoding_problem;
+        let mut failed = mime::incomplete(msg);
+        for part in mime::attachments(msg) {
+            failed |= mime::damaged(&part);
             let mut file = tempfile::NamedTempFile::new()?;
-            file.write_all(part.contents())?;
+            file.write_all(&mime::contents(&part))?;
             files.push(file.into_temp_path());
         }
         self.messages.push((id, hash.to_owned(), files, failed));

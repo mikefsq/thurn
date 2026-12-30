@@ -156,7 +156,7 @@ impl Object {
 pub(super) fn date(t: i64) -> String {
     jiff::Timestamp::from_second(t)
         .map(|v| {
-            v.to_zoned(jiff::tz::TimeZone::system())
+            v.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%b %d, %Y %H:%M")
                 .to_string()
         })

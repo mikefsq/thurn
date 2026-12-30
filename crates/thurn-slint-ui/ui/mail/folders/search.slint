@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, Date, DatePickerPopup, ListView, Palette } from "std-widgets.slint";
-import { Theme, Icons, Label, DimLabel, FieldButton, Line, ToolButton } from "../../common/widgets.slint";
+import { Theme, Icons, Label, DimLabel, FieldButton, Line, ToolButton, TipLayer } from "../../common/widgets.slint";
 import { Folders, SearchHint } from "state.slint";
 
 component Panel inherits Rectangle {
@@ -92,7 +92,7 @@ component HintRow inherits Rectangle {
         Label { text: root.hint.label; horizontal-stretch: 1; min-width: 60px; color: root.current ? Theme.on-selected : Theme.foreground; }
         Label { text: root.hint.term; horizontal-alignment: right; max-width: 190px; color: root.current ? Theme.on-selected : Theme.dim; }
     }
-    Tooltip { text: @markdown("\{root.hint.term}"); }
+    TipLayer { tip: root.hint.term; }
 }
 
 /// Saved searches, search box with completion, and quick filters.

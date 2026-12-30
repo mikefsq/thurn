@@ -217,7 +217,7 @@ impl TaskWindow {
         let m = self.model();
         let Some(g) = self.gui.upgrade() else { return };
         let cfg = g.cfg();
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let icons = self.window.global::<Icons>();
         let folder = icons.get_folder();
         let Counts { views, lists, projects } = m.counts(&self.prefs.borrow(), today);

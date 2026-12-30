@@ -248,7 +248,7 @@ fn side_bar_shows_local_data() -> anyhow::Result<()> {
     let (g, w) = (&s.gui, s.gui.main_window());
     let calendar = s.db.upsert_calendar(thurn_app::config::LOCAL_PIM, "local:1", "Meetings", "", false, false)?;
     s.db.upsert_calendar(thurn_app::config::LOCAL_PIM, "local:2", "Other", "", false, false)?;
-    let tomorrow = jiff::Zoned::now().date().tomorrow()?.strftime("%Y%m%d");
+    let tomorrow = jiff::ZonedDateTime::now().date().tomorrow()?.strftime("%Y%m%d");
     let event = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Demo meeting\r\nDTSTART;VALUE=DATE:{tomorrow}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
     s.db.transaction(|db| db.put_event(calendar, "one", "v1", &event))?;
     store::local_pim::create_book(&g.paths, "People")?;

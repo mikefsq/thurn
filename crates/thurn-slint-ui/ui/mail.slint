@@ -1,9 +1,9 @@
-import { Theme, Cmd, Frame, Icons, Splitter } from "common/widgets.slint";
+import { Theme, Cmd, Frame, Icons, Splitter, ModalShield } from "common/widgets.slint";
 import { FolderPane, SearchRow, Folders } from "mail/folders.slint";
 import { MessagePane, Messages } from "mail/list.slint";
 import { ReaderPane, Reader } from "mail/reader.slint";
 import { MessageWindow } from "mail/message-window.slint";
-import { Shell, StatusBar, Toolbar, SignInBanners, PendingSends, Welcome } from "mail/shell.slint";
+import { Shell, WindowKeys, StatusBar, Toolbar, SignInBanners, PendingSends, Welcome } from "mail/shell.slint";
 import { Side, SideBar } from "mail/sidebar.slint";
 import { MenuWindow } from "mail/menu.slint";
 import { MenuStrip } from "mail/menu-strip.slint";
@@ -92,19 +92,7 @@ export component MainWindow inherits MenuWindow {
     // The side bar takes its focus along when it goes.
     property <string> side: Side.tab;
     changed side => { if (self.side == "") { keys.focus(); } }
-    keys := FocusScope {
-        focus-on-click: false;
-        focus-on-tab-navigation: false;
-        capture-key-pressed(event) => {
-            if (event.text == Key.Control) { Shell.control-held = true; }
-            if (event.text == Key.Shift) { Shell.shift-held = true; }
-            Frame.blocked ? accept : reject
-        }
-        capture-key-released(event) => {
-            if (event.text == Key.Control) { Shell.control-held = false; }
-            if (event.text == Key.Shift) { Shell.shift-held = false; }
-            reject
-        }
+    keys := WindowKeys {
         key-pressed(event) => {
             if (event.text == Key.F8) { panes.next-divider(); return accept; }
             if (event.text == Key.Escape && Side.tab != "") { Side.dismiss(); return accept; }
@@ -130,5 +118,5 @@ export component MainWindow inherits MenuWindow {
         }
     }
     // No Blocker here: it would take the focus away from the field in use.
-    if Frame.blocked: TouchArea { clicked => { Frame.raise(); } scroll-event(event) => { accept } }
+    ModalShield { }
 }

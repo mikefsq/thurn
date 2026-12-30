@@ -1,7 +1,6 @@
 import { Button, ComboBox, ListView, TabWidget } from "std-widgets.slint";
-import { AppWindow, ButtonRow, DimLabel, Frame, Icons, Label, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Icons, Label, Theme, Title, ToolButton, StatusLabel, TipButton } from "../common/widgets.slint";
 import { SelectText } from "../settings/widgets.slint";
-import { StatusLabel } from "parts.slint";
 
 export struct KeyRow {
     name: string,
@@ -91,33 +90,33 @@ component KeyPage inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px;
         Button { text: "Import…"; primary: true; clicked => { root.act(KeyAction.import); } }
-        if !root.smime: Button {
+        if !root.smime: TipButton {
             text: "Look Up by Address…";
+            tip: "Look up the key via WKD, then the keyserver";
             clicked => { root.act(KeyAction.look-up); }
-            Tooltip { text: @markdown("Look up the key via WKD, then the keyserver"); }
         }
-        Button {
+        TipButton {
             text: root.smime ? "Export Certificate…" : "Export Public Key…";
+            tip: "Exports only the public part. Your private key stays in GnuPG.";
             enabled: root.chosen;
             clicked => { root.act(KeyAction.export); }
-            Tooltip { text: @markdown("Exports only the public part. Your private key stays in GnuPG."); }
         }
-        Button {
+        TipButton {
             text: "Delete…";
+            tip: "Delete a correspondent's key. Use gpg to delete your own keys.";
             enabled: root.chosen && root.keys[root.current].can-delete;
             clicked => { root.act(KeyAction.delete); }
-            Tooltip { text: @markdown("Delete a correspondent's key. Use gpg to delete your own keys."); }
         }
         Rectangle { horizontal-stretch: 1; }
         ToolButton { icon: Icons.view-refresh; tip: "Refresh the key list"; clicked => { root.act(KeyAction.refresh); } }
     }
     HorizontalLayout {
         alignment: start;
-        Button {
+        TipButton {
             text: "Assign to Identity…";
+            tip: "Choose a usable signing key with a private part, then review it in Settings";
             enabled: root.chosen && root.keys[root.current].can-assign;
             clicked => { root.act(KeyAction.assign); }
-            Tooltip { text: @markdown("Choose a usable signing key with a private part, then review it in Settings"); }
         }
     }
 }

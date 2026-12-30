@@ -27,7 +27,6 @@ use crate::calendar::{self, Calendar, Object, Tz};
 use crate::calendar_activity::{self as activity, Record};
 use crate::compose::{Addr, Built};
 use crate::config::Config;
-use mail_parser::MimeHeaders;
 use crate::store::{Store, InviteSource};
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp};

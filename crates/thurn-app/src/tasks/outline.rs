@@ -172,7 +172,7 @@ fn filters_keep_context_and_separate_deadlines_from_planned_work() -> Result<()>
     ))?;
     let lists = cal::calendars(&db)?;
     let id = lists[0].task_list_id();
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let tomorrow = today.checked_add(1.day())?;
     let parent = cal::Workflow {
         project: true,

@@ -21,7 +21,7 @@ impl TaskWindow {
         shell.set_compact(p.compact);
         shell.set_month_on(p.mini_calendar);
         shell.set_status("Loading tasks…".into());
-        let month = planner::range(&p.view).map_or_else(|| jiff::Zoned::now().date(), |v| v.0).first_of_month();
+        let month = planner::range(&p.view).map_or_else(|| jiff::ZonedDateTime::now().date(), |v| v.0).first_of_month();
         let me = Rc::new(Self {
             gui: gui.weak(),
             window,

@@ -21,7 +21,7 @@ impl TaskWindow {
         let mut parts = Vec::new();
         if view == "Changed" && let Some(at) = t.changed() {
             let action = t.activity.first().filter(|(ts, _)| *ts == at).map_or("Modified", |(_, verb)| verb);
-            parts.push(format!("{action} · {}", at.to_zoned(jiff::tz::TimeZone::system()).strftime("%b %-d, %H:%M")));
+            parts.push(format!("{action} · {}", at.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%b %-d, %H:%M")));
         }
         let owner = |item: &TaskItem| match &item.workflow.assignment {
             cal::Assignment::Mine => None,

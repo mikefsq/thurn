@@ -25,10 +25,10 @@ thurn-store = { version = "0.1.0", path = "crates/thurn-store" }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 idna = "1.1.0"
-jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "perf-inline"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "perf-inline"] }
 libc = "0.2.191"
 log = "0.4.35"
-mail-parser = "0.11.9"
+mail-parser = "1.1.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 serde_json = "1.0.157"
 slint = { version = "1.19.1", features = ["raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012"] }
@@ -40,7 +40,7 @@ windows-sys = "0.61"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.98"
 publish = false
 version = "0.1.0"
 license = "GPL-3.0-or-later"

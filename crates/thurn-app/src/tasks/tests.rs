@@ -59,7 +59,7 @@ fn editing_without_planning_controls_preserves_workflow() -> Result<()> {
         planning: None,
         organize: false,
     };
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     assert!(
         draft
             .actions(|k| (k == "Title").then(|| " ".into()), today)
@@ -82,7 +82,7 @@ fn editing_without_planning_controls_preserves_workflow() -> Result<()> {
 #[test]
 fn review_and_branch_edits_preserve_surviving_children() -> Result<()> {
     let (s, m) = setup()?;
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let m = save(
         &s,
         &[create(
@@ -127,7 +127,7 @@ fn review_and_branch_edits_preserve_surviving_children() -> Result<()> {
 fn linked_deadlines_follow_changes_without_an_open_window_and_respect_manual_edits() -> Result<()> {
     let (s, m) = setup()?;
     let (paths, cfg) = (&s.app.paths, s.app.cfg());
-    let day = jiff::Zoned::now().date().checked_add(2.days())?;
+    let day = jiff::ZonedDateTime::now().date().checked_add(2.days())?;
     let calendar = m.lists[0].id;
     let change = |hour: i32| -> Result<cal::Occurrence> {
         let ics = format!(

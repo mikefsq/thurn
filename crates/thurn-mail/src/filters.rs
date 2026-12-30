@@ -6,6 +6,7 @@ mod clamd;
 mod scanner;
 
 pub(crate) use crate::model::checks::Detection;
+use thurn_render::mime;
 use crate::Paths;
 use crate::platform::launch::which;
 use scanner::{MessageVerdict, Scanner, ScannerSession};
@@ -267,17 +268,17 @@ impl Filters {
             run.state.failed += 1;
             return Ok(true);
         };
-        if msg.attachments().next().is_none() { return Ok(false); }
+        if mime::attachments(&msg).next().is_none() { return Ok(false); }
         if let Some(files) = &mut run.files {
             files.push(id, hash, &msg)?;
             return Ok(true);
         }
-        let mut message = MessageVerdict::default();
+        let mut message = MessageVerdict { failed: mime::incomplete(&msg), ..Default::default() };
         // Block on the first hit. Keep checking siblings after a hit or file error.
-        let result = msg.attachments().enumerate().try_for_each(|(index, part)| -> Result<()> {
-            message.failed |= part.is_encoding_problem;
+        let result = mime::attachments(&msg).enumerate().try_for_each(|(index, part)| -> Result<()> {
+            message.failed |= mime::damaged(&part);
             let first = message.hits.is_empty();
-            message.add(index, scanner.scan_bytes(part.contents(), &mut run.stream)?);
+            message.add(index, scanner.scan_bytes(&mime::contents(&part), &mut run.stream)?);
             if first && !message.hits.is_empty() {
                 store.record_detections(id, hash, &message.hits)?;
             }
@@ -460,7 +461,7 @@ pub fn findings(store: &Store, id: i64, mode: ClamMode, msg: Option<&mail_parser
     let mut out = vec![];
     if let Some((spam, score, virus)) = store.filtered(id)? {
         if mode != ClamMode::Off && let Some(sig) = virus {
-            let items = msg.map(|m| crate::attachments::list_parsed(m, m.raw_message())).unwrap_or_default();
+            let items = msg.map(|m| crate::attachments::list_parsed(m, m.raw())).unwrap_or_default();
             let warning = malware_warning(store, id, None, &sig, &items);
             out.push(crate::checks::finding(3, format!("Virus found: {warning}")));
         }

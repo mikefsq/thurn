@@ -1,10 +1,7 @@
-import { Button, CheckBox, ComboBox, SpinBox } from "std-widgets.slint";
-import { DimLabel, Label, Theme } from "../common/widgets.slint";
+import { CheckBox, ComboBox, SpinBox } from "std-widgets.slint";
+import { DimLabel, Label, Theme, TipButton } from "../common/widgets.slint";
 
-export component TipButton inherits Button {
-    in property <string> tip;
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
-}
+export { TipButton }
 
 /// CheckBox that always shows `value`. Rust owns it.
 export component Check inherits CheckBox {

@@ -1,5 +1,5 @@
 import { Button, CheckBox, LineEdit } from "std-widgets.slint";
-import { Theme, Label } from "../common/widgets.slint";
+import { Theme, Label, TipLayer, ClickKeys, PopupFrame } from "../common/widgets.slint";
 
 export global Colors {
     pure callback hex(color: color) -> string;
@@ -38,7 +38,7 @@ export component PickRow inherits Rectangle {
     accessible-action-default => { root.clicked(); }
     touch := TouchArea { clicked => { root.clicked(); } }
     @children
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 /// Push button with a tooltip.
@@ -93,7 +93,7 @@ export component WrapCheck inherits HorizontalLayout {
                 accessible-role: none;
             }
         }
-        if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+        TipLayer { tip: root.tip; }
     }
 }
 
@@ -132,14 +132,7 @@ export component ColorButton inherits Rectangle {
     border-color: focus.has-focus ? Theme.accent : Theme.ink.with-alpha(0.35);
     background: value;
     opacity: enabled ? 1 : 0.45;
-    focus := FocusScope {
-        enabled: root.enabled;
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) { popup.show(); return accept; }
-            reject
-        }
-    }
+    focus := ClickKeys { enabled: root.enabled; clicked => { popup.show(); } }
     touch := TouchArea { enabled: root.enabled; clicked => { popup.show(); } }
     popup := PopupWindow {
         x: 0px;
@@ -147,11 +140,7 @@ export component ColorButton inherits Rectangle {
         width: 248px;
         height: 138px;
         close-policy: close-on-click-outside;
-        Rectangle {
-            background: Theme.background;
-            border-width: 1px;
-            border-color: Theme.line;
-            border-radius: Theme.radius;
+        PopupFrame {
             VerticalLayout {
                 padding: 10px;
                 spacing: 10px;

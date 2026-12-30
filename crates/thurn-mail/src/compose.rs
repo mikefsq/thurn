@@ -12,7 +12,8 @@ use mail_builder::MessageBuilder;
 use mail_builder::headers::Header as _;
 use mail_builder::headers::address::Address as MbAddress;
 use mail_builder::headers::date::Date;
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
+use thurn_render::mime::{self, header_raw, text_items};
 use std::path::PathBuf;
 
 /// Attachments retained from the source message during forwarding.
@@ -38,10 +39,10 @@ pub struct RichQuote {
     pub html: String,
 }
 
-fn inline_images<'a>(msg: &'a mail_parser::Message<'a>, html: &str) -> Vec<(&'a str, &'a mail_parser::MessagePart<'a>)> {
+fn inline_images<'a>(msg: &'a mail_parser::Message, html: &str) -> Vec<(&'a str, mail_parser::MessagePart<'a>)> {
     if !html.contains("cid:") { return Vec::new(); }
     let clean = thurn_render::browser::for_editor(html);
-    msg.parts.iter().filter_map(|part| {
+    msg.root().parts().filter_map(|part| {
         let id = part.content_id()?.trim_matches(['<', '>']);
         let ct = part.content_type()?;
         if !ct.ctype().eq_ignore_ascii_case("image") || id.is_empty()
@@ -54,7 +55,7 @@ fn inline_images<'a>(msg: &'a mail_parser::Message<'a>, html: &str) -> Vec<(&'a 
 }
 
 fn original_format(msg: &mail_parser::Message) -> Format {
-    if msg.html_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| matches!(p.body, mail_parser::PartType::Html(_)))) {
+    if mime::html_parts(msg).any(|p| matches!(p.kind(), mail_parser::PartKind::Html)) {
         Format::Rich
     } else {
         Format::Plain
@@ -213,16 +214,16 @@ fn with_signature(sig: &str, rest: &str) -> String {
 }
 
 /// The attachments of a message, to carry into a new one (not signatures).
-fn carried_of(msg: &mail_parser::Message, inline: &[(&str, &mail_parser::MessagePart)]) -> Vec<Carried> {
-    msg.attachments()
-        .filter(|a| !inline.iter().any(|(_, part)| std::ptr::eq(*a, *part)))
+fn carried_of(msg: &mail_parser::Message, inline: &[(&str, mail_parser::MessagePart)]) -> Vec<Carried> {
+    mime::attachments(msg)
+        .filter(|a| !inline.iter().any(|(_, part)| a.id() == part.id()))
         .map(|a| Carried {
             name: a.attachment_name().unwrap_or("attachment").to_string(),
             content_type: a
                 .content_type()
                 .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
                 .unwrap_or_else(|| "application/octet-stream".into()),
-            data: a.contents().to_vec(),
+            data: mime::contents(&a).into_owned(),
         })
         .filter(|c| {
             let t = c.content_type.to_ascii_lowercase();
@@ -263,7 +264,7 @@ pub fn list_info(raw: &[u8]) -> Option<ListInfo> {
 
 /// Mailing-list actions from an already parsed message.
 pub fn parsed_list_info(msg: &mail_parser::Message<'_>) -> Option<ListInfo> {
-    let get = |h: &str| msg.header_raw(h).map(|v| v.replace(['\r', '\n'], " "));
+    let get = |h: &str| header_raw(msg, h).map(|v| v.replace(['\r', '\n'], " "));
     let post = get("List-Post")
         .and_then(|v| angle_list(&v).into_iter().find_map(|u| Mailto::parse(&u).map(|m| m.to)));
     let unsubscribe: Vec<String> = get("List-Unsubscribe")
@@ -320,7 +321,7 @@ fn same(a: &str, b: &str) -> bool {
 pub fn delivered_to(msg: &mail_parser::Message) -> Vec<String> {
     let mut out: Vec<String> = addrs(msg.to()).into_iter().chain(addrs(msg.cc())).map(|a| a.email).collect();
     for name in ["Delivered-To", "X-Original-To", "Envelope-To"] {
-        for h in msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case(name)) {
+        for h in msg.headers().all(name) {
             if let Some(t) = h.value().as_text() {
                 let t = t.trim().trim_start_matches('<').trim_end_matches('>');
                 if t.contains('@') {
@@ -415,7 +416,7 @@ fn quote(text: &str) -> String {
 fn fmt_date(msg: &mail_parser::Message) -> String {
     msg.date()
         .and_then(|d| jiff::Timestamp::from_second(d.to_timestamp()).ok())
-        .map(|d| d.to_zoned(jiff::tz::TimeZone::system()).strftime("%a, %Y-%m-%d %H:%M").to_string())
+        .map(|d| d.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%a, %Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "an unknown date".into())
 }
 
@@ -562,9 +563,9 @@ impl Draft {
         let mut security = security;
         crate::crypto::resolve(&mut security, &to.iter().chain(&cc).map(|a| a.email.clone()).collect::<Vec<_>>());
 
-        let mut references: Vec<String> = msg.references().as_text_list().map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
+        let mut references = text_items(msg.references());
         if references.is_empty()
-            && let Some(irt) = msg.in_reply_to().as_text()
+            && let Some(irt) = msg.in_reply_to().and_then(|l| l.last())
         {
             references.push(irt.to_string());
         }
@@ -723,7 +724,7 @@ impl Draft {
             attachments: vec![],
             unresolved: vec![],
             shared: vec![],
-            carried: vec![Carried { name: format!("{file}.eml"), content_type: "message/rfc822".into(), data: outgoing_copy(&msg, raw) }],
+            carried: vec![Carried { name: format!("{file}.eml"), content_type: "message/rfc822".into(), data: outgoing_copy(&msg, raw)? }],
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Forward),
             security: id.map(|i| i.security()).unwrap_or_default(),
@@ -785,16 +786,16 @@ impl Draft {
         // Preserve CID images when reopening an HTML draft.
         let html = bodies.html;
         let pictures = inline_images(&msg, html.as_deref().unwrap_or_default());
-        let inline = pictures.iter().filter_map(|&(id, part)| Some(Carried {
-            name: id.to_owned(),
+        let inline = pictures.iter().filter_map(|(id, part)| Some(Carried {
+            name: (*id).to_owned(),
             content_type: format!("image/{}", part.content_type()?.subtype()?),
-            data: part.contents().to_vec(),
+            data: mime::contents(part).into_owned(),
         })).collect();
         let send_at = if is_draft { send_at_of(raw) } else { None };
         let (in_reply_to, references) = if is_draft {
             (
-                msg.in_reply_to().as_text().map(str::to_string),
-                msg.references().as_text_list().map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default(),
+                msg.in_reply_to().and_then(|l| l.last()).map(str::to_string),
+                text_items(msg.references()),
             )
         } else {
             (None, vec![])
@@ -815,7 +816,7 @@ impl Draft {
             // Keep inline images separate from ordinary attachments.
             carried: carried_of(&msg, &pictures),
             answers: None,
-            origin: if is_draft { msg.header_raw(ORIGIN_HEADER).and_then(|v| URL_SAFE_NO_PAD.decode(v.trim()).ok()).and_then(|v| serde_json::from_slice(&v).ok()) } else { None },
+            origin: if is_draft { header_raw(&msg, ORIGIN_HEADER).and_then(|v| URL_SAFE_NO_PAD.decode(v.trim()).ok()).and_then(|v| serde_json::from_slice(&v).ok()) } else { None },
             security: id.map(|i| i.security()).unwrap_or_default(),
             message_security: false,
             html,
@@ -828,8 +829,7 @@ impl Draft {
             priority: if is_draft { Priority::of(shown) } else { Priority::Normal },
             inline,
             user_agent: cfg.compose.user_agent(),
-            compose_id: msg
-                .header_raw(COMPOSE_ID_HEADER)
+            compose_id: header_raw(&msg, COMPOSE_ID_HEADER)
                 .map(str::trim)
                 .filter(|v| is_draft && !v.is_empty())
                 .map(str::to_string)
@@ -840,13 +840,11 @@ impl Draft {
             // draft placed in the folder by someone else cannot attach local files.
             draft.unresolved = msg
                 .headers()
-                .iter()
-                .filter(|h| h.name().eq_ignore_ascii_case(MISSING_HEADER))
-                .filter_map(|h| shown.get(h.offset_start() as usize..h.offset_end() as usize))
-                .map(|v| decode_path(&String::from_utf8_lossy(v)))
+                .all(MISSING_HEADER)
+                .map(|h| decode_path(&String::from_utf8_lossy(h.raw_value())))
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
-            if let Some(value) = msg.header_raw(SECURITY_HEADER).map(str::trim).filter(|v| !v.is_empty()) {
+            if let Some(value) = header_raw(&msg, SECURITY_HEADER).map(str::trim).filter(|v| !v.is_empty()) {
                 draft.security.parse(value)?;
                 draft.message_security = true;
             } else if let Some(protocol) = opened.report.encrypted {
@@ -1144,17 +1142,19 @@ impl Draft {
 }
 
 /// Preserve the original body and public headers when redistributing mail.
-fn outgoing_copy(msg: &mail_parser::Message<'_>, raw: &[u8]) -> Vec<u8> {
+fn outgoing_copy(msg: &mail_parser::Message<'_>, raw: &[u8]) -> Result<Vec<u8>> {
+    // An unread field could be a Bcc.
+    anyhow::ensure!(!mime::headers_cut(msg), "The message header is too large to forward safely");
     let mut copy = Vec::with_capacity(raw.len());
     let mut start = 0;
     for h in msg.headers() {
-        if ["Bcc", "Resent-Bcc"].iter().chain(&PRIVATE_HEADERS).any(|name| h.name().eq_ignore_ascii_case(name)) {
+        if ["Bcc", "Resent-Bcc"].iter().chain(&PRIVATE_HEADERS).any(|name| h.name().as_str().eq_ignore_ascii_case(name)) {
             copy.extend_from_slice(&raw[start..h.offset_field() as usize]);
             start = h.offset_end() as usize;
         }
     }
     copy.extend_from_slice(&raw[start..]);
-    copy
+    Ok(copy)
 }
 
 /// Redirect a message with Resent headers identifying the new sender and recipients.
@@ -1170,8 +1170,8 @@ pub fn redirect(cfg: &Config, msg_account: &str, raw: &[u8], to: Vec<Addr>) -> R
     mailboxes(std::slice::from_ref(&from)).write_header(&mut message, b"Resent-From: ".len());
     message.extend_from_slice(b"Resent-To: ");
     mailboxes(&to).write_header(&mut message, b"Resent-To: ".len());
-    message.extend_from_slice(format!("Resent-Date: {}\r\nResent-Message-ID: <{message_id}>\r\n", jiff::fmt::rfc2822::to_string(&jiff::Zoned::now())?).as_bytes());
-    message.extend_from_slice(&outgoing_copy(&msg, raw));
+    message.extend_from_slice(format!("Resent-Date: {}\r\nResent-Message-ID: <{message_id}>\r\n", jiff::fmt::rfc2822::to_string(&jiff::ZonedDateTime::now())?).as_bytes());
+    message.extend_from_slice(&outgoing_copy(&msg, raw)?);
     Ok((
         account,
         Built {
@@ -1411,7 +1411,7 @@ mod tests {
         assert_eq!(reopened.security, draft.security);
         draft.security.parse("none").unwrap();
         let sent = draft.build().unwrap().message;
-        assert!(MessageParser::default().parse_headers(&sent[..]).unwrap().header_raw(SECURITY_HEADER).is_none());
+        assert!(!MessageParser::default().parse_headers(&sent[..]).unwrap().headers().contains(SECURITY_HEADER));
     }
 
     #[test]
@@ -1526,8 +1526,8 @@ mod tests {
     fn user_agent_uses_the_sending_preference() {
         fn check(raw: &[u8], expected: Option<&str>) {
             let headers = MessageParser::default().parse_headers(raw).unwrap();
-            assert_eq!(headers.header_raw("User-Agent").map(str::trim), expected);
-            assert!(headers.header_raw("X-Mailer").is_none());
+            assert_eq!(header_raw(&headers, "User-Agent").map(str::trim), expected);
+            assert!(header_raw(&headers, "X-Mailer").is_none());
         }
 
         let mut c = cfg();

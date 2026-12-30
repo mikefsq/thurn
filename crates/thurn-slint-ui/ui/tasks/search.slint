@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, VerticalBox } from "std-widgets.slint";
-import { Theme, Label, DimLabel, Title, ToolButton } from "../common/widgets.slint";
+import { Theme, Label, DimLabel, Title, ToolButton, PopupFrame } from "../common/widgets.slint";
 import { Icons } from "../common/icons.slint";
 
 export global TaskSearch {
@@ -80,11 +80,7 @@ export component FilterButton inherits Rectangle {
         x: 0;
         y: root.height + 2px;
         close-policy: PopupClosePolicy.close-on-click-outside;
-        Rectangle {
-            background: Theme.background;
-            border-width: 1px;
-            border-color: Theme.line;
-            border-radius: Theme.radius;
+        PopupFrame {
             FocusScope {
                 focus-on-click: false;
                 key-pressed(event) => {

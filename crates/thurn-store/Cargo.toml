@@ -20,7 +20,7 @@ idna.workspace = true
 jiff.workspace = true
 log = { workspace = true, features = ["kv"] }
 mail-parser.workspace = true
-rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "functions"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.11.3"

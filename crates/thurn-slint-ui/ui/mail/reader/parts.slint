@@ -1,5 +1,5 @@
 import { Button } from "std-widgets.slint";
-import { Theme, Icons, Icon, Label, DimLabel } from "../../common/widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel, TipLayer, ClickKeys } from "../../common/widgets.slint";
 import { Link, Reader } from "state.slint";
 
 /// One line that elides, and becomes selectable text once clicked.
@@ -51,7 +51,7 @@ export component SelectLine inherits Rectangle {
             accessible-label: root.name + ": " + root.text;
         }
     }
-    if root.tip != "" && !root.wrap: Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip != "" && !root.wrap ? root.tip : ""; }
 }
 
 /// Heading that opens and closes the rows below it.
@@ -73,13 +73,7 @@ export component Fold inherits Rectangle {
     accessible-expanded: root.open;
     accessible-action-default => { root.clicked(); }
     accessible-action-expand => { root.clicked(); }
-    scope := FocusScope {
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
-            reject
-        }
-    }
+    scope := ClickKeys { clicked => { root.clicked(); } }
     touch := TouchArea { clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-left: 4px;
@@ -88,7 +82,7 @@ export component Fold inherits Rectangle {
         VerticalLayout { alignment: center; Icon { source: root.open ? Icons.pan-down : Icons.pan-end; } }
         Label { text: root.text; font-weight: root.bold ? 700 : 400; horizontal-stretch: 1; min-width: 0px; }
     }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 /// Item of a menu that needs tooltips or rows the native menu lacks.
@@ -101,28 +95,22 @@ export component Row inherits Rectangle {
     min-height: Theme.font * 2;
     border-radius: Theme.radius;
     background: enabled && (touch.has-hover || scope.has-focus) ? Theme.hover : transparent;
-    opacity: enabled ? 1 : 0.45;
+    /// Opacity of each part. On the root it makes Slint paste the whole row at every use.
+    property <float> dim: enabled ? 1 : 0.45;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
-    scope := FocusScope {
-        enabled: root.enabled;
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
-            reject
-        }
-    }
+    scope := ClickKeys { enabled: root.enabled; clicked => { root.clicked(); } }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
         spacing: 12px;
-        Label { text: root.text; horizontal-stretch: 1; }
-        if root.submenu: VerticalLayout { alignment: center; Icon { source: Icons.pan-end; } }
+        Label { text: root.text; opacity: root.dim; horizontal-stretch: 1; }
+        if root.submenu: VerticalLayout { alignment: center; Icon { source: Icons.pan-end; opacity: root.dim; } }
     }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }
 
 export component Card inherits Rectangle {

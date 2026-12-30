@@ -1,5 +1,5 @@
 import { Button, ScrollView, Spinner, VerticalBox } from "std-widgets.slint";
-import { Theme, Cmd, Banner, Tone, Label, DimLabel, Title, Icon, Icons, Line, ToolButton, CmdButton } from "../common/widgets.slint";
+import { Theme, Cmd, Banner, Tone, Label, DimLabel, Title, Icon, Icons, Line, ToolButton, CmdButton, Frame, TipButton, TipLayer } from "../common/widgets.slint";
 import { Side, SideButton } from "sidebar.slint";
 
 export struct PendingSend { id: string, text: string, countdown: string }
@@ -73,15 +73,15 @@ export component StatusBar inherits Rectangle {
             min-width: 0px;
             accessible-role: AccessibleRole.text;
         }
-        if Shell.undo != "": Button {
+        if Shell.undo != "": TipButton {
             text: Shell.undo;
+            tip: "Restore messages to their original folders (\{@keys(Control + Z).to-string()})";
             clicked => { Cmd.run("undo", ""); }
-            Tooltip { text: @markdown("Restore messages to their original folders (\{@keys(Control + Z).to-string()})"); }
         }
         if Shell.offline: Rectangle {
             horizontal-stretch: 0;
             Small { text: "Offline"; }
-            Tooltip { text: @markdown("Sync will resume when the network reconnects"); }
+            TipLayer { tip: "Sync will resume when the network reconnects"; }
         }
         // Fixed width, so the status text does not move when the count changes.
         DimLabel { text: Shell.count; font-size: Theme.small; width: Theme.small * 23; horizontal-alignment: right; }
@@ -208,7 +208,7 @@ export component SignInBanners inherits VerticalLayout {
             horizontal-stretch: 100000;
             spacing: 8px;
             VerticalLayout { alignment: center; Icon { source: Icons.dialog-warning; } }
-            Label { text: row.text; horizontal-stretch: 1; accessible-role: AccessibleRole.text; Tooltip { text: @markdown("\{row.text}"); } }
+            Label { text: row.text; horizontal-stretch: 1; accessible-role: AccessibleRole.text; TipLayer { tip: row.text; } }
             Button {
                 text: row.sign-in ? "Sign In Again…" : "Account Settings…";
                 clicked => { Shell.repair(row.account, row.sign-in); }
@@ -230,7 +230,7 @@ export component PendingSends inherits VerticalLayout {
                 padding-left: 8px;
                 padding-right: 8px;
                 spacing: 8px;
-                Small { text: row.text; horizontal-stretch: 1; accessible-role: AccessibleRole.text; Tooltip { text: @markdown("\{row.text}"); } }
+                Small { text: row.text; horizontal-stretch: 1; accessible-role: AccessibleRole.text; TipLayer { tip: row.text; } }
                 Small { text: row.countdown; accessible-role: AccessibleRole.text; }
                 Button { text: "Send Now"; accessible-label: "Send " + row.text + " now"; clicked => { Shell.send-now(row.id); } }
                 Button { text: "Undo Send"; accessible-label: "Undo Send for " + row.text; clicked => { Shell.undo-send(row.id); } }
@@ -265,5 +265,21 @@ export component Welcome inherits ScrollView {
                 }
             }
         }
+    }
+}
+
+/// Keys of a mail window. Tracks held Control and Shift, and blocks keys under a dialog.
+export component WindowKeys inherits FocusScope {
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    capture-key-pressed(event) => {
+        if (event.text == Key.Control) { Shell.control-held = true; }
+        if (event.text == Key.Shift) { Shell.shift-held = true; }
+        Frame.blocked ? accept : reject
+    }
+    capture-key-released(event) => {
+        if (event.text == Key.Control) { Shell.control-held = false; }
+        if (event.text == Key.Shift) { Shell.shift-held = false; }
+        reject
     }
 }

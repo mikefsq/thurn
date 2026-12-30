@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, RadioGroup, ScrollView } from "std-widgets.slint";
-import { AppWindow, ButtonRow, DimLabel, Frame, Label, PeekButton, Theme, Title } from "../common/widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Label, PeekButton, Theme, Title, TipLayer, StatusLabel } from "../common/widgets.slint";
 import { SelectText } from "widgets.slint";
 import { Check, Choice, ChoiceRow, DirRow, Form, HelpRow, Page, PickRow, Row, SecretRow, TextField, TextRow } from "form.slint";
 import { OAuthProvider } from "account-data.slint";
@@ -68,43 +68,78 @@ component Protocols inherits Rectangle {
             }
         }
     }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
+}
+
+/// Takes the focus when it was the last choice.
+component ServiceButton inherits Button {
+    in property <string> last;
+    property <bool> ready;
+    init => { self.ready = true; }
+    // In init the rows below do not exist yet, and focus would scroll.
+    changed ready => { if (self.text == root.last) { self.focus(); } }
 }
 
 component ChooserPage inherits Page {
     in property <string> last;
     callback choose(name: string);
-    for name in ["Google", "Microsoft 365", "Fastmail", "iCloud", "File Storage", "Local Maildir"]: Button {
-        text: name;
-        property <bool> ready;
-        init => { self.ready = true; }
-        changed ready => { if (name == root.last) { self.focus(); } }
-        clicked => { root.choose(name); }
-    }
+    for name in ["Google", "Microsoft 365", "Fastmail", "iCloud", "File Storage", "Local Maildir"]: ServiceButton { text: name; last: root.last; clicked => { root.choose(name); } }
     Title { text: "Manual setup"; }
     for pair in [["IMAP", "JMAP"], ["CalDAV", "CardDAV"]]: HorizontalLayout {
         spacing: 8px;
-        for name in pair: Button {
+        for name in pair: ServiceButton {
             width: (root.visible-width - 32px) / 2;
             text: name;
-            property <bool> ready;
-            init => { self.ready = true; }
-            // In init the rows below do not exist yet, and focus would scroll.
-            changed ready => { if (name == root.last) { self.focus(); } }
+            last: root.last;
             clicked => { root.choose(name); }
         }
     }
 }
 
-component Status inherits Label {
-    in property <bool> error;
-    color: error ? Theme.error : Theme.foreground;
-    wrap: word-wrap;
-    overflow: clip;
-    accessible-role: AccessibleRole.text;
+component MaybeText inherits VerticalLayout {
+    in property <bool> show: true;
+    in property <string> key;
+    in property <string> label;
+    in property <string> hint;
+    in property <string> tip;
+    padding-bottom: root.show ? 6px : 0px;
+    if root.show: TextRow { key: root.key; label: root.label; hint: root.hint; tip: root.tip; }
+}
+
+/// Empty `options` asks Rust.
+component MaybeChoice inherits VerticalLayout {
+    in property <bool> show;
+    in property <string> key;
+    in property <string> label;
+    in property <[string]> options: Form.choices(Form.rev, self.key);
+    padding-bottom: root.show ? 6px : 0px;
+    if root.show: ChoiceRow { key: root.key; label: root.label; options: root.options; }
+}
+
+/// Protocol choice, switch and address of contacts or calendars.
+component Service inherits Row {
+    in property <SetupRows> rows;
+    in property <string> service;
+    in property <bool> jmap-first;
+    in property <string> first;
+    in property <string> second;
+    in property <string> tip;
+    in property <bool> enable;
+    in property <bool> has-dav;
+    in property <string> dav;
+    in property <string> dav-name;
+    if root.rows.protocols: HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        Protocols { key: root.service + ".native"; jmap-first: root.jmap-first; first: root.first; second: root.second; tip: root.tip; }
+        if root.enable: Check { key: root.service + ".on"; text: "Enable " + root.service; }
+    }
+    if root.has-dav: TextField { key: root.dav; name: root.dav-name; hint: root.rows.generic-jmap ? root.dav-name : "Optional " + root.dav-name; }
 }
 
 component MailPage inherits Page {
+    /// Key prefix of the contacts and calendars switches. "" has none.
+    property <string> services: rows.google-sign-in ? "google" : rows.preset == SetupPreset.microsoft ? "microsoft" : rows.preset == SetupPreset.icloud ? "icloud" : "";
     in property <SetupRows> rows;
     in property <styled-text> hint;
     in property <bool> has-hint;
@@ -116,83 +151,77 @@ component MailPage inherits Page {
     callback add;
     callback open-link(url: string);
     changed action-focus => { action.focus(); }
+    // Each `if` with its own body is a component of its own in the generated code. Rows below share bodies.
+    // Rows carry their gap at the bottom, so a hidden row takes no space.
     VerticalLayout {
-        spacing: 6px;
-        if root.rows.email: TextRow { key: "email"; label: "Email"; hint: "me@example.com"; }
-        if root.rows.apple: TextRow { key: "apple"; label: "Apple Account"; }
-        TextRow { key: "display"; label: "Display name"; hint: "Defaults to your email address"; tip: "Shown in Thurn. Recipients see Your name instead."; }
-        if root.rows.email: TextRow { key: "name"; label: "Your name"; hint: "Your Name"; }
-        if root.rows.google-mode: ChoiceRow { key: "google_mode"; label: "Sign in with"; options: ["Google sign-in", "App password (mail only)"]; }
-        if root.rows.password: SecretRow { key: "password"; label: root.rows.password-label; hint: root.rows.password-hint; }
-        if root.rows.imap: TextRow { key: "imap"; label: "IMAP server"; hint: "imap.example.com"; }
-        if root.rows.outgoing: ChoiceRow { key: "outgoing"; label: "Send using"; options: ["JMAP submission", "SMTP"]; }
-        if root.rows.smtp: TextRow { key: "smtp"; label: "SMTP server"; hint: "smtp.example.com"; }
-        if root.rows.preset == SetupPreset.fastmail: ChoiceRow { key: "transport"; label: "Incoming mail"; options: ["JMAP", "IMAP"]; }
-        if root.rows.preset == SetupPreset.fastmail: ChoiceRow { key: "fast_auth"; label: "Authentication"; }
-        if root.rows.fast-oauth: Registration { key: "fastmail"; provider: OAuthProvider.fastmail; }
-        if root.rows.generic-jmap: ChoiceRow { key: "generic_auth"; label: "Authentication"; options: ["Password", "API token"]; }
-        if root.rows.generic-jmap: TextRow { key: "jmap_url"; label: "JMAP base URL"; hint: "https://mail.example.com"; }
-        if root.rows.services: Row {
-            label: "Contacts";
-            if root.rows.protocols: HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-                Protocols {
-                    key: "contacts.native";
-                    jmap-first: true;
-                    first: "JMAP";
-                    second: "CardDAV";
-                    tip: root.rows.app-password ? "JMAP contacts require Fastmail sign-in or a JMAP API token." : "";
-                }
-                if root.rows.enable-contacts: Check { key: "contacts.on"; text: "Enable contacts"; }
+        MaybeText { show: root.rows.email; key: "email"; label: "Email"; hint: "me@example.com"; }
+        MaybeText { show: root.rows.apple; key: "apple"; label: "Apple Account"; }
+        MaybeText { key: "display"; label: "Display name"; hint: "Defaults to your email address"; tip: "Shown in Thurn. Recipients see Your name instead."; }
+        MaybeText { show: root.rows.email; key: "name"; label: "Your name"; hint: "Your Name"; }
+        MaybeChoice { show: root.rows.google-mode; key: "google_mode"; label: "Sign in with"; options: ["Google sign-in", "App password (mail only)"]; }
+        if root.rows.password: VerticalLayout { padding-bottom: 6px; SecretRow { key: "password"; label: root.rows.password-label; hint: root.rows.password-hint; } }
+        MaybeText { show: root.rows.imap; key: "imap"; label: "IMAP server"; hint: "imap.example.com"; }
+        MaybeChoice { show: root.rows.outgoing; key: "outgoing"; label: "Send using"; options: ["JMAP submission", "SMTP"]; }
+        MaybeText { show: root.rows.smtp; key: "smtp"; label: "SMTP server"; hint: "smtp.example.com"; }
+        MaybeChoice { show: root.rows.preset == SetupPreset.fastmail; key: "transport"; label: "Incoming mail"; options: ["JMAP", "IMAP"]; }
+        MaybeChoice { show: root.rows.preset == SetupPreset.fastmail; key: "fast_auth"; label: "Authentication"; }
+        if root.rows.fast-oauth: VerticalLayout { padding-bottom: 6px; Registration { key: "fastmail"; provider: OAuthProvider.fastmail; } }
+        MaybeChoice { show: root.rows.generic-jmap; key: "generic_auth"; label: "Authentication"; options: ["Password", "API token"]; }
+        MaybeText { show: root.rows.generic-jmap; key: "jmap_url"; label: "JMAP base URL"; hint: "https://mail.example.com"; }
+        if root.rows.services: VerticalLayout {
+            spacing: 6px;
+            padding-bottom: 6px;
+            Service {
+                label: "Contacts";
+                service: "contacts";
+                rows: root.rows;
+                jmap-first: true;
+                first: "JMAP";
+                second: "CardDAV";
+                tip: root.rows.app-password ? "JMAP contacts require Fastmail sign-in or a JMAP API token." : "";
+                enable: root.rows.enable-contacts;
+                has-dav: root.rows.carddav;
+                dav: "carddav";
+                dav-name: "CardDAV base URL";
             }
-            if root.rows.carddav: TextField {
-                key: "carddav";
-                name: "CardDAV base URL";
-                hint: root.rows.generic-jmap ? "CardDAV base URL" : "Optional CardDAV base URL";
-            }
-        }
-        if root.rows.services: Row {
-            label: "Calendars";
-            if root.rows.protocols: HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-                Protocols {
-                    key: "calendars.native";
-                    first: "CalDAV";
-                    second: "JMAP (experimental)";
-                    tip: "Sync and edit events on servers that support JMAP Calendars.";
-                }
-                if root.rows.enable-calendars: Check { key: "calendars.on"; text: "Enable calendars"; }
-            }
-            if root.rows.caldav: TextField {
-                key: "caldav";
-                name: "CalDAV base URL";
-                hint: root.rows.generic-jmap ? "CalDAV base URL" : "Optional CalDAV base URL";
+            Service {
+                label: "Calendars";
+                service: "calendars";
+                rows: root.rows;
+                first: "CalDAV";
+                second: "JMAP (experimental)";
+                tip: "Sync and edit events on servers that support JMAP Calendars.";
+                enable: root.rows.enable-calendars;
+                has-dav: root.rows.caldav;
+                dav: "caldav";
+                dav-name: "CalDAV base URL";
             }
         }
-        if root.rows.routes: ChoiceRow { key: "ms_receive"; label: "Receive via"; options: ["Graph", "IMAP"]; }
-        if root.rows.routes: ChoiceRow { key: "ms_send"; label: "Send via"; options: ["Graph", "SMTP"]; }
-        if root.rows.preset == SetupPreset.microsoft: Registration { key: "microsoft"; provider: OAuthProvider.microsoft; }
-        if root.rows.google-sign-in: Registration { key: "google"; provider: OAuthProvider.google; }
+        MaybeChoice { show: root.rows.routes; key: "ms_receive"; label: "Receive via"; options: ["Graph", "IMAP"]; }
+        MaybeChoice { show: root.rows.routes; key: "ms_send"; label: "Send via"; options: ["Graph", "SMTP"]; }
+        if root.rows.preset == SetupPreset.microsoft || root.rows.google-sign-in: VerticalLayout {
+            padding-bottom: 6px;
+            Registration { key: root.services; provider: root.rows.google-sign-in ? OAuthProvider.google : OAuthProvider.microsoft; }
+        }
         Row {
             label: "Use for";
             inset: 1px;
+            padding-bottom: 6px;
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 Check { key: "use.mail"; text: "Mail"; }
-                if root.rows.google-sign-in: Check { key: "google.contacts"; text: "Contacts"; }
-                if root.rows.google-sign-in: Check { key: "google.calendars"; text: "Calendars"; }
-                if root.rows.preset == SetupPreset.microsoft: Check { key: "microsoft.contacts"; text: "Contacts"; }
-                if root.rows.preset == SetupPreset.microsoft: Check { key: "microsoft.calendars"; text: "Calendars"; }
-                if root.rows.preset == SetupPreset.icloud: Check { key: "icloud.contacts"; text: "Contacts"; }
-                if root.rows.preset == SetupPreset.icloud: Check { key: "icloud.calendars"; text: "Calendars"; }
+                if root.services != "": HorizontalLayout {
+                    spacing: 8px;
+                    Check { key: root.services + ".contacts"; text: "Contacts"; }
+                    Check { key: root.services + ".calendars"; text: "Calendars"; }
+                }
                 if root.rows.tasks: Check { key: "use.tasks"; text: "Tasks"; tip: root.rows.tasks-tip; }
             }
         }
-        if root.rows.sources: PickRow { key: "sources"; label: "Invitations from"; }
+        if root.rows.sources: VerticalLayout { padding-bottom: 6px; PickRow { key: "sources"; label: "Invitations from"; } }
         if root.has-hint: Row {
+            padding-bottom: 6px;
             StyledText {
                 text: root.hint;
                 default-color: Theme.dim;
@@ -201,13 +230,14 @@ component MailPage inherits Page {
                 link-clicked(url) => { root.open-link(url); }
             }
         }
-        if root.rows.google-sign-in: GooglePrivacy { open-link(url) => { root.open-link(url); } }
+        if root.rows.google-sign-in: VerticalLayout { padding-bottom: 6px; GooglePrivacy { open-link(url) => { root.open-link(url); } } }
         if root.first && Form.on(Form.rev, "use.mail"): Row {
             inset: 1px;
+            padding-bottom: 6px;
             Check { key: "clamd"; text: "Scan incoming attachments with the ClamAV daemon"; }
             if root.clamd-note != "": DimLabel { text: root.clamd-note; }
         }
-        if root.status != "": Status { text: root.status; error: root.status-error; }
+        if root.status != "": VerticalLayout { padding-bottom: 6px; StatusLabel { text: root.status; error: root.status-error; } }
         Row {
             HorizontalLayout {
                 alignment: start;
@@ -226,7 +256,7 @@ component LocalPage inherits Page {
         DirRow { key: "local.path"; label: "Maildir"; hint: "Maildir folder"; button: "Browse…"; }
         Row { inset: 1px; Check { key: "local.create"; text: "Create a new Maildir"; } }
         if Form.on(Form.rev, "local.create"): HelpRow { text: "Choose an empty folder or enter the path for a new folder."; }
-        if root.status != "": Row { Status { text: root.status; error: true; } }
+        if root.status != "": Row { StatusLabel { text: root.status; error: true; } }
         Row {
             HorizontalLayout {
                 alignment: start;
@@ -260,7 +290,7 @@ component DavPage inherits Page {
             link-color: Theme.accent;
             link-clicked(url) => { root.open-link(url); }
         }
-        if root.status != "": Status { text: root.status; error: true; }
+        if root.status != "": StatusLabel { text: root.status; error: true; }
         Row {
             HorizontalLayout {
                 alignment: start;
@@ -276,7 +306,7 @@ component NewStoragePage inherits Page {
     callback add;
     callback test;
     StorageForm { }
-    if root.status != "": Status { text: root.status; error: root.status-error; }
+    if root.status != "": StatusLabel { text: root.status; error: root.status-error; }
     HorizontalLayout {
         alignment: start;
         spacing: 6px;
@@ -386,8 +416,10 @@ export component SignInWindow inherits AppWindow {
             alignment: start;
             spacing: 8px;
             Button { text: "Cancel"; clicked => { Frame.close(); } }
-            if root.failure == "": Button { text: "Reopen Browser"; clicked => { root.reopen(); } }
-            if root.failure != "": Button { text: "Retry Sign-In"; clicked => { root.retry(); } }
+            Button {
+                text: root.failure == "" ? "Reopen Browser" : "Retry Sign-In";
+                clicked => { if (root.failure == "") { root.reopen(); } else { root.retry(); } }
+            }
         }
     }
 }
@@ -609,10 +641,13 @@ export component PassphraseWindow inherits AppWindow {
                 wrap: word-wrap;
             }
         }
-        if root.allow-storage-keys: CheckBox { text: "Include file storage secret keys"; checked <=> root.keys; }
-        if root.allow-storage-keys: DimLabel {
-            text: "To restore storage accounts, sharing rules and any included keys, choose Recover this device in Import Accounts.";
-            wrap: word-wrap;
+        if root.allow-storage-keys: VerticalLayout {
+            spacing: 8px;
+            CheckBox { text: "Include file storage secret keys"; checked <=> root.keys; }
+            DimLabel {
+                text: "To restore storage accounts, sharing rules and any included keys, choose Recover this device in Import Accounts.";
+                wrap: word-wrap;
+            }
         }
         if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
         ButtonRow {
@@ -636,16 +671,22 @@ export component BackupWindow inherits AppWindow {
     VerticalLayout {
         padding: 12px;
         spacing: 10px;
-        if root.sending: Label { text: "Backup name (defaults to this computer’s hostname)"; }
-        if root.sending: LineEdit { text <=> root.name; accessible-label: "Backup name"; }
-        if root.sending: DimLabel { text: "A UTC timestamp is added: <name>_<timestamp>.backup"; wrap: word-wrap; }
+        if root.sending: VerticalLayout {
+            spacing: 10px;
+            Label { text: "Backup name (defaults to this computer’s hostname)"; }
+            LineEdit { text <=> root.name; accessible-label: "Backup name"; }
+            DimLabel { text: "A UTC timestamp is added: <name>_<timestamp>.backup"; wrap: word-wrap; }
+        }
         if !root.sending: ComboBox { model: root.backups; current-index <=> root.selected; enabled: root.backups.length > 0; accessible-label: "Stored backup"; }
         if !root.sending && root.backups.length == 0: Label { text: "No backups found."; }
         if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
         ButtonRow {
             Button { text: "Cancel"; clicked => { Frame.close(); } }
-            if !root.sending: Button { text: "Delete…"; enabled: !root.read-only && root.backups.length > 0; clicked => { root.action("delete"); } }
-            if !root.sending: Button { text: "Download…"; enabled: root.backups.length > 0; clicked => { root.action("fetch"); } }
+            if !root.sending: HorizontalLayout {
+                spacing: Theme.gap;
+                Button { text: "Delete…"; enabled: !root.read-only && root.backups.length > 0; clicked => { root.action("delete"); } }
+                Button { text: "Download…"; enabled: root.backups.length > 0; clicked => { root.action("fetch"); } }
+            }
             Button { text: root.sending ? "Continue…" : "Preview…"; primary: true; enabled: root.sending || root.backups.length > 0; clicked => { root.action(root.sending ? "send" : "review"); } }
         }
     }
@@ -724,33 +765,36 @@ export component JoinWindow inherits AppWindow {
                     text: "These links associate message annotations and calendar data with the accounts above. Changing a link leaves the account setup intact.";
                     wrap: word-wrap;
                 }
-                if root.show-links && root.rows.length > 0: HorizontalLayout {
-                    spacing: 16px;
-                    Title { text: "This device"; width: (root.width - 72px) / 2; }
-                    Title { text: "Existing sync"; }
-                }
                 if root.show-links && root.rows.length > 0: VerticalLayout {
                     spacing: 10px;
-                    for row[i] in root.rows: VerticalLayout {
-                        spacing: 9px;
-                        Rectangle { height: 1px; background: Theme.line; }
-                        HorizontalLayout {
-                            spacing: 16px;
-                            VerticalLayout {
-                                width: (root.width - 72px) / 2;
-                                spacing: 3px;
-                                Label { text: row.account; wrap: word-wrap; }
-                                DimLabel { text: row.login; wrap: word-wrap; }
-                            }
-                            VerticalLayout {
-                                spacing: 3px;
-                                account := ComboBox {
-                                    model: row.choices;
-                                    accessible-label: "Sync account for " + row.account;
-                                    init => { self.current-index = row.selected; }
-                                    selected => { root.pick(i, self.current-index); }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Title { text: "This device"; width: (root.width - 72px) / 2; }
+                        Title { text: "Existing sync"; }
+                    }
+                    VerticalLayout {
+                        spacing: 10px;
+                        for row[i] in root.rows: VerticalLayout {
+                            spacing: 9px;
+                            Rectangle { height: 1px; background: Theme.line; }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                VerticalLayout {
+                                    width: (root.width - 72px) / 2;
+                                    spacing: 3px;
+                                    Label { text: row.account; wrap: word-wrap; }
+                                    DimLabel { text: row.login; wrap: word-wrap; }
                                 }
-                                DimLabel { text: row.status; }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    account := ComboBox {
+                                        model: row.choices;
+                                        accessible-label: "Sync account for " + row.account;
+                                        init => { self.current-index = row.selected; }
+                                        selected => { root.pick(i, self.current-index); }
+                                    }
+                                    DimLabel { text: row.status; }
+                                }
                             }
                         }
                     }

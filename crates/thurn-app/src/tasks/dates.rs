@@ -74,7 +74,7 @@ pub fn shown_date(value: &str, reminder: bool) -> Option<TaskDate> {
     }
     let instant = value.parse::<Timestamp>().ok()?;
     Some(TaskDate::Time {
-        local: instant.to_zoned(TimeZone::system()).datetime(),
+        local: instant.to_zoned_datetime(TimeZone::system()).datetime(),
         zone: None,
     })
 }

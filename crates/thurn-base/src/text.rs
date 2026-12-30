@@ -47,7 +47,7 @@ fn controls_replaced(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
 /// Format a Unix timestamp in the system time zone. Invalid message dates display as blank.
 pub fn format_local(seconds: i64, format: &str) -> String {
     jiff::Timestamp::from_second(seconds)
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime(format).to_string())
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime(format).to_string())
         .unwrap_or_default()
 }
 

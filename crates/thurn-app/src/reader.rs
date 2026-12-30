@@ -3,7 +3,7 @@
 pub mod attachments;
 pub mod actions;
 use crate::{Paths, checks, compose, config::Config, crypto, store::{self, Row, Store}};
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
 use std::{
     cell::{Cell, RefCell},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
@@ -245,7 +245,7 @@ impl Request {
             if self.file.is_none() && let invite::InvitationPreview::Complete(inv) = &mut invite {
                 inv.check_message(&self.cfg, &store, self.row.id);
             }
-            let end = m.parts.first()?.raw_body_offset() as usize;
+            let end = m.root_part().offset_body() as usize;
             Some((invite, mime.raw().get(..end)?.to_vec()))
         });
         let list = visible.and_then(compose::parsed_list_info);
@@ -295,7 +295,7 @@ impl Request {
         let text_pane = page.is_none();
         let mut images = Vec::new();
         if let Some(m) = visible.filter(|_| allow_images && text_pane) {
-            let mut parts = m.attachments();
+            let mut parts = thurn_render::mime::attachments(m);
             for item in items.iter().filter(|a| !a.on_server) {
                 let Some(part) = parts.find(|p| !p.is_content_type("message", "external-body")) else {
                     break;
@@ -305,7 +305,7 @@ impl Request {
                     && (part.content_id().is_some() || !part.content_disposition().is_some_and(|d| d.is_attachment()))
                 {
                     self.check()?;
-                    images.push((item.name.clone(), part.contents().to_vec()));
+                    images.push((item.name.clone(), thurn_render::mime::contents(&part).into_owned()));
                 }
             }
         }

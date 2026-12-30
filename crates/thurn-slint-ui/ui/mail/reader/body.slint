@@ -146,8 +146,10 @@ component TextView inherits Rectangle {
                     padding: 8px;
                     padding-left: 12px;
                     padding-right: max(12px, scroll.visible-width - 12px - root.room);
-                    if Reader.text-note != "": DimLabel { text: Reader.text-note; font-family: Reader.mono; font-size: Reader.text-size; wrap: word-wrap; }
-                    if Reader.text-note != "": Rectangle { height: Reader.text-size; }
+                    if Reader.text-note != "": VerticalLayout {
+                        padding-bottom: Reader.text-size;
+                        DimLabel { text: Reader.text-note; font-family: Reader.mono; font-size: Reader.text-size; wrap: word-wrap; }
+                    }
                     edit := TextInput {
                         property <int> from: self.anchor-position-byte-offset;
                         property <int> until: self.cursor-position-byte-offset;

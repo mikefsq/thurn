@@ -86,7 +86,7 @@ use crate::model::mail::{DraftSchedule, Priority, draft_schedule};
 use crate::maildir::{self, Entry};
 use crate::platform::{filesystem, permissions};
 use anyhow::{Context, Result};
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -679,13 +679,14 @@ impl Store {
             .take(100)
             .collect();
         let mut account = None;
-        for (i, part) in msg.parts.iter().enumerate() {
+        for (i, part) in msg.root().parts().enumerate() {
             let is_cal = part.is_content_type("text", "calendar")
                 || part.is_content_type("application", "ics")
                 || part.attachment_name().is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
             if !is_cal {
                 continue;
             }
+            let data = thurn_render::mime::contents(&part);
             if account.is_none() { account = self.account_of(id)?; }
             permissions::private_dir().recursive(true).create(&self.invites)?;
             let legacy = self.invites.join(format!("{key}-{i}.ics"));
@@ -693,7 +694,7 @@ impl Store {
             // notification.
             let (Some(account), Some(message_id), false) = (&account, message_id, legacy.exists()) else {
                 if !legacy.exists() {
-                    filesystem::replace_private(&legacy, part.contents())?;  // Further lookup requires a Message-ID.
+                    filesystem::replace_private(&legacy, &data)?;  // Further lookup requires a Message-ID.
                 }
                 continue;
             };
@@ -701,11 +702,11 @@ impl Store {
             let name = format!("{key}-{i}.{tag}.ics");
             let path = self.invites.join(&name);
             if !path.exists() {
-                filesystem::replace_private(&path, part.contents())?;
+                filesystem::replace_private(&path, &data)?;
             }
             self.db.execute(
                 "INSERT OR IGNORE INTO invite_sources (file, account, message_id, part, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![name, account, message_id, i as i64, sha_hex(part.contents())],
+                params![name, account, message_id, i as i64, sha_hex(&data)],
             )?;
         }
         Ok(())

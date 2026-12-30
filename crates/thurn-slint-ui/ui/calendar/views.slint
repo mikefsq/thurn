@@ -1,4 +1,4 @@
-import { Theme, Label } from "../common/widgets.slint";
+import { Theme, Label, TipLayer, ClickKeys } from "../common/widgets.slint";
 
 export enum View { day, week, month, year }
 
@@ -143,12 +143,8 @@ export component ChipView inherits EventArea {
         enabled: root.chip.can-move;
         allow-move: true;
         data: Cal.payload(root.chip.id);
-        keys := FocusScope {
-            focus-on-click: false;
-            key-pressed(event) => {
-                if (event.text == Key.Return || event.text == " ") { Cal.open(root.chip.id); return accept; }
-                reject
-            }
+        keys := ClickKeys {
+            clicked => { Cal.open(root.chip.id); }
             touch := TouchArea { clicked => { Cal.open(root.chip.id); } }
             HorizontalLayout {
                 padding-left: root.chip.all-day ? 0px : 4px;
@@ -164,7 +160,7 @@ export component ChipView inherits EventArea {
             }
         }
     }
-    Tooltip { text: @markdown("\{root.chip.tip}"); }
+    TipLayer { tip: root.chip.tip; }
 }
 
 /// Flat text button for a day or month.
@@ -190,14 +186,7 @@ export component DayButton inherits Rectangle {
     accessible-action-default => { root.clicked(); }
     min-height: size * 1.5;
     vertical-stretch: 0;
-    keys := FocusScope {
-        focus-on-click: false;
-        focus-on-tab-navigation: root.tab-stop;
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
-            reject
-        }
-    }
+    keys := ClickKeys { focus-on-tab-navigation: root.tab-stop; clicked => { root.clicked(); } }
     touch := TouchArea { clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-left: 4px;
@@ -211,5 +200,5 @@ export component DayButton inherits Rectangle {
         }
     }
     if root.marked: Rectangle { y: root.height - 3px; width: name.preferred-width; height: 1px; background: root.ink; }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
 }

@@ -1,6 +1,6 @@
 //! Review a fixed draft snapshot before submitting it to the mail engine.
 use crate::{Paths, calendar::Tz, compose::Draft, crypto, jobs, send};
-use jiff::{ToSpan, Zoned, civil::Weekday};
+use jiff::{ToSpan, ZonedDateTime, civil::Weekday};
 
 /// The same duplicate-delivery check applies to sending now and scheduling.
 pub fn prepare(
@@ -139,7 +139,7 @@ pub fn submitting(
     }
 }
 
-pub fn presets(now: &Zoned) -> Vec<(&'static str, i64)> {
+pub fn presets(now: &ZonedDateTime) -> Vec<(&'static str, i64)> {
     let at = |days: i64, hour| {
         Tz::LOCAL
             .strict((now.date() + days.days()).at(hour, 0, 0, 0))

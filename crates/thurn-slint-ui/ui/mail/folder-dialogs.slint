@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
-import { Theme, Cmd, Frame, AppWindow, ButtonRow, Label, DimLabel, SearchField } from "../common/widgets.slint";
+import { Theme, Cmd, Frame, AppWindow, ButtonRow, Label, DimLabel, SearchField, TipLayer } from "../common/widgets.slint";
 
 component ErrorLabel inherits Label {
     color: Theme.error;
@@ -189,7 +189,7 @@ export component PickFolderWindow inherits AppWindow {
                     padding-right: 14px;
                     Label { text: name; horizontal-stretch: 1; color: i == root.current ? Theme.on-selected : Theme.foreground; }
                 }
-                Tooltip { text: @markdown("\{name}"); }
+                TipLayer { tip: name; }
             }
         }
         ButtonRow {

@@ -1,5 +1,5 @@
 import { LineEdit, ListView, DatePickerPopup, Date, Slider, ComboBox, Palette } from "std-widgets.slint";
-import { Theme, Label, DimLabel, ToolButton, FieldButton, SearchField, Icon, Icons } from "../common/widgets.slint";
+import { Theme, Label, DimLabel, ToolButton, FieldButton, SearchField, Icon, Icons, ClickKeys, PopupFrame } from "../common/widgets.slint";
 
 export { Date }
 
@@ -143,11 +143,7 @@ component Rows inherits ListView {
     }
 }
 
-component Popdown inherits Rectangle {
-    background: Theme.background;
-    border-width: 1px;
-    border-color: Theme.line;
-    border-radius: Theme.radius;
+component Popdown inherits PopupFrame {
     drop-shadow-blur: 12px;
     drop-shadow-offset-y: 3px;
     drop-shadow-color: #00000050;
@@ -280,14 +276,7 @@ export component ColorField inherits VerticalLayout {
             accessible-expandable: true;
             accessible-expanded: root.open;
             accessible-action-default => { touch.clicked(); }
-            scope := FocusScope {
-                enabled: root.enabled;
-                focus-on-click: false;
-                key-pressed(event) => {
-                    if (event.text == " " || event.text == Key.Return) { root.open = !root.open; return accept; }
-                    reject
-                }
-            }
+            scope := ClickKeys { enabled: root.enabled; clicked => { root.open = !root.open; } }
             touch := TouchArea { enabled: root.enabled; clicked => { root.open = !root.open; } }
             Rectangle { width: parent.width - 8px; height: parent.height - 8px; border-radius: 2px; background: root.value; }
         }

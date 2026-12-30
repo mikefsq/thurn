@@ -1,7 +1,8 @@
 //! List, save, and open message attachments.
 
 use anyhow::{Context, Result};
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::MessageParser;
+use thurn_render::mime::{self, contents};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,13 +33,12 @@ use crate::platform::quarantine::mark_from_mail;
 pub const SAVE_ONLY: &str = Restriction::LaunchFormat.explain();
 
 pub fn list_parsed(msg: &mail_parser::Message, raw: &[u8]) -> Vec<Attachment> {
-    let mut out: Vec<Attachment> = msg
-        .attachments()
+    let mut out: Vec<Attachment> = mime::attachments(msg)
         .enumerate()
         .filter(|(_, a)| !a.is_content_type("message", "external-body"))
         .map(|(index, a)| {
-            let content_type = part_type(a);
-            Attachment { index, name: file_name(a.attachment_name(), &content_type), content_type, size: a.contents().len(), on_server: false }
+            let content_type = part_type(&a);
+            Attachment { index, name: file_name(a.attachment_name(), &content_type), content_type, size: contents(&a).len(), on_server: false }
         })
         .collect();
     out.extend(crate::partial::omitted(raw).into_iter().map(|o| Attachment {
@@ -112,10 +112,11 @@ pub fn save(raw: &[u8], index: usize, dir: &Path) -> Result<PathBuf> {
 
 fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result<PathBuf> {
     let msg = MessageParser::default().parse(raw).context("cannot parse message")?;
-    let part = msg.attachments().nth(index).filter(|p| !p.is_content_type("message", "external-body")).context("attachment unavailable")?;
-    let content_type = part_type(part);
+    let part = mime::attachments(&msg).nth(index).filter(|p| !p.is_content_type("message", "external-body")).context("attachment unavailable")?;
+    let content_type = part_type(&part);
     let name = file_name(part.attachment_name(), &content_type);
-    if for_desktop && let Some(reason) = open_restriction(part.attachment_name().unwrap_or(""), &name, &content_type, part.contents()) {
+    let data = contents(&part);
+    if for_desktop && let Some(reason) = open_restriction(part.attachment_name().unwrap_or(""), &name, &content_type, &data) {
         anyhow::bail!("{}", reason.explain());
     }
     std::fs::create_dir_all(dir)?;
@@ -130,7 +131,7 @@ fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result
         n += 1;
     }
     let mut f = crate::platform::permissions::private_file().create_new(true).open(&path)?;
-    let written = std::io::Write::write_all(&mut f, part.contents());
+    let written = std::io::Write::write_all(&mut f, &data);
     drop(f);
     if let Err(e) = written {
         // Full disk: never leave half an attachment under the real name.
@@ -144,7 +145,8 @@ fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result
 /// Use the attachment numbering from `list` to retrieve decoded bytes.
 pub fn bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
     let msg = MessageParser::default().parse(raw)?;
-    Some(msg.attachments().nth(index).filter(|p| !p.is_content_type("message", "external-body"))?.contents().to_vec())
+    let part = mime::attachments(&msg).nth(index).filter(|p| !p.is_content_type("message", "external-body"))?;
+    Some(contents(&part).into_owned())
 }
 
 /// Write to the exact destination chosen in Save As.

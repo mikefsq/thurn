@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { AppWindow, Theme, Icons, Label, DimLabel, Line, Title, ToolButton, SearchField, Splitter, Cmd, Frame } from "../common/widgets.slint";
+import { AppWindow, Theme, Icons, Label, DimLabel, Line, Title, ToolButton, SearchField, Splitter, Cmd, Frame, ClickKeys, TipLayer } from "../common/widgets.slint";
 import { EventPanel, EventData } from "editor.slint";
 import { AddressList } from "../common/address-field.slint";
 import { Cal, View, Found, EventBounds } from "views.slint";
@@ -20,14 +20,7 @@ component ResultRow inherits Rectangle {
     accessible-label: "\{found.title}, \{found.date}, \{found.time}";
     accessible-description: found.source;
     accessible-action-default => { root.opened(); }
-    keys := FocusScope {
-        enabled: !EventData.attached;
-        focus-on-click: false;
-        key-pressed(event) => {
-            if (event.text == Key.Return || event.text == " ") { root.opened(); return accept; }
-            reject
-        }
-    }
+    keys := ClickKeys { enabled: !EventData.attached; clicked => { root.opened(); } }
     touch := TouchArea { clicked => { root.opened(); } }
     HorizontalLayout {
         padding-left: 8px;
@@ -44,7 +37,7 @@ component ResultRow inherits Rectangle {
         DimLabel {
             text: root.found.source;
             max-width: Theme.font * 14;
-            Tooltip { text: @markdown("\{root.found.source}"); }
+            TipLayer { tip: root.found.source; }
         }
     }
 }

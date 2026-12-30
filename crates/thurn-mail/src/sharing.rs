@@ -231,7 +231,7 @@ impl std::fmt::Debug for Card {
 
 impl Card {
     fn new(url: String, expires: i64, include_sha256: bool) -> Result<Self> {
-        let date = jiff::Timestamp::from_second(expires)?.to_zoned(jiff::tz::TimeZone::system())
+        let date = jiff::Timestamp::from_second(expires)?.to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%b %-d, %Y").to_string();
         Ok(Self { url, date, include_sha256 })
     }

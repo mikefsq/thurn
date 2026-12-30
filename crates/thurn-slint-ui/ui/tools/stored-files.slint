@@ -1,7 +1,6 @@
 import { Button, CheckBox, ComboBox, ListView } from "std-widgets.slint";
-import { AppWindow, Icons, Label, Line, SearchField, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { AppWindow, Icons, Label, Line, SearchField, Theme, Title, ToolButton, StatusLabel, TipButton, TipLayer } from "../common/widgets.slint";
 import { FileMenu } from "../common/shared-links.slint";
-import { StatusLabel } from "parts.slint";
 
 export struct StoredFile {
     /// Position in the whole inventory.
@@ -98,13 +97,13 @@ export component StoredFilesWindow inherits AppWindow {
             Label {
                 text: root.location;
                 horizontal-stretch: 1;
-                Tooltip { text: @markdown("\{root.location}"); }
+                TipLayer { tip: root.location; }
             }
             Button { text: "Refresh"; enabled: !root.loading; clicked => { root.refresh(); } }
-            if !root.read-only: Button {
+            if !root.read-only: TipButton {
                 text: "Upload Files…";
+                tip: "Store files privately without creating download links";
                 clicked => { root.upload(); }
-                Tooltip { text: @markdown("Store files privately without creating download links"); }
             }
         }
         HorizontalLayout {
@@ -156,7 +155,7 @@ export component StoredFilesWindow inherits AppWindow {
                     Label {
                         text: file.name;
                         horizontal-stretch: 1;
-                        Tooltip { text: @markdown("\{file.tip}"); }
+                        TipLayer { tip: file.tip; }
                     }
                     Cell { text: file.size; width: root.size-width; horizontal-alignment: right; }
                     Cell { text: file.uploaded; width: root.date-width; }
@@ -188,19 +187,23 @@ export component StoredFilesWindow inherits AppWindow {
             if root.senders.length == 0: Label {
                 text: "Choose this storage account in a sender’s File Sharing settings to compose mail.";
             }
-            if root.senders.length > 0: Label { text: "From"; }
-            if root.senders.length > 0: ComboBox {
+            if root.senders.length > 0: HorizontalLayout {
                 horizontal-stretch: 0;
-                enabled: root.ready;
-                model: root.senders;
-                current-index <=> root.from-index;
-                accessible-label: "From";
-            }
-            if root.senders.length > 0: Button {
-                text: "Share in New Message…";
-                primary: true;
-                enabled: root.ready;
-                clicked => { root.share(); }
+                spacing: 6px;
+                Label { text: "From"; }
+                ComboBox {
+                    horizontal-stretch: 0;
+                    enabled: root.ready;
+                    model: root.senders;
+                    current-index <=> root.from-index;
+                    accessible-label: "From";
+                }
+                Button {
+                    text: "Share in New Message…";
+                    primary: true;
+                    enabled: root.ready;
+                    clicked => { root.share(); }
+                }
             }
             Rectangle { horizontal-stretch: 1; }
             BulkMenu { enabled: root.ready; run(op) => { root.bulk(op); } }

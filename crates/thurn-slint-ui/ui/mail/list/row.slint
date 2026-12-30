@@ -1,4 +1,4 @@
-import { Theme, Label, DimLabel, Icon, Icons } from "../../common/widgets.slint";
+import { Theme, Label, DimLabel, Icon, Icons, TipLayer } from "../../common/widgets.slint";
 import { Messages, MessageRow, Place, SentMark, SenderTone } from "state.slint";
 
 component Cell inherits Label {
@@ -79,9 +79,13 @@ component Subject inherits HorizontalLayout {
         min-width: 0px;
         color: root.mail.tag-colors.length > 0 ? root.mail.tag-colors[0] : root.mail.selected ? Theme.on-selected : root.plain;
     }
-    if root.mail.tag-colors.length > 0: Rectangle { width: 6px; }
-    for tag in root.mail.tag-colors: VerticalLayout { alignment: center; horizontal-stretch: 0; Dot { background: tag; } }
-    if root.mail.tag-colors.length > 0: Rectangle { horizontal-stretch: 1; }
+    if root.mail.tag-colors.length > 0: HorizontalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Rectangle { width: 6px; }
+        for tag in root.mail.tag-colors: VerticalLayout { alignment: center; horizontal-stretch: 0; Dot { background: tag; } }
+        Rectangle { horizontal-stretch: 1; }
+    }
 }
 
 component Sender inherits HorizontalLayout {
@@ -260,7 +264,7 @@ export component MessageLine inherits Rectangle {
             scroll-event(event) => { Messages.wheel(event.delta-y) ? accept : reject }
         }
     }
-    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    TipLayer { tip: root.tip; }
     property <string> tip: zone == "flag" ? mail.flag-tip : zone == "status" ? mail.sent-tip : zone == "date" ? mail.full-date : zone == "account" ? mail.account
         : zone == "arrow" ? (mail.open ? "Collapse" : "Expand") + " conversation (\{mail.count} messages)" : "";
 }

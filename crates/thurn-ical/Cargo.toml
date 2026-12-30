@@ -12,5 +12,5 @@ description = "iCalendar and vCard formats for thurn"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-calcard-next = "3.0.1"
+calcard-next = "4.0.0"
 jiff.workspace = true

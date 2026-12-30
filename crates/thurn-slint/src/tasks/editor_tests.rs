@@ -8,7 +8,7 @@ use organize::has;
 
 pub(super) struct Desk { pub s: Session, pub w: Rc<TaskWindow>, pub lists: Vec<Calendar> }
 
-pub(super) fn day(offset: i64) -> Date { jiff::Zoned::now().date().checked_add(offset.days()).unwrap() }
+pub(super) fn day(offset: i64) -> Date { jiff::ZonedDateTime::now().date().checked_add(offset.days()).unwrap() }
 
 pub(super) fn task(list: &Calendar, title: &str, edit: TaskEdit, flow: Workflow) -> TaskAction {
     TaskAction::Create(list.task_list_id(), TaskEdit { title: Some(title.into()), ..edit }, flow)

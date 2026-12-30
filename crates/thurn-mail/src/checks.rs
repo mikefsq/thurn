@@ -6,7 +6,8 @@ pub use crate::model::checks::{Finding, History, Report, SenderNotice, finding, 
 pub(crate) use crate::model::checks::{AUTH_CONFLICT, AUTH_VERSION};
 use crate::model::checks::{DMARC_FAILURE, DMARC_PASS, FIRST_CONTACT, UNCONFIRMED, attachment_finding, found, label, skeleton};
 use crate::config::Account;
-use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
+use mail_parser::{HeaderName, HeaderValue, MessageParser};
+use thurn_render::mime;
 use std::collections::HashMap;
 
 /// Select the account's trusted source of Authentication-Results.
@@ -107,7 +108,7 @@ fn lookalike<'a>(s: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a st
     })
 }
 
-fn addr_of(v: &HeaderValue) -> Option<(Option<String>, String)> {
+fn addr_of(v: HeaderValue) -> Option<(Option<String>, String)> {
     let a = v.as_address()?.first()?;
     Some((a.name().map(str::to_string), a.address()?.to_string()))
 }
@@ -169,8 +170,8 @@ fn verdicts<'a>(msg: &'a mail_parser::Message, trust: &'a Trust, about: About<'a
 /// Authentication-Results block.
 fn after_results(msg: &mail_parser::Message) -> usize {
     let headers = msg.headers();
-    let start = headers.iter().position(|h| h.name().eq_ignore_ascii_case("Authentication-Results")).unwrap_or(headers.len());
-    start + headers[start..].iter().take_while(|h| h.name().eq_ignore_ascii_case("Authentication-Results")).count()
+    let start = headers.iter().position(|h| h.name() == HeaderName::AuthenticationResults).unwrap_or(headers.len());
+    start + headers.iter().skip(start).take_while(|h| h.name() == HeaderName::AuthenticationResults).count()
 }
 
 /// The trusted server's leading Authentication-Results fields, parsed.
@@ -178,8 +179,8 @@ fn trusted_fields<'a>(msg: &'a mail_parser::Message, trust: &'a Trust) -> impl I
     let limit = if matches!(trust, Trust::Exchange) { 1 } else { usize::MAX };
     let mut server = None;
     msg.headers().iter()
-        .skip_while(|h| !h.name().eq_ignore_ascii_case("Authentication-Results"))
-        .take_while(|h| h.name().eq_ignore_ascii_case("Authentication-Results"))
+        .skip_while(|h| h.name() != HeaderName::AuthenticationResults)
+        .take_while(|h| h.name() == HeaderName::AuthenticationResults)
         .take(limit)
         .map_while(move |h| {
             let HeaderValue::Text(v) = h.value() else { return None };
@@ -216,7 +217,7 @@ pub fn brand_logo(msg: &mail_parser::Message, trust: &Trust) -> Option<Vec<u8>> 
     if marks.next().is_some() || result != "pass" || props.get("policy.authority").map(String::as_str) != Some("pass") || !covers {
         return None;
     }
-    let field = msg.headers().get(after_results(msg)).filter(|h| h.name().eq_ignore_ascii_case("BIMI-Indicator"))?;
+    let field = msg.headers().iter().nth(after_results(msg)).filter(|h| h.name() == "BIMI-Indicator".into())?;
     let HeaderValue::Text(text) = field.value() else { return None };
     let encoded: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if encoded.len() > MAX_BRAND_LOGO.div_ceil(3) * 4 { return None; }
@@ -329,7 +330,7 @@ pub fn internal_delivery(store: &crate::store::Store, id: i64, account: &Account
     match trust_for(account) {
         Trust::Exchange => internal_exchange_delivery(account, msg),
         Trust::Server(server) if server == "mx.google.com" => {
-            msg.header("Authentication-Results").is_none()
+            !msg.headers().contains("Authentication-Results")
                 && message_sender(msg).is_some_and(|addr| account.is_me(&addr) || account.user().eq_ignore_ascii_case(&addr))
                 && store.has_sent_copy(id).unwrap_or(false)
         }
@@ -340,11 +341,11 @@ pub fn internal_delivery(store: &crate::store::Store, id: i64, account: &Account
 /// Exchange can deliver mail within the organization without running DMARC.
 /// This only controls the missing-result notice. It never authorizes an action.
 pub fn internal_exchange_delivery(account: &Account, msg: &mail_parser::Message) -> bool {
-    if trust_for(account) != Trust::Exchange || msg.header("Authentication-Results").is_some() {
+    if trust_for(account) != Trust::Exchange || msg.headers().contains("Authentication-Results") {
         return false;
     }
     let unique = |name: &str| {
-        let mut fields = msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case(name));
+        let mut fields = msg.headers().all(name);
         let value = fields.next()?.value().as_text()?.trim();
         fields.next().is_none().then_some(value)
     };
@@ -362,10 +363,11 @@ pub fn internal_exchange_delivery(account: &Account, msg: &mail_parser::Message)
 /// The single mailbox named by the message's From header.
 pub fn message_sender(msg: &mail_parser::Message) -> Option<String> {
     // Require one unambiguous From address before trusting the server verdict.
-    if msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("From")).count() != 1 {
+    if mime::headers_cut(msg) || msg.headers().all("From").count() != 1 {
         return None;
     }
-    let mut from = msg.from()?.iter();
+    let list = msg.from()?;
+    let mut from = list.mailboxes();
     let (one, None) = (from.next()?, from.next()) else { return None };
     let address = one.address()?.trim().to_ascii_lowercase();
     address.rsplit_once('@')?;
@@ -402,7 +404,7 @@ fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, ou
         out.push(found(2, AUTH_CONFLICT.into()));
     }
     if matches!(trust, Trust::Exchange)
-        && let Some(scl) = msg.header("X-MS-Exchange-Organization-SCL").and_then(|v| v.as_text()).and_then(|t| t.trim().parse::<i32>().ok())
+        && let Some(scl) = msg.headers().value("X-MS-Exchange-Organization-SCL").and_then(|v| v.as_text()).and_then(|t| t.trim().parse::<i32>().ok())
         && scl >= 5
     {
         out.push(found(2, format!("Microsoft rates this email as spam (score {scl} of 9)")));
@@ -410,7 +412,7 @@ fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, ou
 }
 
 fn attachments(msg: &mail_parser::Message, out: &mut Vec<Finding>) {
-    for a in msg.attachments() {
+    for a in mime::attachments(msg) {
         let Some(name) = a.attachment_name() else { continue };
         if let Some(finding) = attachment_finding(name) {
             out.push(finding);
@@ -435,7 +437,7 @@ pub fn check(raw: &[u8], trust: &Trust, history: &History, seen: Seen) -> Report
 
 fn check_parsed(msg: &mail_parser::Message, trust: &Trust, history: &History, seen: Seen) -> Report {
     let seen_before = seen.address;
-    let Some((name, from)) = msg.header("From").and_then(addr_of) else { return Report::default() };
+    let Some((name, from)) = msg.headers().value("From").and_then(addr_of) else { return Report::default() };
     let from_l = from.to_ascii_lowercase();
     let from_domain = from_l.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
     let from_domain = idna::domain_to_unicode(&from_domain).0;
@@ -489,8 +491,8 @@ fn check_parsed(msg: &mail_parser::Message, trust: &Trust, history: &History, se
 
     // Limit this warning to webmail destinations because legitimate systems often redirect
     // replies.
-    if msg.header("List-Id").is_none()
-        && let Some((_, rt)) = msg.header("Reply-To").and_then(addr_of)
+    if !msg.headers().contains("List-Id")
+        && let Some((_, rt)) = msg.headers().value("Reply-To").and_then(addr_of)
         && let Some((_, rd)) = rt.to_ascii_lowercase().rsplit_once('@')
         && site(rd) != from_site
         && WEBMAIL.contains(&site(rd).as_str())
@@ -660,7 +662,7 @@ pub fn evaluate_parsed(store: &crate::store::Store, cfg: &crate::config::Config,
                        msg: Option<&mail_parser::Message>) -> anyhow::Result<Report> {
     let account = store.account_of(id)?.unwrap_or_default();
     let trust = cfg.account(&account).map(trust_for).unwrap_or(Trust::Unknown);
-    let from = msg.and_then(|m| m.header("From")).and_then(addr_of).map(|(_, a)| a);
+    let from = msg.and_then(|m| m.headers().value("From")).and_then(addr_of).map(|(_, a)| a);
     let date = msg.and_then(|m| m.date()).map(|d| d.to_timestamp()).unwrap_or(i64::MAX);
     let seen = match &from {
         Some(a) => Seen {
@@ -675,8 +677,8 @@ pub fn evaluate_parsed(store: &crate::store::Store, cfg: &crate::config::Config,
     let relevant;
     let history = if history.indexed {
         if !store.contact_index_ready()? { store.refresh_contacts(cfg, false)?; }
-        let sender = msg.and_then(|m| m.header("From")).and_then(addr_of);
-        let reply = msg.and_then(|m| m.header("Reply-To")).and_then(addr_of);
+        let sender = msg.and_then(|m| m.headers().value("From")).and_then(addr_of);
+        let reply = msg.and_then(|m| m.headers().value("Reply-To")).and_then(addr_of);
         relevant = store.sender_history(sender.as_ref().and_then(|(n,_)| n.as_deref()),
             sender.as_ref().map_or("", |(_,a)| a.as_str()), reply.as_ref().map(|(_,a)| a.as_str()))?;
         &relevant

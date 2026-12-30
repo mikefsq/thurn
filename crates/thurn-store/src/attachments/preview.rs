@@ -2,7 +2,8 @@
 //! and part order, but omit payloads the caller doesn't need. Never use this
 //! projection for cryptography, scanning, export or file access.
 use super::{Attachment, list_parsed};
-use mail_parser::{Message, MessageParser, MimeHeaders};
+use mail_parser::{Message, MessageParser};
+use thurn_render::mime;
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 pub struct PreviewMime<'a> {
@@ -65,12 +66,11 @@ impl<'a> PreviewMime<'a> {
 
     pub fn attachments(&self, msg: &Message) -> Vec<Attachment> {
         let mut items = list_parsed(msg, &self.raw);
-        for (part, item) in msg
-            .attachments()
+        for (part, item) in mime::attachments(msg)
             .filter(|p| !p.is_content_type("message", "external-body"))
             .zip(&mut items)
         {
-            if let Some(size) = self.sizes.get(&(part.raw_body_offset() as usize)) {
+            if let Some(size) = self.sizes.get(&(part.offset_body() as usize)) {
                 item.size = *size;
             }
         }
@@ -131,7 +131,7 @@ fn collect(raw: &[u8], offset: usize, depth: u8, purpose: Purpose, out: &mut Vec
         body.strip_suffix(b"\r\n").or_else(|| body.strip_suffix(b"\n")).unwrap_or(body)
     };
     let range = offset + end..offset + end + data.len();
-    let encoding = headers.content_transfer_encoding().unwrap_or("");
+    let encoding = headers.root_part().content_transfer_encoding().unwrap_or("");
     let base64 = encoding.eq_ignore_ascii_case("base64");
     let embedded = headers.is_content_type("message", "rfc822") || headers.is_content_type("message", "global");
     // The parser needs a syntactically valid inner header for a nested message.
@@ -148,7 +148,7 @@ fn collect(raw: &[u8], offset: usize, depth: u8, purpose: Purpose, out: &mut Vec
         || (!attachment && (headers.content_type().is_none()
             || headers.is_content_type("text", "html") || headers.is_content_type("text", "plain")))
         || (purpose == Purpose::Display && headers.content_type().is_some_and(|ct|
-            ct.ctype().eq_ignore_ascii_case("image") && (headers.content_id().is_some() || !attachment)))
+            ct.ctype().eq_ignore_ascii_case("image") && (headers.root_part().content_id().is_some() || !attachment)))
     {
         return;
     }
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(msg.body_text(0).unwrap(), "hello");
         assert_eq!(items.len(), 5);
         assert_eq!(index.sizes.len(), 4);
-        assert!(msg.parts.iter().any(|p| p.contents() == b"TEST"));
+        assert!(msg.parts().any(|p| *p.decoded() == *b"TEST"));
         for a in &items {
             assert_eq!(a.size, super::super::bytes(raw, a.index).unwrap().len(), "{}", a.name);
         }
@@ -269,13 +269,13 @@ mod tests {
         assert_eq!(msg.body_text(0).unwrap(), "hello");
         let items = mime.attachments(&msg);
         assert_eq!(items.len(), super::super::list(raw).len());
-        assert_eq!(msg.attachments().next().unwrap().contents(), &[0]);
+        assert_eq!(*msg.attachments().next().unwrap().decoded(), [0]);
         for item in &items {
             let bytes = super::super::bytes(raw, item.index).unwrap();
             assert_eq!(bytes.len(), item.size);
         }
         assert_eq!(items[0].size, 5);
         assert_eq!(items[1].size, 4);
-        assert!(msg.parts.iter().any(|p| p.contents() == b"ABC"));
+        assert!(msg.parts().any(|p| *p.decoded() == *b"ABC"));
     }
 }

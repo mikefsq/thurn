@@ -59,12 +59,15 @@ export component ImportWindow inherits AppWindow {
         spacing: 8px;
         Label { text: root.file; wrap: word-wrap; }
         if root.books.length == 0: Label { text: "Create a local address book in the sidebar first."; wrap: word-wrap; }
-        if root.books.length > 0: Label { text: "Import into address book"; }
-        if root.books.length > 0: ComboBox {
-            model: root.books;
-            current-index <=> root.book;
-            accessible-label: "Import into address book";
-            selected => { root.book-picked(); }
+        if root.books.length > 0: VerticalLayout {
+            spacing: 8px;
+            Label { text: "Import into address book"; }
+            ComboBox {
+                model: root.books;
+                current-index <=> root.book;
+                accessible-label: "Import into address book";
+                selected => { root.book-picked(); }
+            }
         }
         Label { text: root.summary; wrap: word-wrap; accessible-role: AccessibleRole.text; }
         TextEdit {

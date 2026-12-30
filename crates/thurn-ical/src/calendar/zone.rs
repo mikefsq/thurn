@@ -93,7 +93,7 @@ impl CalendarTime {
     }
 
     pub fn strftime(self, format: &str) -> jiff::fmt::strtime::Display<'_> {
-        self.instant.to_zoned(self.zone.rules()).strftime(format)
+        self.instant.to_zoned_datetime(self.zone.rules()).strftime(format)
     }
 
     pub fn checked_add(self, delta: SignedDuration) -> Option<Self> {
@@ -200,7 +200,7 @@ pub fn onset(part: &Component, year: i16) -> Option<(Timestamp, i32)> {
 
 /// Match custom VTIMEZONE definitions by their offsets and transition dates for the year.
 pub fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
-    let year = Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).year();
+    let year = Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC).year();
     let std = vtz.children_named("STANDARD").find_map(|p| onset(p, year));
     let dst = vtz.children_named("DAYLIGHT").find_map(|p| onset(p, year));
     let std_off = std.map(|x| x.1).or_else(|| vtz.children_named("STANDARD").next().and_then(|p| parse_offset(&p.text("TZOFFSETTO"))))?;

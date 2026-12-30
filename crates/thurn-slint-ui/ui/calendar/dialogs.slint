@@ -27,6 +27,8 @@ component FormButtons inherits VerticalLayout {
     }
 }
 
+component CommentField inherits LineEdit { font-size: Theme.font; placeholder-text: "optional"; accessible-label: "Comment"; }
+
 component Fields2 inherits GridLayout {
     vertical-stretch: 0;
     spacing-horizontal: 10px;
@@ -129,7 +131,7 @@ export component ProposeDialog inherits Form {
         }
         Row {
             Caption { text: "Comment"; }
-            LineEdit { text <=> root.comment; font-size: Theme.font; placeholder-text: "optional"; accessible-label: "Comment"; }
+            CommentField { text <=> root.comment; }
         }
         Row { TopCaption { } DimNote { text: root.note; font-size: Theme.small; } }
     }
@@ -152,7 +154,7 @@ export component DelegateDialog inherits Form {
         }
         Row {
             Caption { text: "Comment"; }
-            LineEdit { text <=> root.comment; font-size: Theme.font; placeholder-text: "optional"; accessible-label: "Comment"; }
+            CommentField { text <=> root.comment; }
         }
         Row { TopCaption { } DimNote { text: root.note; font-size: Theme.small; } }
     }
